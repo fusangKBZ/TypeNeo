@@ -108,7 +108,7 @@ struct KeyCharKey {
 }
 
 /// 2D Gaussian touch model with per-scene EMA calibration and a strict 3-second staging buffer.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TouchModel {
     params: HashMap<KeyCharKey, GaussianParams2D>,
     staged: Vec<StagedCommitTouches>,

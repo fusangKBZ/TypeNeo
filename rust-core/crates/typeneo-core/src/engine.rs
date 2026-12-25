@@ -13,6 +13,10 @@ use crate::decoder::{apply_rerank_scores, decode_beam, ScoreBreakdown, ScoringWe
 use crate::dict_importer::{import_dict_to_tnshd, ImportCancellationToken, ImportLimits};
 use crate::neural_rerank::{RerankBackend, RerankRequest, RerankScheduler};
 use crate::overlay_trie::{CoreDict, OverlayShard, OverlayTrie};
+use crate::persistence::{
+    load_shards_registry, load_touch_calib, load_user_dict, read_active_restore_pointer,
+    save_shards_registry, save_touch_calib, save_user_dict, CORE_SHARD_ID,
+};
 use crate::personal_stats::RollbackQueue;
 use crate::tngm_lm::TngmLm;
 use crate::touch_model::{StagedTouchSample, TouchModel, TouchSceneKey};
@@ -639,6 +643,45 @@ struct CoreState {
     backup_kdf_params: KdfParams,
     active_sessions: u64,
     using_disk_assets: bool,
+    personal_dirty: bool,
+    touch_dirty: bool,
+    shards_dirty: bool,
+}
+
+impl CoreState {
+    fn persist_personal_if_dirty(&mut self) -> Result<(), ImeCoreError> {
+        if !self.personal_dirty {
+            return Ok(());
+        }
+        save_user_dict(&self.data_dir, &self.learning)?;
+        self.personal_dirty = false;
+        Ok(())
+    }
+
+    fn persist_touch_if_dirty(&mut self) -> Result<(), ImeCoreError> {
+        if !self.touch_dirty {
+            return Ok(());
+        }
+        save_touch_calib(&self.data_dir, &self.touch_model)?;
+        self.touch_dirty = false;
+        Ok(())
+    }
+
+    fn persist_shards_if_dirty(&mut self) -> Result<(), ImeCoreError> {
+        if !self.shards_dirty {
+            return Ok(());
+        }
+        save_shards_registry(&self.data_dir, &self.shards)?;
+        self.shards_dirty = false;
+        Ok(())
+    }
+
+    fn persist_all_if_dirty(&mut self) -> Result<(), ImeCoreError> {
+        let r1 = self.persist_personal_if_dirty();
+        let r2 = self.persist_touch_if_dirty();
+        let r3 = self.persist_shards_if_dirty();
+        r1.and(r2).and(r3)
+    }
 }
 
 pub struct ExportSnapshotHandle {
@@ -673,14 +716,14 @@ impl TypeNeoCore {
         active_restore_json_path: Option<String>,
     ) -> Result<Self, ImeCoreError> {
         let mut shards = BTreeMap::new();
-        let (overlay, lm, scoring_weights, using_disk_assets) =
+        let (mut overlay, lm, scoring_weights, using_disk_assets) =
             if !core_manifest_path.trim().is_empty() && Path::new(&core_manifest_path).exists() {
                 let (ov, lm, weights, core_wc) =
                     load_assets_from_manifest(&data_dir, Path::new(&core_manifest_path))?;
                 shards.insert(
-                    "core_zh_v1".into(),
+                    CORE_SHARD_ID.into(),
                     ShardInfo {
-                        shard_id: "core_zh_v1".into(),
+                        shard_id: CORE_SHARD_ID.into(),
                         display_name: "Core Xiaohe TNDAT1".into(),
                         source_flags: SOURCE_CORE,
                         allowed_flows: FLOW_ALL,
@@ -692,9 +735,9 @@ impl TypeNeoCore {
             } else {
                 let (ov, lm, weights) = build_golden_fallback_assets();
                 shards.insert(
-                    "core_zh_v1".into(),
+                    CORE_SHARD_ID.into(),
                     ShardInfo {
-                        shard_id: "core_zh_v1".into(),
+                        shard_id: CORE_SHARD_ID.into(),
                         display_name: "Core Xiaohe Mini Fixture".into(),
                         source_flags: SOURCE_CORE,
                         allowed_flows: FLOW_ALL,
@@ -705,16 +748,184 @@ impl TypeNeoCore {
                 (ov, lm, weights, false)
             };
 
-        let mut learning = UserDict::default();
-        let mut next_gen = 2u64;
+        // Read-only cold-start load of personal state & shard registry (never creates dirs/files).
+        let mut learning = load_user_dict(&data_dir).unwrap_or_default();
+        let mut touch_model = load_touch_calib(&data_dir).unwrap_or_default();
+        if let Some(reg) = load_shards_registry(&data_dir) {
+            for rec in reg.shards {
+                if rec.shard_id == CORE_SHARD_ID {
+                    continue;
+                }
+                let p = Path::new(&rec.path);
+                if !p.is_file() {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(p) else {
+                    continue;
+                };
+                let Ok(shard) = OverlayShard::from_bytes(
+                    rec.shard_id.clone(),
+                    rec.path.clone(),
+                    &bytes,
+                    Some(rec.source_flags),
+                    Some(rec.allowed_flows),
+                ) else {
+                    continue;
+                };
+                let wc = shard.word_count();
+                let sanitized_flows = if rec.source_flags & SOURCE_CONTACTS != 0 {
+                    rec.allowed_flows & FLOW_LOCAL_DECODE
+                } else {
+                    rec.allowed_flows
+                };
+                overlay.mount_shard(shard);
+                overlay.set_shard_enabled(&rec.shard_id, rec.enabled);
+                shards.insert(
+                    rec.shard_id.clone(),
+                    ShardInfo {
+                        shard_id: rec.shard_id,
+                        display_name: rec.path,
+                        source_flags: rec.source_flags,
+                        allowed_flows: sanitized_flows,
+                        word_count: wc,
+                        enabled: rec.enabled,
+                    },
+                );
+            }
+        }
+
+        let mut next_gen = learning.rust_gen.saturating_add(1).max(2);
         if let Some(restore_path) = active_restore_json_path {
-            if !restore_path.trim().is_empty() && Path::new(&restore_path).exists() {
-                if let Ok(raw) = std::fs::read_to_string(&restore_path) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        if let Some(rg) = v.get("rust_gen").and_then(|x| x.as_u64()) {
-                            learning.rust_gen = rg;
-                            next_gen = rg.saturating_add(1);
+            if !restore_path.trim().is_empty() {
+                if let Some(ptr) = read_active_restore_pointer(Path::new(&restore_path)) {
+                    match ptr.state.as_deref() {
+                        Some("PREPARING") => {
+                            if let Some(ref rid) = ptr.restore_id {
+                                if !data_dir.trim().is_empty() {
+                                    let stage_path = staging_file_path(&data_dir, rid);
+                                    if stage_path.is_file() {
+                                        let _ = std::fs::remove_file(&stage_path);
+                                    }
+                                }
+                            }
                         }
+                        Some("COMMITTED") | None => {
+                            if let Some(rg) = ptr.rust_gen {
+                                if learning.rust_gen < rg {
+                                    let mut replayed = false;
+                                    let mut persist_failed = false;
+                                    if let Some(ref rid) = ptr.restore_id {
+                                        if !data_dir.trim().is_empty() {
+                                            let stage_path = staging_file_path(&data_dir, rid);
+                                            if stage_path.is_file() {
+                                                if let Ok(raw) = std::fs::read(&stage_path) {
+                                                    if let Ok(staged_file) =
+                                                        serde_json::from_slice::<StagedRestoreFile>(&raw)
+                                                    {
+                                                        if staged_file.restore_id == *rid
+                                                            && staged_file.rust_gen == rg
+                                                        {
+                                                            if let Ok(mut new_dict) =
+                                                                UserDict::from_snapshot_json(
+                                                                    &staged_file.rust_personal_db_json,
+                                                                )
+                                                            {
+                                                                new_dict.rust_gen = rg;
+                                                                new_dict.active_restore_id =
+                                                                    Some(rid.clone());
+                                                                let candidate_touch = if staged_file
+                                                                    .import_touch_calib
+                                                                {
+                                                                    staged_file
+                                                                        .touch_calib_json
+                                                                        .as_ref()
+                                                                        .and_then(|tc_json| {
+                                                                            let overwrite =
+                                                                                staged_file.mode
+                                                                                    == "overwrite";
+                                                                            let mut cloned =
+                                                                                touch_model.clone();
+                                                                            if cloned
+                                                                                .import_calibration_json(
+                                                                                    tc_json,
+                                                                                    overwrite,
+                                                                                )
+                                                                                .is_ok()
+                                                                            {
+                                                                                Some(cloned)
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        })
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                // Persist touch_calib FIRST so user_dict.rust_gen
+                                                                // acts as the durable commit marker on disk.
+                                                                let touch_ok = match candidate_touch
+                                                                    .as_ref()
+                                                                {
+                                                                    Some(tc) => save_touch_calib(
+                                                                        &data_dir, tc,
+                                                                    )
+                                                                    .is_ok(),
+                                                                    None => true,
+                                                                };
+                                                                if touch_ok {
+                                                                    if save_user_dict(
+                                                                        &data_dir, &new_dict,
+                                                                    )
+                                                                    .is_ok()
+                                                                    {
+                                                                        learning = new_dict;
+                                                                        if let Some(tc) =
+                                                                            candidate_touch
+                                                                        {
+                                                                            touch_model = tc;
+                                                                        }
+                                                                        let _ =
+                                                                            std::fs::remove_file(
+                                                                                &stage_path,
+                                                                            );
+                                                                        replayed = true;
+                                                                    } else {
+                                                                        persist_failed = true;
+                                                                    }
+                                                                } else {
+                                                                    persist_failed = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !replayed && !persist_failed {
+                                        learning.rust_gen = rg;
+                                        if ptr.restore_id.is_some() {
+                                            learning.active_restore_id = ptr.restore_id.clone();
+                                        }
+                                    }
+                                } else if learning.rust_gen == rg {
+                                    // Clean up leftover staging file if crash happened between
+                                    // durable commit and unlink.
+                                    if let Some(ref rid) = ptr.restore_id {
+                                        if learning.active_restore_id.as_deref()
+                                            == Some(rid.as_str())
+                                            && !data_dir.trim().is_empty()
+                                        {
+                                            let stage_path = staging_file_path(&data_dir, rid);
+                                            if stage_path.is_file() {
+                                                let _ = std::fs::remove_file(&stage_path);
+                                            }
+                                        }
+                                    }
+                                }
+                                next_gen = next_gen.max(learning.rust_gen.max(rg).saturating_add(1));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -728,7 +939,7 @@ impl TypeNeoCore {
                 overlay,
                 lm,
                 scoring_weights,
-                touch_model: TouchModel::new(),
+                touch_model,
                 import_cancels: HashMap::new(),
                 staged_restores: HashMap::new(),
                 next_gen,
@@ -736,6 +947,9 @@ impl TypeNeoCore {
                 backup_kdf_params: KdfParams::default(),
                 active_sessions: 0,
                 using_disk_assets,
+                personal_dirty: false,
+                touch_dirty: false,
+                shards_dirty: false,
             })),
         })
     }
@@ -758,7 +972,15 @@ impl TypeNeoCore {
 
     /// Directly seeds a user bigram frequency for deterministic scoring tests.
     pub fn add_manual_user_bigram(&self, prev: String, curr: String, freq: u32) {
-        self.state.lock().unwrap().learning.seed_bigram(&prev, &curr, freq);
+        let mut st = self.state.lock().unwrap();
+        st.learning.seed_bigram(&prev, &curr, freq);
+        st.personal_dirty = true;
+        let _ = st.persist_personal_if_dirty();
+    }
+
+    /// Rust-only helper to flush all dirty personal/touch/shard persistence files atomically.
+    pub fn flush_persistence(&self) -> Result<(), ImeCoreError> {
+        self.state.lock().unwrap().persist_all_if_dirty()
     }
 
     /// Overrides Argon2id parameters (primarily for fast unit tests; default is spec 65536/3/1).
@@ -796,11 +1018,10 @@ impl TypeNeoCore {
 
     /// Applies exponential frequency decay to user unigrams and bigrams.
     pub fn apply_learning_decay(&self, now_ts_ms: u64, half_life_ms: u64) {
-        self.state
-            .lock()
-            .unwrap()
-            .learning
-            .apply_exponential_decay(now_ts_ms, half_life_ms);
+        let mut st = self.state.lock().unwrap();
+        st.learning.apply_exponential_decay(now_ts_ms, half_life_ms);
+        st.personal_dirty = true;
+        let _ = st.persist_personal_if_dirty();
     }
 
     pub fn open_session(
@@ -881,6 +1102,8 @@ impl TypeNeoCore {
             st.overlay.mount_shard(shard);
         }
         st.shards.insert(info.shard_id.clone(), info.clone());
+        st.shards_dirty = true;
+        let _ = st.persist_shards_if_dirty();
         Ok(info)
     }
 
@@ -892,19 +1115,29 @@ impl TypeNeoCore {
             .ok_or(ImeCoreError::ShardLoadFailed)?;
         shard.enabled = enabled;
         st.overlay.set_shard_enabled(&shard_id, enabled);
+        st.shards_dirty = true;
+        let _ = st.persist_shards_if_dirty();
         Ok(())
     }
 
     pub fn unmount_shard(
         &self,
         shard_id: String,
-        _purge_files: bool,
+        purge_files: bool,
     ) -> Result<(), ImeCoreError> {
         let mut st = self.state.lock().unwrap();
         if st.shards.remove(&shard_id).is_none() {
             return Err(ImeCoreError::ShardLoadFailed);
         }
         st.overlay.unmount_shard(&shard_id);
+        if purge_files && shard_id != CORE_SHARD_ID {
+            let p = Path::new(&shard_id);
+            if p.is_file() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        st.shards_dirty = true;
+        let _ = st.persist_shards_if_dirty();
         Ok(())
     }
 
@@ -988,29 +1221,51 @@ impl TypeNeoCore {
     }
 
     pub fn add_manual_user_word(&self, word: String, code: Option<String>) -> bool {
-        self.state.lock().unwrap().learning.add_manual_word(word, code)
+        let mut st = self.state.lock().unwrap();
+        let added = st.learning.add_manual_word(word, code);
+        if added {
+            st.personal_dirty = true;
+            let _ = st.persist_personal_if_dirty();
+        }
+        added
     }
 
     pub fn delete_user_unigram(&self, word: String) {
-        self.state.lock().unwrap().learning.delete_unigram(&word);
+        let mut st = self.state.lock().unwrap();
+        st.learning.delete_unigram(&word);
+        st.personal_dirty = true;
+        let _ = st.persist_personal_if_dirty();
     }
 
     pub fn delete_user_bigram(&self, bigram_key: String) {
-        self.state.lock().unwrap().learning.delete_bigram(&bigram_key);
+        let mut st = self.state.lock().unwrap();
+        st.learning.delete_bigram(&bigram_key);
+        st.personal_dirty = true;
+        let _ = st.persist_personal_if_dirty();
     }
 
     pub fn delete_staging_word(&self, word: String) {
-        self.state.lock().unwrap().learning.delete_staging(&word);
+        let mut st = self.state.lock().unwrap();
+        st.learning.delete_staging(&word);
+        st.personal_dirty = true;
+        let _ = st.persist_personal_if_dirty();
     }
 
     pub fn clear_staging_pool(&self) {
-        self.state.lock().unwrap().learning.clear_staging();
+        let mut st = self.state.lock().unwrap();
+        st.learning.clear_staging();
+        st.personal_dirty = true;
+        let _ = st.persist_personal_if_dirty();
     }
 
     pub fn reset_all_learning(&self) {
         let mut st = self.state.lock().unwrap();
         st.learning.clear_all();
         st.touch_model.clear_calibration();
+        st.personal_dirty = true;
+        st.touch_dirty = true;
+        let _ = st.persist_personal_if_dirty();
+        let _ = st.persist_touch_if_dirty();
     }
 
     pub fn export_tnbak(
@@ -1140,36 +1395,87 @@ impl TypeNeoCore {
         rust_gen: u64,
     ) -> Result<(), ImeCoreError> {
         let mut st = self.state.lock().unwrap();
-        let Some((staged_gen, stage_path)) = st.staged_restores.remove(&restore_id) else {
+        // Case A: in-memory staged restore (preserve wrong-gen rejection)
+        let stage_path = if let Some((staged_gen, path)) = st.staged_restores.remove(&restore_id) {
+            if staged_gen != rust_gen {
+                let _ = std::fs::remove_file(&path);
+                return Err(ImeCoreError::RestoreStageFailed);
+            }
+            path
+        } else if !st.data_dir.trim().is_empty()
+            && staging_file_path(&st.data_dir, &restore_id).is_file()
+        {
+            // Case B: disk staging file (e.g. cold-start recovery activation)
+            staging_file_path(&st.data_dir, &restore_id)
+        } else if st.learning.rust_gen == rust_gen
+            && st.learning.active_restore_id.as_deref() == Some(restore_id.as_str())
+        {
+            // Case C: idempotent repeat activation
+            return Ok(());
+        } else {
+            // Case D: not found
             return Err(ImeCoreError::RestoreStageFailed);
         };
-        if staged_gen != rust_gen {
-            let _ = std::fs::remove_file(&stage_path);
-            return Err(ImeCoreError::RestoreStageFailed);
-        }
+
         let raw = std::fs::read(&stage_path).map_err(|_| ImeCoreError::RestoreStageFailed)?;
         let staged_file: StagedRestoreFile =
             serde_json::from_slice(&raw).map_err(|_| ImeCoreError::RestoreStageFailed)?;
         if staged_file.restore_id != restore_id || staged_file.rust_gen != rust_gen {
             return Err(ImeCoreError::RestoreStageFailed);
         }
-        let new_dict = UserDict::from_snapshot_json(&staged_file.rust_personal_db_json)
+        let mut new_dict = UserDict::from_snapshot_json(&staged_file.rust_personal_db_json)
             .map_err(|_| ImeCoreError::RestoreStageFailed)?;
-        if staged_file.import_touch_calib {
-            if let Some(ref tc_json) = staged_file.touch_calib_json {
+        new_dict.rust_gen = rust_gen;
+        new_dict.active_restore_id = Some(restore_id);
+
+        let candidate_touch = if staged_file.import_touch_calib {
+            staged_file.touch_calib_json.as_ref().and_then(|tc_json| {
                 let overwrite = staged_file.mode == "overwrite";
-                let _ = st.touch_model.import_calibration_json(tc_json, overwrite);
-            }
+                let mut cloned = st.touch_model.clone();
+                if cloned.import_calibration_json(tc_json, overwrite).is_ok() {
+                    Some(cloned)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        // Persist touch_calib FIRST so user_dict.rust_gen acts as the durable commit marker.
+        if let Some(ref tc) = candidate_touch {
+            save_touch_calib(&st.data_dir, tc).map_err(|_| ImeCoreError::RestoreStageFailed)?;
         }
+        save_user_dict(&st.data_dir, &new_dict).map_err(|_| ImeCoreError::RestoreStageFailed)?;
+
         st.learning = new_dict;
+        st.personal_dirty = false;
+        if let Some(tc) = candidate_touch {
+            st.touch_model = tc;
+            st.touch_dirty = false;
+        }
+        st.next_gen = st.next_gen.max(rust_gen.saturating_add(1));
         let _ = std::fs::remove_file(&stage_path);
         Ok(())
     }
 
     pub fn discard_restore_staging(&self, restore_id: String) {
-        let removed = self.state.lock().unwrap().staged_restores.remove(&restore_id);
-        if let Some((_, stage_path)) = removed {
+        let mut st = self.state.lock().unwrap();
+        if let Some((_, stage_path)) = st.staged_restores.remove(&restore_id) {
             let _ = std::fs::remove_file(stage_path);
+        }
+        if !st.data_dir.trim().is_empty() {
+            let disk_path = staging_file_path(&st.data_dir, &restore_id);
+            if disk_path.is_file() {
+                let _ = std::fs::remove_file(disk_path);
+            }
+        }
+    }
+}
+
+impl Drop for TypeNeoCore {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.lock() {
+            let _ = st.persist_all_if_dirty();
         }
     }
 }
@@ -1319,9 +1625,9 @@ impl SessionInner {
         learning: &mut UserDict,
         monotonic_ts_ms: u64,
         force_all: bool,
-    ) {
+    ) -> bool {
         self.rollback
-            .flush_matured(learning, self.config.allow_learn, monotonic_ts_ms, force_all);
+            .flush_matured(learning, self.config.allow_learn, monotonic_ts_ms, force_all)
     }
 
     fn maybe_enqueue_rerank(&self, st: &mut CoreState, batch: &CandidateBatch) {
@@ -1839,13 +2145,18 @@ impl EngineSession {
         let mut st = self.core_state.lock().unwrap();
         let st_ref = &mut *st;
         let mut s = self.inner.lock().unwrap();
-        let (outcome, restored_prev) = s.rollback.on_backspace_progress(
+        let allow_learn = s.config.allow_learn;
+        let (outcome, restored_prev) = s.rollback.on_backspace_progress_with_policy(
             deleted_range,
             is_contiguous_suffix_from_tail,
             monotonic_ts_ms,
             &mut st_ref.learning,
             &mut st_ref.touch_model,
+            allow_learn,
         );
+        if allow_learn && (outcome.penalized_any || outcome.rolled_back_words > 0) {
+            st_ref.personal_dirty = true;
+        }
         if let Some(pw) = restored_prev {
             s.prev_word = pw;
         }
@@ -1868,17 +2179,47 @@ impl EngineSession {
     pub fn flush_matured_learning(&self, monotonic_ts_ms: u64) {
         let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
-        let allow_touch = s.config.allow_learn && s.config.allow_touch_calib;
-        s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
-        st.touch_model.flush_matured(monotonic_ts_ms, allow_touch);
+        let allow_learn = s.config.allow_learn;
+        let allow_touch = allow_learn && s.config.allow_touch_calib;
+        let wrote_personal = s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
+        if allow_learn {
+            let folded_touch = if allow_touch {
+                st.touch_model.flush_matured(monotonic_ts_ms, true)
+            } else {
+                0
+            };
+            if wrote_personal {
+                st.personal_dirty = true;
+            }
+            if folded_touch > 0 {
+                st.touch_dirty = true;
+            }
+            let _ = st.persist_personal_if_dirty();
+            let _ = st.persist_touch_if_dirty();
+        }
     }
 
     pub fn end_session(&self, monotonic_ts_ms: u64) {
         let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
-        let allow_touch = s.config.allow_learn && s.config.allow_touch_calib;
-        s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
-        st.touch_model.flush_matured(monotonic_ts_ms, allow_touch);
+        let allow_learn = s.config.allow_learn;
+        let allow_touch = allow_learn && s.config.allow_touch_calib;
+        let wrote_personal = s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
+        if allow_learn {
+            let folded_touch = if allow_touch {
+                st.touch_model.flush_matured(monotonic_ts_ms, true)
+            } else {
+                0
+            };
+            if wrote_personal {
+                st.personal_dirty = true;
+            }
+            if folded_touch > 0 {
+                st.touch_dirty = true;
+            }
+            let _ = st.persist_personal_if_dirty();
+            let _ = st.persist_touch_if_dirty();
+        }
         st.rerank_scheduler.cancel_target(s.target);
         s.keys.clear();
         s.locked_syllables.clear();
@@ -1913,6 +2254,20 @@ impl EngineSession {
     }
 }
 
+impl Drop for EngineSession {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.core_state.lock() {
+            st.active_sessions = st.active_sessions.saturating_sub(1);
+            if let Ok(s) = self.inner.lock() {
+                if s.config.allow_learn {
+                    let _ = st.persist_personal_if_dirty();
+                    let _ = st.persist_touch_if_dirty();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1934,7 +2289,7 @@ mod tests {
     }
 
     fn make_core() -> TypeNeoCore {
-        TypeNeoCore::new(".".into(), "manifest.json".into(), None).unwrap()
+        TypeNeoCore::new("".into(), "manifest.json".into(), None).unwrap()
     }
 
     fn push_rk01(session: &EngineSession) -> CandidateBatch {

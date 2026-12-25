@@ -233,6 +233,29 @@ impl RollbackQueue {
         user_dict: &mut UserDict,
         touch_model: &mut TouchModel,
     ) -> (BackspaceOutcome, Option<Option<String>>) {
+        self.on_backspace_progress_with_policy(
+            deleted_range,
+            is_contiguous_suffix_from_tail,
+            monotonic_ts_ms,
+            user_dict,
+            touch_model,
+            true,
+        )
+    }
+
+    /// Policy-aware variant of `on_backspace_progress`.
+    /// When `allow_learn == false` (incognito), segment eligibility, touch sample cancellation,
+    /// and `prev_word` restoration still run, but `user_dict` is never mutated and
+    /// `penalized_any` stays `false`.
+    pub fn on_backspace_progress_with_policy(
+        &mut self,
+        deleted_range: Utf16Range,
+        is_contiguous_suffix_from_tail: bool,
+        monotonic_ts_ms: u64,
+        user_dict: &mut UserDict,
+        touch_model: &mut TouchModel,
+        allow_learn: bool,
+    ) -> (BackspaceOutcome, Option<Option<String>>) {
         let mut rolled_back_words = 0u32;
         let mut cancelled_positive_words = 0u32;
         let mut penalized_any = false;
@@ -275,17 +298,19 @@ impl RollbackQueue {
                         touch_model.cancel_commit_segment(cid, cs.seg.seg_idx);
                         rolled_back_words += 1;
                         any_rolled_back = true;
-                        // Deduplicate penalty by (commit_id, seg_idx).
-                        if self.penalized_seg_keys.insert(seg_key) && !cs.penalty_applied {
-                            cs.penalty_applied = true;
-                            user_dict.record_penalty(&cs.seg.text);
-                            penalized_any = true;
-                        }
-                        // Deduplicate dependent bigram revocation by (commit_id, seg_idx).
-                        if self.revoked_bigram_keys.insert(seg_key) && !cs.bigram_revoked {
-                            cs.bigram_revoked = true;
-                            if let Some((ref prev, ref curr)) = cs.incoming_bigram {
-                                user_dict.revoke_bigram_once(prev, curr);
+                        if allow_learn {
+                            // Deduplicate penalty by (commit_id, seg_idx).
+                            if self.penalized_seg_keys.insert(seg_key) && !cs.penalty_applied {
+                                cs.penalty_applied = true;
+                                user_dict.record_penalty(&cs.seg.text);
+                                penalized_any = true;
+                            }
+                            // Deduplicate dependent bigram revocation by (commit_id, seg_idx).
+                            if self.revoked_bigram_keys.insert(seg_key) && !cs.bigram_revoked {
+                                cs.bigram_revoked = true;
+                                if let Some((ref prev, ref curr)) = cs.incoming_bigram {
+                                    user_dict.revoke_bigram_once(prev, curr);
+                                }
                             }
                         }
                     } else if cs.eligibility == SegmentEligibility::Staged {
@@ -398,13 +423,15 @@ impl RollbackQueue {
     /// - Pure `USER`/OOV words enter the `staging` observation pool and promote to `unigrams`
     ///   only after `>= 2` independent commits!
     /// - Consecutive surviving segments record cross-word/cross-commit bigrams (revocable on rollback).
+    /// - Returns `true` if at least one `Staged` segment wrote into `user_dict` (when `allow_learn == true`).
     pub fn flush_matured(
         &mut self,
         user_dict: &mut UserDict,
         allow_learn: bool,
         monotonic_ts_ms: u64,
         force_all: bool,
-    ) {
+    ) -> bool {
+        let mut wrote_any = false;
         for &cid in &self.order {
             let Some(rec) = self.records.get_mut(&cid) else {
                 continue;
@@ -432,6 +459,7 @@ impl RollbackQueue {
                         cs.seg.source_flags,
                         cs.seg.allowed_flows,
                     );
+                    wrote_any = true;
                 } else {
                     user_dict.observe_staging_word(
                         &cs.seg.text,
@@ -441,6 +469,7 @@ impl RollbackQueue {
                         cs.seg.allowed_flows,
                         monotonic_ts_ms,
                     );
+                    wrote_any = true;
                 }
                 if !cs.bigram_revoked {
                     if let Some((ref prev, ref curr)) = cs.incoming_bigram {
@@ -450,9 +479,11 @@ impl RollbackQueue {
                             cs.seg.source_flags,
                             cs.seg.allowed_flows,
                         );
+                        wrote_any = true;
                     }
                 }
             }
         }
+        wrote_any
     }
 }

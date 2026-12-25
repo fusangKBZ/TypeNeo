@@ -48,6 +48,8 @@ pub struct UserDictSnapshot {
     pub schema_version: u32,
     pub rust_gen: u64,
     #[serde(default)]
+    pub active_restore_id: Option<String>,
+    #[serde(default)]
     pub last_decay_ts_ms: u64,
     pub unigrams: Vec<UserEntrySnapshot>,
     pub bigrams: Vec<UserEntrySnapshot>,
@@ -77,8 +79,10 @@ pub struct UserDict {
     pub penalties: BTreeMap<String, u32>,
     unigram_weights: BTreeMap<String, f64>,
     bigram_weights: BTreeMap<String, f64>,
+    code_to_words: BTreeMap<String, Vec<String>>,
     pub last_decay_ts_ms: u64,
     pub rust_gen: u64,
+    pub active_restore_id: Option<String>,
 }
 
 impl Default for UserDict {
@@ -90,8 +94,10 @@ impl Default for UserDict {
             penalties: BTreeMap::new(),
             unigram_weights: BTreeMap::new(),
             bigram_weights: BTreeMap::new(),
+            code_to_words: BTreeMap::new(),
             last_decay_ts_ms: 0,
             rust_gen: 1,
+            active_restore_id: None,
         }
     }
 }
@@ -99,6 +105,30 @@ impl Default for UserDict {
 impl UserDict {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn index_word(&mut self, code: &str, word: &str) {
+        if code.is_empty() || word.is_empty() {
+            return;
+        }
+        let words = self.code_to_words.entry(code.to_string()).or_default();
+        if !words.iter().any(|w| w == word) {
+            words.push(word.to_string());
+        }
+    }
+
+    fn unindex_word(&mut self, code: &str, word: &str) {
+        if code.is_empty() {
+            return;
+        }
+        let mut remove_key = false;
+        if let Some(words) = self.code_to_words.get_mut(code) {
+            words.retain(|w| w != word);
+            remove_key = words.is_empty();
+        }
+        if remove_key {
+            self.code_to_words.remove(code);
+        }
     }
 
     /// Directly records/increments a trusted unigram entry (manual add or matured known lexicon word).
@@ -114,18 +144,23 @@ impl UserDict {
         }
         let sf_in = source_flags | SOURCE_USER;
         let af_in = sanitize_flows(sf_in, allowed_flows);
+        let mut needs_index = false;
         let entry = self
             .unigrams
             .entry(word.to_string())
-            .or_insert_with(|| UserEntryItem {
-                key: word.to_string(),
-                code: code.to_string(),
-                freq: 0,
-                source_flags: sf_in,
-                allowed_flows: af_in,
+            .or_insert_with(|| {
+                needs_index = !code.is_empty();
+                UserEntryItem {
+                    key: word.to_string(),
+                    code: code.to_string(),
+                    freq: 0,
+                    source_flags: sf_in,
+                    allowed_flows: af_in,
+                }
             });
         if entry.code.is_empty() && !code.is_empty() {
             entry.code = code.to_string();
+            needs_index = true;
         }
         let (sf, af) = merge_masks(entry.source_flags, entry.allowed_flows, sf_in, af_in);
         entry.source_flags = sf;
@@ -134,6 +169,10 @@ impl UserDict {
 
         let w = self.unigram_weights.entry(word.to_string()).or_insert(0.0);
         *w += 1.0;
+
+        if needs_index {
+            self.index_word(code, word);
+        }
     }
 
     /// Records an independent commit observation in the staging pool.
@@ -190,17 +229,20 @@ impl UserDict {
         if rec.commit_ids.len() >= PROMOTION_COMMIT_THRESHOLD {
             let promoted = self.staging.remove(word).unwrap();
             let count = promoted.commit_ids.len() as u32;
+            let promoted_code = promoted.code.clone();
+            let promoted_key = promoted.key.clone();
             self.unigrams.insert(
-                promoted.key.clone(),
+                promoted_key.clone(),
                 UserEntryItem {
-                    key: promoted.key.clone(),
+                    key: promoted_key.clone(),
                     code: promoted.code,
                     freq: count,
                     source_flags: promoted.source_flags,
                     allowed_flows: sanitize_flows(promoted.source_flags, promoted.allowed_flows),
                 },
             );
-            self.unigram_weights.insert(promoted.key, count as f64);
+            self.unigram_weights.insert(promoted_key.clone(), count as f64);
+            self.index_word(&promoted_code, &promoted_key);
             return true;
         }
         false
@@ -295,7 +337,11 @@ impl UserDict {
         let factor = 2.0_f64.powf(-(elapsed_ms as f64) / (half_life_ms as f64));
         self.last_decay_ts_ms = now_ts_ms;
 
-        Self::decay_map(&mut self.unigrams, &mut self.unigram_weights, factor);
+        let removed_unigrams =
+            Self::decay_map(&mut self.unigrams, &mut self.unigram_weights, factor);
+        for (code, word) in removed_unigrams {
+            self.unindex_word(&code, &word);
+        }
         Self::decay_map(&mut self.bigrams, &mut self.bigram_weights, factor);
     }
 
@@ -303,7 +349,7 @@ impl UserDict {
         entries: &mut BTreeMap<String, UserEntryItem>,
         weights: &mut BTreeMap<String, f64>,
         factor: f64,
-    ) {
+    ) -> Vec<(String, String)> {
         let mut to_remove = Vec::new();
         for (k, e) in entries.iter_mut() {
             let w = weights.entry(k.clone()).or_insert(e.freq as f64);
@@ -314,32 +360,46 @@ impl UserDict {
                 e.freq = (*w).round().max(1.0) as u32;
             }
         }
+        let mut removed = Vec::with_capacity(to_remove.len());
         for k in to_remove {
-            entries.remove(&k);
             weights.remove(&k);
+            if let Some(entry) = entries.remove(&k) {
+                removed.push((entry.code, entry.key));
+            }
         }
+        removed
     }
 
     pub fn add_manual_word(&mut self, word: String, code: Option<String>) -> bool {
         if word.trim().is_empty() {
             return false;
         }
+        let new_code = code.unwrap_or_default();
+        if let Some(old_entry) = self.unigrams.get(&word) {
+            if old_entry.code != new_code {
+                let old_code = old_entry.code.clone();
+                self.unindex_word(&old_code, &word);
+            }
+        }
         self.unigrams.insert(
             word.clone(),
             UserEntryItem {
                 key: word.clone(),
-                code: code.unwrap_or_default(),
+                code: new_code.clone(),
                 freq: 1,
                 source_flags: SOURCE_USER,
                 allowed_flows: FLOW_LOCAL_DECODE | FLOW_OFFLINE_ASR_HOTWORD,
             },
         );
-        self.unigram_weights.insert(word, 1.0);
+        self.unigram_weights.insert(word.clone(), 1.0);
+        self.index_word(&new_code, &word);
         true
     }
 
     pub fn delete_unigram(&mut self, word: &str) {
-        self.unigrams.remove(word);
+        if let Some(removed) = self.unigrams.remove(word) {
+            self.unindex_word(&removed.code, word);
+        }
         self.unigram_weights.remove(word);
     }
 
@@ -363,6 +423,7 @@ impl UserDict {
         self.penalties.clear();
         self.unigram_weights.clear();
         self.bigram_weights.clear();
+        self.code_to_words.clear();
     }
 
     pub fn list_unigrams(&self, offset: u32, limit: u32) -> UserEntryPage {
@@ -419,6 +480,7 @@ impl UserDict {
         UserDictSnapshot {
             schema_version: 1,
             rust_gen: self.rust_gen,
+            active_restore_id: self.active_restore_id.clone(),
             last_decay_ts_ms: self.last_decay_ts_ms,
             unigrams,
             bigrams,
@@ -434,6 +496,7 @@ impl UserDict {
     pub fn from_snapshot(snap: UserDictSnapshot) -> Self {
         let mut d = Self {
             rust_gen: snap.rust_gen,
+            active_restore_id: snap.active_restore_id,
             last_decay_ts_ms: snap.last_decay_ts_ms,
             penalties: snap.penalties,
             ..Self::default()
@@ -445,6 +508,13 @@ impl UserDict {
                 .map(f64::from_bits)
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .unwrap_or(e.freq as f64);
+            if let Some(old) = d.unigrams.get(&e.key) {
+                if old.code != e.code {
+                    let old_code = old.code.clone();
+                    d.unindex_word(&old_code, &e.key);
+                }
+            }
+            d.index_word(&e.code, &e.key);
             d.unigram_weights.insert(e.key.clone(), w);
             d.unigrams.insert(
                 e.key.clone(),
@@ -500,6 +570,7 @@ impl UserDict {
                 .get(k)
                 .copied()
                 .unwrap_or(e.freq as f64);
+            let mut newly_indexed_code: Option<String> = None;
             if let Some(cur) = self.unigrams.get_mut(k) {
                 cur.freq = cur.freq.saturating_add(e.freq);
                 let (sf, af) = merge_masks(
@@ -512,13 +583,20 @@ impl UserDict {
                 cur.allowed_flows = af;
                 if cur.code.is_empty() && !e.code.is_empty() {
                     cur.code = e.code.clone();
+                    newly_indexed_code = Some(e.code.clone());
                 }
                 *self.unigram_weights.entry(k.clone()).or_insert(0.0) += other_w;
             } else {
                 let mut cloned = e.clone();
                 cloned.allowed_flows = sanitize_flows(cloned.source_flags, cloned.allowed_flows);
+                if !cloned.code.is_empty() {
+                    newly_indexed_code = Some(cloned.code.clone());
+                }
                 self.unigrams.insert(k.clone(), cloned);
                 self.unigram_weights.insert(k.clone(), other_w);
+            }
+            if let Some(code) = newly_indexed_code {
+                self.index_word(&code, k);
             }
         }
         for (k, e) in &other.bigrams {
@@ -586,17 +664,27 @@ impl PersonalLookup for UserDict {
     }
 
     fn user_words_for_code(&self, code: &str) -> Vec<(String, f32, u32, u32)> {
-        self.unigrams
-            .values()
-            .filter(|e| e.code == code)
-            .map(|e| (e.key.clone(), 0.0, e.source_flags, e.allowed_flows))
+        let Some(words) = self.code_to_words.get(code) else {
+            return Vec::new();
+        };
+        words
+            .iter()
+            .filter_map(|w| {
+                let e = self.unigrams.get(w)?;
+                Some((e.key.clone(), 0.0, e.source_flags, e.allowed_flows))
+            })
             .collect()
     }
 
     fn has_user_prefix(&self, prefix: &str) -> bool {
-        self.unigrams
-            .values()
-            .any(|e| !e.code.is_empty() && e.code.starts_with(prefix))
+        if prefix.is_empty() {
+            return !self.code_to_words.is_empty();
+        }
+        self.code_to_words
+            .range(prefix.to_string()..)
+            .next()
+            .map(|(k, _)| k.starts_with(prefix))
+            .unwrap_or(false)
     }
 }
 

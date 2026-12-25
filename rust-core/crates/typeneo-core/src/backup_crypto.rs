@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const KDF_ID_ARGON2ID: u8 = 1;
 pub const AEAD_ID_AES_256_GCM: u8 = 1;
@@ -254,6 +255,7 @@ pub fn open_tnbak(raw: &[u8], passphrase: &str) -> Result<DecryptedTnbak, ImeCor
 }
 
 pub fn atomic_write_file(dst_path: &Path, bytes: &[u8]) -> Result<(), ImeCoreError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = dst_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|_| ImeCoreError::IoError)?;
@@ -263,15 +265,17 @@ pub fn atomic_write_file(dst_path: &Path, bytes: &[u8]) -> Result<(), ImeCoreErr
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = dst_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("backup.tmp");
+    let tmp_name = format!(".{fname}.{}.{nanos}.{seq}.tmp", std::process::id());
     let tmp_path = dst_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join(format!(".{fname}.{}.{nanos}.tmp", std::process::id())))
-        .unwrap_or_else(|| PathBuf::from(format!(".{fname}.{}.{nanos}.tmp", std::process::id())));
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
     let res = (|| -> Result<(), ImeCoreError> {
         let mut f = File::create(&tmp_path).map_err(|_| ImeCoreError::IoError)?;
         f.write_all(bytes).map_err(|_| ImeCoreError::IoError)?;
@@ -285,6 +289,12 @@ pub fn atomic_write_file(dst_path: &Path, bytes: &[u8]) -> Result<(), ImeCoreErr
     if std::fs::rename(&tmp_path, dst_path).is_err() {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(ImeCoreError::IoError);
+    }
+    #[cfg(unix)]
+    if let Some(parent) = dst_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
     Ok(())
 }

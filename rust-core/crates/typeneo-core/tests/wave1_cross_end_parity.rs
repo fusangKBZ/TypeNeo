@@ -50,7 +50,7 @@ fn loads_a1_colab_golden_bundle_and_matches_scores() {
     assert!(manifest_path.is_file(), "missing {}", manifest_path.display());
 
     let core = TypeNeoCore::new(
-        bundle_dir.to_string_lossy().into_owned(),
+        "".into(),
         manifest_path.to_string_lossy().into_owned(),
         None,
     )

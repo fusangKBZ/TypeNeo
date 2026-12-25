@@ -5,6 +5,7 @@ pub mod dict_importer;
 pub mod engine;
 pub mod neural_rerank;
 pub mod overlay_trie;
+pub mod persistence;
 pub mod personal_stats;
 pub mod tngm_lm;
 pub mod touch_model;
@@ -25,8 +26,16 @@ pub use dict_importer::{
 };
 pub use engine::*;
 pub use neural_rerank::{
-    ManifestRerankBackend, RerankBackend, RerankModelManifest, RerankRequest, RerankScheduler,
-    DEFAULT_LATENCY_GUARD_MS,
+    extract_rerank_features, ManifestRerankBackend, OnnxRerankBackend, RerankBackend,
+    RerankModelManifest, RerankRequest, RerankScheduler, DEFAULT_LATENCY_GUARD_MS,
+    DEFAULT_RERANK_INPUT_DIM, MAX_RERANK_CACHE_ENTRIES,
+};
+pub use persistence::{
+    load_shards_registry, load_touch_calib, load_user_dict, read_active_restore_pointer,
+    save_shards_registry, save_touch_calib, save_user_dict, shards_registry_path,
+    touch_calib_path, user_dict_path, ActiveRestorePointer, PersistedShardRecord,
+    ShardsRegistryFile, CORE_SHARD_ID, PERSONAL_DIR_NAME, SHARDS_REGISTRY_FILE, TOUCH_CALIB_FILE,
+    USER_DICT_FILE,
 };
 pub use overlay_trie::{
     merge_entry_masks, sanitize_entry_flows, CoreDict, MergedLexEntry, OverlayShard, OverlayTrie,
