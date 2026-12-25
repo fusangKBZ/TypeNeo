@@ -45,6 +45,11 @@ class TypeNeoImeService : InputMethodService() {
         super.onFinishInputView(finishingInput)
     }
 
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        delegate.onComputeInsets(outInsets)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (delegate.onKeyDown(keyCode, event)) return true
         return super.onKeyDown(keyCode, event)

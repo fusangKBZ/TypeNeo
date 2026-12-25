@@ -1,5 +1,6 @@
 package com.typeneo.ime.host
 
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
@@ -15,15 +16,22 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.typeneo.ai.AiTextClient
+import com.typeneo.ai.AsrRouter
+import com.typeneo.ai.ByokGateway
+import com.typeneo.ai.ContextProvider
+import com.typeneo.ai.PrivacySanitizer
 import com.typeneo.contracts.DefaultKeyboardKind
 import com.typeneo.contracts.GraphemeCount
 import com.typeneo.contracts.InputCapabilityPolicy
 import com.typeneo.contracts.InputTarget
 import com.typeneo.contracts.PendingIntentKind
+import com.typeneo.contracts.SubPanelHost
 import com.typeneo.contracts.SubPanelId
+import com.typeneo.contracts.ThemeTokens
 import com.typeneo.contracts.TypeNeoPrefs
-import com.typeneo.di.PolicySynthesizer
 import com.typeneo.di.InMemoryPrefStore
+import com.typeneo.di.PolicySynthesizer
 import com.typeneo.ime.guard.AndroidInputConnectionPort
 import com.typeneo.ime.guard.EditorGuard
 import com.typeneo.ime.keyboard.EnShiftState
@@ -31,11 +39,44 @@ import com.typeneo.ime.keyboard.KeyboardCanvasView
 import com.typeneo.ime.keyboard.KeyboardEventListener
 import com.typeneo.ime.keyboard.KeyboardMode
 import com.typeneo.ime.keyboard.SwipeBubbleOverlay
+import com.typeneo.ime.panels.AndroidKeyFeedbackDriver
+import com.typeneo.ime.panels.AndroidSystemClipboard
+import com.typeneo.ime.panels.AskAiPanelController
+import com.typeneo.ime.panels.AskAiPanelView
+import com.typeneo.ime.panels.BigBangPanelView
+import com.typeneo.ime.panels.BigBangSelectionController
+import com.typeneo.ime.panels.ClipboardPanelController
+import com.typeneo.ime.panels.ClipboardPanelView
+import com.typeneo.ime.panels.CursorPanelController
+import com.typeneo.ime.panels.CursorPanelView
+import com.typeneo.ime.panels.EmojiPanelController
+import com.typeneo.ime.panels.EmojiPanelView
+import com.typeneo.ime.panels.InMemoryAskBuffer
+import com.typeneo.ime.panels.KeyFeedbackController
+import com.typeneo.ime.panels.Numpad123Controller
+import com.typeneo.ime.panels.Numpad123PanelView
+import com.typeneo.ime.panels.QuickMenuCallbacks
+import com.typeneo.ime.panels.QuickMenuController
+import com.typeneo.ime.panels.QuickMenuPanelView
+import com.typeneo.ime.panels.RewritePanelController
+import com.typeneo.ime.panels.RewritePanelView
+import com.typeneo.ime.panels.SymbolsPanelController
+import com.typeneo.ime.panels.SymbolsPanelView
 import com.typeneo.ime.topbar.SuffixSuggester
 import com.typeneo.ime.topbar.TopBarActionCallbacks
 import com.typeneo.ime.topbar.TopBarMode
 import com.typeneo.ime.topbar.TopBarStateMachine
 import com.typeneo.ime.topbar.TopBarUiState
+import com.typeneo.ime.voice.ImePcmRecorder
+import com.typeneo.ime.voice.VoiceInsetsHelper
+import com.typeneo.ime.voice.VoiceOverlayView
+import com.typeneo.ime.voice.VoiceSessionController
+import com.typeneo.ime.voice.VoiceSessionObserver
+import com.typeneo.ime.voice.VoiceSessionTxn
+import com.typeneo.ime.voice.VoiceTerminalEvent
+import com.typeneo.settings.SettingsActivity
+import com.typeneo.storage.InMemoryClipboardStore
+import com.typeneo.storage.InMemoryPhraseStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -84,9 +125,82 @@ class TypeNeoImeServiceDelegate(
         hostSupportsComposing = true,
     )
 
+    private val clipboardStore = InMemoryClipboardStore()
+    private val phraseStore = InMemoryPhraseStore()
+    private val privacySanitizer = PrivacySanitizer()
+    private val byokGateway = ByokGateway(prefsProvider = { prefStore.prefs.value })
+    private val aiTextClient = AiTextClient(gateway = byokGateway, sanitizer = privacySanitizer)
+    private val asrRouter = AsrRouter(gateway = byokGateway, sanitizer = privacySanitizer, aiTextClient = aiTextClient)
+    private val askBuffer = InMemoryAskBuffer()
+    private val contextProvider: ContextProvider by lazy { ContextProvider(editorGuard) }
+    private val systemClipboard: AndroidSystemClipboard by lazy { AndroidSystemClipboard(service) }
+    private val keyFeedbackDriver: AndroidKeyFeedbackDriver by lazy { AndroidKeyFeedbackDriver(service) }
+    private val keyFeedbackController: KeyFeedbackController by lazy { KeyFeedbackController(prefStore, keyFeedbackDriver) }
+
+    val voiceController: VoiceSessionController by lazy {
+        VoiceSessionController(
+            dispatcher = editorGuard,
+            asrRouter = asrRouter,
+            observer = object : VoiceSessionObserver {
+                override fun onPartialPreview(voiceTxnId: Long, captureId: Long, text: String, hostSupportsComposing: Boolean) {
+                    scope.launch { voiceOverlayView?.updateLiveText(text) }
+                }
+
+                override fun onTerminal(event: VoiceTerminalEvent) {
+                    scope.launch {
+                        pcmRecorder.stop()
+                        voiceOverlayView?.hideOverlay()
+                        event.notice?.let { Toast.makeText(service, it, Toast.LENGTH_SHORT).show() }
+                    }
+                }
+            },
+        )
+    }
+
+    private val pcmRecorder: ImePcmRecorder by lazy {
+        ImePcmRecorder(
+            asrRouter = asrRouter,
+            onPipeError = { vTxnId, cId, reason -> voiceController.onPipeError(vTxnId, cId, reason) },
+        )
+    }
+
+    private val subPanelHost: SubPanelHost = object : SubPanelHost {
+        override fun openPanel(panelId: SubPanelId, preserveTarget: Boolean) {
+            if (panelId == SubPanelId.KEYBOARD) {
+                closeToActiveKeyboard()
+                return
+            }
+            val target = if (preserveTarget) editorGuard.currentTarget() else InputTarget.HOST_EDITOR
+            showSubPanel(panelId, target)
+        }
+
+        override fun closeToActiveKeyboard() {
+            subPanelContainer?.removeAllViews()
+            subPanelContainer?.visibility = View.GONE
+            keyboardView?.visibility = View.VISIBLE
+            activeSubPanel = SubPanelId.KEYBOARD
+            topBarMachine.closeSubPanelHeader()
+        }
+
+        override fun setAskPanelExpanded(expanded: Boolean) {
+            askController?.setExpanded(expanded)
+        }
+
+        override fun setAskKeyboardDocked(docked: Boolean) {
+            keyboardView?.visibility = if (docked) View.VISIBLE else View.GONE
+        }
+
+        override fun showToast(message: String) {
+            Toast.makeText(service, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     val editorGuard: EditorGuard = EditorGuard(
         initialPolicy = initialPolicy,
         clockMs = { SystemClock.elapsedRealtime() },
+        onExternalEditListener = { target, reason ->
+            voiceController.onExternalOrManualEdit(target, reason)
+        },
         onReconciledListener = { event -> topBarMachine.onCommitRangesReconciled(event) },
     )
 
@@ -99,6 +213,7 @@ class TypeNeoImeServiceDelegate(
 
         override fun onOpenSubPanel(target: InputTarget, panelId: SubPanelId) {
             topBarMachine.openSubPanelHeader(panelId, panelLabel(panelId))
+            showSubPanel(panelId, target)
         }
 
         override fun onPerformEnterAction(target: InputTarget) {
@@ -132,6 +247,10 @@ class TypeNeoImeServiceDelegate(
     private var tempSylBarView: LinearLayout? = null
     private var swipeBubbleView: TextView? = null
     private var keyboardView: KeyboardCanvasView? = null
+    private var subPanelContainer: FrameLayout? = null
+    private var voiceOverlayView: VoiceOverlayView? = null
+    private var activeSubPanel: SubPanelId = SubPanelId.KEYBOARD
+    private var askController: AskAiPanelController? = null
 
     private var currentEditorInfo: EditorInfo? = null
     private var currentPolicy: InputCapabilityPolicy = initialPolicy
@@ -271,6 +390,16 @@ class TypeNeoImeServiceDelegate(
             }
         }
         column.addView(kbd)
+
+        // Equal-height sub-panel host container (inherits originating InputTarget)
+        val panelHost = FrameLayout(service).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            visibility = View.GONE
+        }
+        column.addView(panelHost)
         root.addView(column)
 
         // Outer floating pinyin & temp syllable stack positioned at TopBar edge
@@ -311,6 +440,32 @@ class TypeNeoImeServiceDelegate(
             ),
         )
 
+        // 5-bubble full-screen voice overlay (compact fallback in split-screen/short windows)
+        val voiceOverlay = VoiceOverlayView(service).apply {
+            syncLanguages(prefs)
+            onActionSelected = { action ->
+                pcmRecorder.stop()
+                if (action == com.typeneo.ime.voice.VoiceOrbAction.CANCEL) {
+                    voiceController.cancel("ORB_CANCEL")
+                } else {
+                    val lang = when (action) {
+                        com.typeneo.ime.voice.VoiceOrbAction.TRANSLATE_LEFT -> prefStore.prefs.value.voiceLeftLang
+                        com.typeneo.ime.voice.VoiceOrbAction.TRANSLATE_RIGHT -> prefStore.prefs.value.voiceRightLang
+                        else -> null
+                    }
+                    voiceController.finishRecording(action?.toVoicePostActionOrNull(), targetLangCode = lang)
+                }
+                hideOverlay()
+            }
+        }
+        root.addView(
+            voiceOverlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
         rootFrame = root
         topBarRow = topBar
         candidateRow = candRow
@@ -319,6 +474,8 @@ class TypeNeoImeServiceDelegate(
         tempSylBarView = tempSylBar
         swipeBubbleView = bubble
         keyboardView = kbd
+        subPanelContainer = panelHost
+        voiceOverlayView = voiceOverlay
 
         return root
     }
@@ -350,7 +507,14 @@ class TypeNeoImeServiceDelegate(
             connection = connPort,
             policy = policy,
         )
+        editorGuard.attachAsk(
+            sessionId = managed.sessionId,
+            buffer = askBuffer,
+            policy = policy,
+        )
         editorGuard.switchTarget(InputTarget.HOST_EDITOR)
+        subPanelHost.closeToActiveKeyboard()
+        voiceOverlayView?.hideOverlay()
 
         topBarMachine.onBoxSwitched()
         topBarMachine.attachSession(InputTarget.HOST_EDITOR, managed.sessionId, managed.session, policy)
@@ -393,10 +557,27 @@ class TypeNeoImeServiceDelegate(
 
     fun onFinishInputView(finishingInput: Boolean) {
         val now = SystemClock.elapsedRealtime()
+        pcmRecorder.stop()
+        voiceController.onExternalOrManualEdit(editorGuard.currentTarget(), "FINISH_INPUT_VIEW")
+        voiceOverlayView?.hideOverlay()
+        subPanelHost.closeToActiveKeyboard()
         topBarMachine.onBoxSwitched()
         editorGuard.detachHost()
         engineAdapter.endAllSessions(now)
         swipeBubbleView?.visibility = View.GONE
+    }
+
+    fun onComputeInsets(outInsets: InputMethodService.Insets) {
+        val root = rootFrame ?: return
+        val kbdH = keyboardView?.height?.takeIf { it > 0 }
+            ?: dp(prefStore.prefs.value.heightTier.totalHeightDp, service.resources.displayMetrics.density)
+        val state = VoiceInsetsHelper.compute(
+            windowWidth = root.width,
+            windowHeight = root.height,
+            keyboardHeight = kbdH,
+            overlayOpen = voiceOverlayView?.isOverlayOpen == true,
+        )
+        VoiceInsetsHelper.applyTo(outInsets, state)
     }
 
     fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -493,12 +674,45 @@ class TypeNeoImeServiceDelegate(
         }
 
         override fun onVoiceStart() {
-            // Voice overlay wired by A3-04 / VoiceOverlayView
+            if (!currentPolicy.allowVoice) {
+                Toast.makeText(service, "当前输入框已禁用语音输入", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val overlay = voiceOverlayView ?: return
+            overlay.syncLanguages(prefStore.prefs.value)
+            overlay.showOverlay()
+            voiceController.startVoiceSession(
+                hotwordProvider = { _ -> emptyList() },
+                onAsrHandleReady = { txn, handle ->
+                    pcmRecorder.start(txn.voiceTxnId, txn.captureId, handle)
+                },
+            )
         }
 
-        override fun onVoiceMove(rawX: Float, rawY: Float) = Unit
+        override fun onVoiceMove(rawX: Float, rawY: Float) {
+            voiceOverlayView?.handlePointerMove(rawX, rawY)
+        }
 
-        override fun onVoiceEnd(cancelled: Boolean) = Unit
+        override fun onVoiceEnd(cancelled: Boolean) {
+            val overlay = voiceOverlayView ?: return
+            val selected = if (cancelled) {
+                overlay.handlePointerCancel()
+            } else {
+                overlay.activeAction
+            }
+            pcmRecorder.stop()
+            if (cancelled || selected == com.typeneo.ime.voice.VoiceOrbAction.CANCEL) {
+                voiceController.cancel("VOICE_END_CANCEL")
+            } else {
+                val lang = when (selected) {
+                    com.typeneo.ime.voice.VoiceOrbAction.TRANSLATE_LEFT -> prefStore.prefs.value.voiceLeftLang
+                    com.typeneo.ime.voice.VoiceOrbAction.TRANSLATE_RIGHT -> prefStore.prefs.value.voiceRightLang
+                    else -> null
+                }
+                voiceController.finishRecording(selected?.toVoicePostActionOrNull(), targetLangCode = lang)
+            }
+            overlay.hideOverlay()
+        }
 
         override fun onBackspaceTap() {
             if (!topBarMachine.onBackspaceKeyInComposing()) {
@@ -605,6 +819,144 @@ class TypeNeoImeServiceDelegate(
             keyFontScale = prefs.keyFontScale
             allowVoice = policy.allowVoice
         }
+        voiceOverlayView?.syncLanguages(prefs)
+    }
+
+    private fun currentThemeTokens(): ThemeTokens {
+        val p = prefStore.prefs.value
+        return ThemeTokens(
+            isDark = p.darkMode,
+            keyboardHeightDp = p.heightTier.totalHeightDp,
+            askExpandedMaxHeightDp = 448,
+            opacity = p.opacity,
+            keyFontScale = p.keyFontScale,
+        )
+    }
+
+    private fun showSubPanel(panelId: SubPanelId, originatingTarget: InputTarget) {
+        val host = subPanelContainer ?: return
+        val tokens = currentThemeTokens()
+        val view: View = when (panelId) {
+            SubPanelId.NUMPAD_123 -> Numpad123PanelView(
+                service,
+                Numpad123Controller(originatingTarget, editorGuard, subPanelHost),
+                tokens,
+            )
+
+            SubPanelId.SYMBOLS -> SymbolsPanelView(
+                service,
+                SymbolsPanelController(originatingTarget, editorGuard, subPanelHost),
+                tokens,
+            )
+
+            SubPanelId.EMOJI -> EmojiPanelView(
+                service,
+                EmojiPanelController(originatingTarget, editorGuard, subPanelHost),
+                tokens,
+            )
+
+            SubPanelId.CURSOR_EDIT -> CursorPanelView(
+                service,
+                CursorPanelController(originatingTarget, editorGuard, clipboardStore, systemClipboard, subPanelHost),
+                tokens,
+            )
+
+            SubPanelId.CLIPBOARD -> ClipboardPanelView(
+                service,
+                ClipboardPanelController(
+                    originatingTarget = originatingTarget,
+                    dispatcher = editorGuard,
+                    clipboardStore = clipboardStore,
+                    subPanelHost = subPanelHost,
+                    onLaunchBigBang = { text, target ->
+                        showBigBangPanel(text, target)
+                    },
+                ),
+                tokens,
+            )
+
+            SubPanelId.BIG_BANG -> {
+                val sample = clipboardStore.listByBucket(com.typeneo.contracts.ClipboardBucket.RECENT, 1)
+                    .firstOrNull()?.text ?: ""
+                showBigBangPanel(sample, originatingTarget)
+                return
+            }
+
+            SubPanelId.QUICK_MENU -> QuickMenuPanelView(
+                service,
+                QuickMenuController(
+                    originatingTarget = originatingTarget,
+                    prefStore = prefStore,
+                    phraseStore = phraseStore,
+                    dispatcher = editorGuard,
+                    subPanelHost = subPanelHost,
+                    feedbackController = keyFeedbackController,
+                    callbacks = object : QuickMenuCallbacks {
+                        override fun onOpenSettings() {
+                            val intent = Intent(service, SettingsActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            runCatching { service.startActivity(intent) }
+                        }
+
+                        override fun onOpenByokSettings() = onOpenSettings()
+                    },
+                ),
+                tokens,
+            )
+
+            SubPanelId.REWRITE -> {
+                val ctrl = RewritePanelController(
+                    originatingTarget = originatingTarget,
+                    dispatcher = editorGuard,
+                    aiClient = aiTextClient,
+                    contextProvider = contextProvider,
+                    sanitizer = privacySanitizer,
+                    systemClipboard = systemClipboard,
+                    clipboardStore = clipboardStore,
+                    subPanelHost = subPanelHost,
+                )
+                ctrl.open()
+                RewritePanelView(service, ctrl, tokens)
+            }
+
+            SubPanelId.ASK_AI -> {
+                val ctrl = askController ?: AskAiPanelController(
+                    dispatcher = editorGuard,
+                    askBuffer = askBuffer,
+                    aiClient = aiTextClient,
+                    contextProvider = contextProvider,
+                    sanitizer = privacySanitizer,
+                    systemClipboard = systemClipboard,
+                    clipboardStore = clipboardStore,
+                    subPanelHost = subPanelHost,
+                    onTargetChanged = { nextTarget -> editorGuard.switchTarget(nextTarget) },
+                ).also { askController = it }
+                ctrl.open()
+                AskAiPanelView(service, ctrl, tokens)
+            }
+
+            else -> return
+        }
+
+        activeSubPanel = panelId
+        host.removeAllViews()
+        host.addView(view)
+        host.visibility = View.VISIBLE
+        keyboardView?.visibility = if (panelId == SubPanelId.ASK_AI) View.VISIBLE else View.GONE
+    }
+
+    private fun showBigBangPanel(sourceText: String, target: InputTarget) {
+        val host = subPanelContainer ?: return
+        val tokens = currentThemeTokens()
+        val ctrl = BigBangSelectionController(target, sourceText)
+        val view = BigBangPanelView(service, ctrl, editorGuard, clipboardStore, systemClipboard, subPanelHost, tokens)
+        activeSubPanel = SubPanelId.BIG_BANG
+        host.removeAllViews()
+        host.addView(view)
+        host.visibility = View.VISIBLE
+        keyboardView?.visibility = View.GONE
+        topBarMachine.openSubPanelHeader(SubPanelId.BIG_BANG, panelLabel(SubPanelId.BIG_BANG))
     }
 
     private fun renderTopBarState(state: TopBarUiState) {

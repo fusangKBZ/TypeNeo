@@ -1,0 +1,852 @@
+package com.typeneo.ime.panels
+
+import android.view.WindowManager
+import com.typeneo.ai.ContextProvider
+import com.typeneo.ai.PrivacySanitizer
+import com.typeneo.contracts.AiActionTxn
+import com.typeneo.contracts.AiTextClientPort
+import com.typeneo.contracts.ClipboardBucket
+import com.typeneo.contracts.DefaultKeyboardKind
+import com.typeneo.contracts.EditorSnapshot
+import com.typeneo.contracts.GraphemeCount
+import com.typeneo.contracts.InputActionDispatcher
+import com.typeneo.contracts.InputCapabilityPolicy
+import com.typeneo.contracts.InputTarget
+import com.typeneo.contracts.PermissionProxyPort
+import com.typeneo.contracts.ProbeErrorKind
+import com.typeneo.contracts.RangeConfidence
+import com.typeneo.contracts.ReadResult
+import com.typeneo.contracts.RuntimePermissionKind
+import com.typeneo.contracts.ScopedRead
+import com.typeneo.contracts.SubPanelHost
+import com.typeneo.contracts.SubPanelId
+import com.typeneo.contracts.TypeNeoPrefs
+import com.typeneo.contracts.Utf16Range
+import com.typeneo.contracts.WriteOutcome
+import com.typeneo.contracts.WriteResult
+import com.typeneo.di.InMemoryPrefStore
+import com.typeneo.ime.capsule.CapsuleSyncState
+import com.typeneo.ime.capsule.FloatCapsuleController
+import com.typeneo.ime.capsule.FloatOverlayHostPort
+import com.typeneo.ime.guard.EditorGuard
+import com.typeneo.storage.InMemoryClipboardStore
+import com.typeneo.storage.InMemoryPhraseStore
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PanelsBigBangAndAskTest {
+
+    // ==================== Fakes ====================
+
+    private class FakeSystemClipboard : SystemClipboardPort {
+        var value: String? = null
+        override fun setText(text: String) {
+            this.value = text
+        }
+
+        override fun getText(): String? = value
+    }
+
+    private class FakeSubPanelHost : SubPanelHost {
+        val openedPanels = mutableListOf<Pair<SubPanelId, Boolean>>()
+        val toasts = mutableListOf<String>()
+        var closedCount = 0
+        var askExpanded = false
+        var askDocked = false
+
+        override fun openPanel(panelId: SubPanelId, preserveTarget: Boolean) {
+            openedPanels.add(panelId to preserveTarget)
+        }
+
+        override fun closeToActiveKeyboard() {
+            closedCount++
+        }
+
+        override fun setAskPanelExpanded(expanded: Boolean) {
+            askExpanded = expanded
+        }
+
+        override fun setAskKeyboardDocked(docked: Boolean) {
+            askDocked = docked
+        }
+
+        override fun showToast(message: String) {
+            toasts.add(message)
+        }
+    }
+
+    private class FakeDispatcher(
+        var policy: InputCapabilityPolicy = defaultPolicy(),
+        var activeTarget: InputTarget = InputTarget.HOST_EDITOR,
+        var hostText: String = "",
+        var hostSelection: Utf16Range = Utf16Range(0, 0),
+        var hostSessionId: Long = 1L,
+        var hostEditVersion: Long = 1L,
+        var askSessionId: Long = 10L,
+        var askEditVersion: Long = 1L,
+        val askBuffer: InMemoryAskBuffer = InMemoryAskBuffer(),
+        var hostDraftSnippetMode: Boolean = false,
+        var hostSnippetAnchor: Utf16Range = Utf16Range(0, 0),
+        var hostContextHashOverride: Long? = null,
+    ) : InputActionDispatcher {
+        val hostCommits = mutableListOf<String>()
+        val askCommits = mutableListOf<String>()
+        val crossTargetCommits = mutableListOf<Pair<Long, String>>()
+        val manualEdits = mutableListOf<Pair<InputTarget, String>>()
+        val cursorMoves = mutableListOf<Triple<InputTarget, Int, Boolean>>()
+        var getDraftCalls = 0
+
+        override fun currentTarget(): InputTarget = activeTarget
+
+        override fun currentPolicy(): InputCapabilityPolicy = policy
+
+        override fun snapshot(target: InputTarget): EditorSnapshot {
+            return if (target == InputTarget.ASK_PANEL) {
+                EditorSnapshot(
+                    target = InputTarget.ASK_PANEL,
+                    sessionId = askSessionId,
+                    editVersion = askEditVersion,
+                    policyRev = policy.policyRev,
+                    editorInfo = null,
+                    selection = askBuffer.currentSelection(),
+                    fullDraftHash = EditorGuard.fnv1a64(askBuffer.currentText()),
+                    contextWindowHash = null,
+                )
+            } else {
+                EditorSnapshot(
+                    target = InputTarget.HOST_EDITOR,
+                    sessionId = hostSessionId,
+                    editVersion = hostEditVersion,
+                    policyRev = policy.policyRev,
+                    editorInfo = null,
+                    selection = hostSelection,
+                    fullDraftHash = if (hostDraftSnippetMode) null else EditorGuard.fnv1a64(hostText),
+                    contextWindowHash = hostContextHashOverride,
+                )
+            }
+        }
+
+        override fun onExternalOrManualEdit(target: InputTarget, reason: String) {
+            manualEdits.add(target to reason)
+        }
+
+        override fun commitText(target: InputTarget, text: String, newCursorPosition: Int): WriteOutcome {
+            if (target == InputTarget.ASK_PANEL) {
+                askCommits.add(text)
+                askBuffer.commitText(text)
+                askEditVersion++
+                return WriteOutcome(WriteResult.COMMITTED, askBuffer.currentSelection(), RangeConfidence.VERIFIED, 1L)
+            }
+            hostCommits.add(text)
+            val s = minOf(hostSelection.start, hostSelection.end).coerceIn(0, hostText.length)
+            val e = maxOf(hostSelection.start, hostSelection.end).coerceIn(s, hostText.length)
+            hostText = hostText.substring(0, s) + text + hostText.substring(e)
+            val next = s + text.length
+            hostSelection = Utf16Range(next, next)
+            hostEditVersion++
+            return WriteOutcome(WriteResult.COMMITTED, Utf16Range(s, next), RangeConfidence.OPTIMISTIC, 1L)
+        }
+
+        override fun setComposingText(target: InputTarget, text: String): WriteOutcome {
+            if (target == InputTarget.ASK_PANEL) askBuffer.setComposing(text)
+            return WriteOutcome(WriteResult.COMMITTED, null, RangeConfidence.OPTIMISTIC, 1L)
+        }
+
+        override fun finishComposingText(target: InputTarget): WriteOutcome {
+            if (target == InputTarget.ASK_PANEL) askBuffer.finishComposing()
+            return WriteOutcome(WriteResult.COMMITTED, null, RangeConfidence.OPTIMISTIC, 1L)
+        }
+
+        override fun deleteGraphemesBefore(target: InputTarget, count: GraphemeCount): WriteOutcome {
+            if (target == InputTarget.ASK_PANEL) {
+                askBuffer.deleteGraphemesBefore(count)
+                askEditVersion++
+            } else {
+                hostEditVersion++
+            }
+            return WriteOutcome(WriteResult.COMMITTED, null, RangeConfidence.OPTIMISTIC, 1L)
+        }
+
+        override fun moveCursorByGraphemes(target: InputTarget, delta: Int, extendSelection: Boolean): Boolean {
+            cursorMoves.add(Triple(target, delta, extendSelection))
+            if (target == InputTarget.ASK_PANEL) {
+                askBuffer.moveCursorByGraphemes(delta, extendSelection)
+            }
+            return true
+        }
+
+        override fun getTextBeforeCursor(target: InputTarget, maxChars: Int): ReadResult {
+            if (!policy.allowContextRead) return ReadResult.ForbiddenByPolicy
+            val txt = if (target == InputTarget.ASK_PANEL) askBuffer.currentText() else hostText
+            return ReadResult.Ok(txt.takeLast(maxChars))
+        }
+
+        override fun getSelectedText(target: InputTarget): ReadResult {
+            if (target == InputTarget.HOST_EDITOR && !policy.allowContextRead) {
+                return ReadResult.ForbiddenByPolicy
+            }
+            val txt = if (target == InputTarget.ASK_PANEL) askBuffer.currentText() else hostText
+            val sel = if (target == InputTarget.ASK_PANEL) askBuffer.currentSelection() else hostSelection
+            val s = minOf(sel.start, sel.end).coerceIn(0, txt.length)
+            val e = maxOf(sel.start, sel.end).coerceIn(s, txt.length)
+            return ReadResult.Ok(txt.substring(s, e))
+        }
+
+        override fun getDraftWithScope(target: InputTarget): ScopedRead {
+            getDraftCalls++
+            if (target == InputTarget.HOST_EDITOR && !policy.allowContextRead) {
+                return ScopedRead.Unreadable("forbidden_by_policy")
+            }
+            if (target == InputTarget.HOST_EDITOR && hostDraftSnippetMode) {
+                val s = hostSnippetAnchor.start.coerceIn(0, hostText.length)
+                val e = hostSnippetAnchor.end.coerceIn(s, hostText.length)
+                val hash = hostContextHashOverride ?: EditorGuard.fnv1a64(hostText)
+                return ScopedRead.PartialSnippet(hostText.substring(s, e), Utf16Range(s, e), hash)
+            }
+            val txt = if (target == InputTarget.ASK_PANEL) askBuffer.currentText() else hostText
+            return ScopedRead.FullText(txt, EditorGuard.fnv1a64(txt))
+        }
+
+        override fun getCursorCapsMode(target: InputTarget): Int = 0
+
+        override fun performEditorAction(target: InputTarget, imeAction: Int): Boolean =
+            target == InputTarget.HOST_EDITOR
+
+        override fun commitCrossTargetToHost(expectedHostSessionId: Long, text: String): WriteOutcome {
+            crossTargetCommits.add(expectedHostSessionId to text)
+            if (expectedHostSessionId != hostSessionId) {
+                return WriteOutcome(WriteResult.CANCELLED, null, RangeConfidence.UNKNOWN, 1L)
+            }
+            return commitText(InputTarget.HOST_EDITOR, text, 1)
+        }
+    }
+
+    private class ScriptedAiClient : AiTextClientPort {
+        data class PendingCall(
+            val txn: AiActionTxn,
+            val historyPairs: List<Pair<String, String>>,
+            val onDelta: (Long, String) -> Unit,
+            val onComplete: (Long, String) -> Unit,
+            val onError: (Long, ProbeErrorKind, String) -> Unit,
+        )
+
+        val rewriteCalls = mutableListOf<PendingCall>()
+        val askCalls = mutableListOf<PendingCall>()
+        val cancelledIds = mutableListOf<Long>()
+
+        override fun streamRewrite(
+            txn: AiActionTxn,
+            styleId: String,
+            onDelta: (Long, String) -> Unit,
+            onComplete: (Long, String) -> Unit,
+            onError: (Long, ProbeErrorKind, String) -> Unit,
+        ) {
+            rewriteCalls.add(PendingCall(txn, emptyList(), onDelta, onComplete, onError))
+        }
+
+        override fun streamAsk(
+            txn: AiActionTxn,
+            historyPairs: List<Pair<String, String>>,
+            onDelta: (Long, String) -> Unit,
+            onComplete: (Long, String) -> Unit,
+            onError: (Long, ProbeErrorKind, String) -> Unit,
+        ) {
+            askCalls.add(PendingCall(txn, historyPairs, onDelta, onComplete, onError))
+        }
+
+        override fun cancelRequest(aiTxnId: Long) {
+            cancelledIds.add(aiTxnId)
+        }
+    }
+
+    private class FakeFrameScheduler : FrameLoopScheduler {
+        var scheduledCount = 0
+        var cancelledCount = 0
+        var isPending = false
+
+        override fun scheduleNext(callback: () -> Unit) {
+            scheduledCount++
+            isPending = true
+        }
+
+        override fun cancel() {
+            cancelledCount++
+            isPending = false
+        }
+    }
+
+    // ==================== G-2 & Dual-Target AskAI Tests ====================
+
+    @Test
+    fun g2_askPanelExpandedSubPanelsAndCollapseResumeNeverWriteToHost() {
+        val dispatcher = FakeDispatcher(hostText = "宿主已有草稿", hostSelection = Utf16Range(6, 6))
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        val host = FakeSubPanelHost()
+        val clipStore = InMemoryClipboardStore()
+        val sysClip = FakeSystemClipboard()
+        val recomputeEvents = mutableListOf<Pair<InputTarget, Long>>()
+
+        val ask = AskAiPanelController(
+            dispatcher = dispatcher,
+            askBuffer = dispatcher.askBuffer,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = sysClip,
+            clipboardStore = clipStore,
+            subPanelHost = host,
+            onBatchRecomputeRequested = { t, convId -> recomputeEvents.add(t to convId) },
+            onTargetChanged = { dispatcher.activeTarget = it },
+        )
+
+        assertEquals(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, AskAiPanelController.REQUIRED_WINDOW_FLAGS)
+        assertTrue(ask.open())
+        ask.setExpanded(true)
+        ask.setKeyboardDocked(true)
+        assertEquals(InputTarget.ASK_PANEL, dispatcher.activeTarget)
+
+        // Open 123 Numpad, Symbols, Emoji inheriting ASK_PANEL target
+        val numpad = Numpad123Controller(dispatcher.activeTarget, dispatcher, host)
+        val symbols = SymbolsPanelController(dispatcher.activeTarget, dispatcher, host)
+        val emoji = EmojiPanelController(dispatcher.activeTarget, dispatcher, host)
+        numpad.pressKey("42")
+        symbols.pressSymbol("？")
+        emoji.pressEmoji("✨")
+
+        assertTrue(dispatcher.hostCommits.isEmpty())
+        assertEquals("42？✨", dispatcher.askBuffer.currentText())
+
+        // Complete first AI turn
+        ai.askCalls.last().onComplete(ai.askCalls.last().txn.aiTxnId, "AI回答内容")
+        assertEquals(1, ask.uiState.turns.size)
+
+        // Collapse & resume preserves history and fires batch recompute without writing host
+        val recomputeBeforeCollapse = recomputeEvents.size
+        ask.collapse()
+        assertFalse(ask.uiState.isOpen)
+        assertEquals(InputTarget.HOST_EDITOR, dispatcher.activeTarget)
+        assertTrue(dispatcher.hostCommits.isEmpty())
+        assertEquals(1, ask.uiState.turns.size)
+
+        assertTrue(ask.open())
+        assertTrue(recomputeEvents.size > recomputeBeforeCollapse)
+        assertTrue(dispatcher.hostCommits.isEmpty())
+        assertEquals("宿主已有草稿", dispatcher.hostText)
+
+        // Explicit cross-target commit writes to host ONCE
+        val out = ask.commitTurnToHost(0)
+        assertEquals(WriteResult.COMMITTED, out?.result)
+        assertEquals(listOf(1L to "AI回答内容"), dispatcher.crossTargetCommits)
+    }
+
+    @Test
+    fun askPanelEmailBoxOpensEmptyPromptAndOptInAttachesHostText() {
+        val dispatcher = FakeDispatcher(
+            policy = defaultPolicy(askDefaultEmptyPrompt = true),
+            hostText = "alice@example.com",
+            hostSelection = Utf16Range(17, 17),
+        )
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        val ask = AskAiPanelController(
+            dispatcher = dispatcher,
+            askBuffer = dispatcher.askBuffer,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = FakeSystemClipboard(),
+            clipboardStore = InMemoryClipboardStore(),
+            subPanelHost = FakeSubPanelHost(),
+        )
+
+        assertTrue(ask.open())
+        assertTrue(ask.uiState.isEmailOrUriEmptyDefault)
+        assertTrue(ask.uiState.turns.isEmpty())
+        assertTrue(ai.askCalls.isEmpty())
+        assertEquals(0, dispatcher.getDraftCalls)
+
+        // Explicit opt-in attaches host text
+        assertTrue(ask.attachHostTextAndSend())
+        assertEquals(1, ai.askCalls.size)
+        assertEquals(1, dispatcher.getDraftCalls)
+    }
+
+    @Test
+    fun askPanelIncognitoEnforcesSingleTurnZeroHistoryAndNewChatInvalidatesStaleStream() {
+        val dispatcher = FakeDispatcher(
+            policy = defaultPolicy(askSingleTurnOnly = true, askDefaultEmptyPrompt = true),
+        )
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        val ask = AskAiPanelController(
+            dispatcher = dispatcher,
+            askBuffer = dispatcher.askBuffer,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = FakeSystemClipboard(),
+            clipboardStore = InMemoryClipboardStore(),
+            subPanelHost = FakeSubPanelHost(),
+        )
+
+        assertTrue(ask.open())
+        assertTrue(ask.sendPrompt("第一问"))
+        val call1 = ai.askCalls[0]
+        call1.onComplete(call1.txn.aiTxnId, "第一答")
+        assertEquals(1, ask.uiState.turns.size)
+
+        // Second turn in incognito clears previous turn and sends empty historyPairs
+        assertTrue(ask.sendPrompt("第二问"))
+        val call2 = ai.askCalls[1]
+        assertTrue(call2.historyPairs.isEmpty())
+        assertEquals(1, ask.uiState.turns.size)
+        assertEquals("第二问", ask.uiState.turns[0].question)
+
+        // Start New Chat mints fresh conversationId and drops stale callbacks from call2
+        val oldConvId = ask.uiState.conversationId
+        ask.startNewChat()
+        assertTrue(ask.uiState.conversationId > oldConvId)
+        assertTrue(ai.cancelledIds.contains(call2.txn.aiTxnId))
+
+        call2.onDelta(call2.txn.aiTxnId, "STALE_DELTA")
+        call2.onComplete(call2.txn.aiTxnId, "STALE_FULL")
+        assertTrue(ask.uiState.turns.isEmpty())
+
+        // Collapse clears incognito history
+        ask.sendPrompt("第三问")
+        ask.collapse()
+        assertTrue(ask.uiState.turns.isEmpty())
+    }
+
+    @Test
+    fun inMemoryAskBufferSupportsComposingGraphemeDeleteAndCursorMove() {
+        val buf = InMemoryAskBuffer()
+        buf.commitText("Hi👨‍👩‍👧‍👦!")
+        assertEquals(Utf16Range(buf.currentText().length, buf.currentText().length), buf.currentSelection())
+
+        // Delete '!'
+        buf.deleteGraphemesBefore(GraphemeCount(1))
+        assertEquals("Hi👨‍👩‍👧‍👦", buf.currentText())
+
+        // Delete entire ZWJ family emoji as ONE grapheme cluster
+        buf.deleteGraphemesBefore(GraphemeCount(1))
+        assertEquals("Hi", buf.currentText())
+
+        // Composing lifecycle
+        buf.setComposing("ni")
+        assertNotNull(buf.composingRange())
+        buf.setComposing("nihk")
+        assertEquals("Hinihk", buf.currentText())
+        buf.commitText("你好")
+        assertNull(buf.composingRange())
+        assertEquals("Hi你好", buf.currentText())
+
+        // Cursor move + extend selection
+        val moved = buf.moveCursorByGraphemes(-2, extendSelection = false)
+        assertEquals(Utf16Range(2, 2), moved)
+        val extended = buf.moveCursorByGraphemes(1, extendSelection = true)
+        assertEquals(Utf16Range(2, 3), extended)
+    }
+
+    // ==================== BigBang Tests ====================
+
+    @Test
+    fun bigBangPreservesExactNewlinesSpacesAndUtf16OffsetsInBothModes() {
+        val sample = "第一行  a\r\n第二行\n  末尾\t! 👨‍👩‍👧‍👦"
+
+        for (mode in BigBangMode.entries) {
+            val tokens = BigBangTokenizer.tokenize(sample, mode)
+            assertEquals("Round-trip fidelity failed for $mode", sample, tokens.joinToString("") { it.raw })
+            for (tok in tokens) {
+                assertEquals(tok.raw, sample.substring(tok.startUtf16, tok.endUtf16))
+            }
+
+            val ctrl = BigBangSelectionController(InputTarget.HOST_EDITOR, sample, mode)
+            ctrl.selectAll()
+            assertEquals(sample, ctrl.selectedText())
+        }
+
+        // Reading-order contiguous drag selection (backward & forward)
+        val lineText = "A  B\nC D"
+        val ctrl = BigBangSelectionController(InputTarget.HOST_EDITOR, lineText, BigBangMode.CHAR)
+        ctrl.onPointerDown(5) // 'C'
+        ctrl.onPointerMove(1) // first space after 'A'
+        ctrl.onPointerUp()
+        // Indices 1..5 => "  B\nC"
+        assertEquals("  B\nC", ctrl.selectedText())
+    }
+
+    @Test
+    fun bigBangEdgeDwellAutoScrollStartsAfterDwellAndStopsImmediatelyOnLeaveOrCancel() {
+        val scheduler = FakeFrameScheduler()
+        var totalScroll = 0f
+        var resamples = 0
+        val scroller = EdgeDwellAutoScroller(
+            edgeZonePx = 24f,
+            stepPxPerTick = 7f,
+            dwellThresholdMs = 100L,
+            scheduler = scheduler,
+            onScrollDelta = { totalScroll += it },
+            onResamplePointer = { resamples++ },
+        )
+
+        scroller.onPointerDown()
+        // Pointer enters bottom edge at t=0
+        scroller.onPointerMove(y = 195f, containerTop = 0f, containerBottom = 200f, nowMs = 0L)
+        assertTrue(scheduler.isPending)
+        // Before dwell threshold: no scroll yet
+        scroller.onFrameTick(nowMs = 50L)
+        assertEquals(0f, totalScroll, 0.001f)
+        assertFalse(scroller.isScrolling)
+
+        // Past dwell threshold: continuous scrolling begins
+        scroller.onFrameTick(nowMs = 120L)
+        assertTrue(scroller.isScrolling)
+        assertEquals(1, scroller.activeDirection)
+        assertEquals(7f, totalScroll, 0.001f)
+        assertEquals(1, resamples)
+
+        // Leaving edge zone stops immediately
+        scroller.onPointerMove(y = 100f, containerTop = 0f, containerBottom = 200f, nowMs = 140L)
+        assertFalse(scroller.isScrolling)
+        assertFalse(scheduler.isPending)
+
+        // Top edge scroll & ACTION_CANCEL stops immediately
+        scroller.onPointerMove(y = 5f, containerTop = 0f, containerBottom = 200f, nowMs = 200L)
+        scroller.onFrameTick(nowMs = 310L)
+        assertEquals(-1, scroller.activeDirection)
+        assertEquals(0f, totalScroll, 0.001f) // +7 + (-7)
+
+        scroller.onPointerCancel()
+        assertFalse(scroller.isScrolling)
+        assertFalse(scheduler.isPending)
+        val scrollAfterCancel = totalScroll
+        scroller.onFrameTick(nowMs = 400L)
+        assertEquals(scrollAfterCancel, totalScroll, 0.001f)
+    }
+
+    // ==================== Rewrite Anchor & Caret=0 Tests ====================
+
+    @Test
+    fun rewriteStaleAnchorBlocksAutoReplaceAndPreservesSelectionStartZero() {
+        val dispatcher = FakeDispatcher(
+            hostText = "联系我 13800138000",
+            hostSelection = Utf16Range(0, 0),
+        )
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        val sysClip = FakeSystemClipboard()
+        val clipStore = InMemoryClipboardStore()
+        val host = FakeSubPanelHost()
+
+        val rewrite = RewritePanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = dispatcher,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = sysClip,
+            clipboardStore = clipStore,
+            subPanelHost = host,
+        )
+
+        assertTrue(rewrite.open())
+        // Sanitized preview hides phone number and includes disclaimer
+        assertTrue(rewrite.uiState.sanitizedPreview.contains("[PHONE_1]"))
+        assertFalse(rewrite.uiState.sanitizedPreview.contains("13800138000"))
+        assertTrue(rewrite.uiState.disclaimer.isNotBlank())
+
+        // Complete streaming rewrite
+        val call = ai.rewriteCalls.single()
+        call.onComplete(call.txn.aiTxnId, "请致电 [PHONE_1]")
+        assertEquals("请致电 13800138000", rewrite.uiState.restoredOutput)
+
+        // Host draft changes while caret is explicitly at offset 0!
+        dispatcher.hostText = "新草稿内容"
+        dispatcher.hostSelection = Utf16Range(0, 0)
+        dispatcher.hostEditVersion++
+
+        val replaceResult = rewrite.applyReplace()
+        assertTrue(replaceResult is RewriteApplyOutcome.StaleAnchorBlocked)
+        val blocked = replaceResult as RewriteApplyOutcome.StaleAnchorBlocked
+        assertEquals(0, blocked.currentCaretOffset)
+        assertTrue(blocked.availableActions.contains(StaleAnchorAction.INSERT_AT_CURRENT_CURSOR))
+        assertTrue(blocked.availableActions.contains(StaleAnchorAction.COPY_RESULT))
+        assertTrue("Stale anchor MUST NOT auto-write host!", dispatcher.hostCommits.isEmpty())
+
+        // Append is also blocked
+        val appendResult = rewrite.applyAppend()
+        assertTrue(appendResult is RewriteApplyOutcome.StaleAnchorBlocked)
+        assertTrue(dispatcher.hostCommits.isEmpty())
+
+        // Explicit user insert at current cursor inserts at offset 0 (NOT at end!)
+        val applied = rewrite.confirmInsertAtCurrentCursor()
+        assertTrue(applied is RewriteApplyOutcome.Applied)
+        assertEquals(0, (applied as RewriteApplyOutcome.Applied).insertedAt)
+        assertEquals("请致电 13800138000新草稿内容", dispatcher.hostText)
+    }
+
+    @Test
+    fun rewriteValidatesPolicyRevAndContextWindowHash() {
+        val dispatcher = FakeDispatcher(
+            hostText = "hello world snippet",
+            hostDraftSnippetMode = true,
+            hostSnippetAnchor = Utf16Range(6, 11),
+            hostContextHashOverride = 12345L,
+        )
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        val rewrite = RewritePanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = dispatcher,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = FakeSystemClipboard(),
+            clipboardStore = InMemoryClipboardStore(),
+            subPanelHost = FakeSubPanelHost(),
+        )
+
+        assertTrue(rewrite.open())
+        assertNull(rewrite.validateAnchor())
+
+        // Context window hash change invalidates anchor
+        dispatcher.hostContextHashOverride = 99999L
+        assertEquals("context_window_hash_mismatch", rewrite.validateAnchor())
+
+        // Policy revision bump invalidates anchor
+        dispatcher.hostContextHashOverride = 12345L
+        dispatcher.policy = dispatcher.policy.copy(policyRev = dispatcher.policy.policyRev + 1)
+        assertEquals("policy_rev_changed", rewrite.validateAnchor())
+    }
+
+    // ==================== Password Cursor & Clipboard Tests ====================
+
+    @Test
+    fun passwordCursorCopyNeverWritesClipboardHistoryAndShowsHonestLabels() {
+        val clipStore = InMemoryClipboardStore()
+        val sysClip = FakeSystemClipboard()
+        val host = FakeSubPanelHost()
+
+        // Case 1: Strict password policy (allowContextRead=false, allowClipHistoryWrite=false)
+        val pwdPolicy = defaultPolicy(
+            isPasswordOrPin = true,
+            allowContextRead = false,
+            allowClipAutoPresent = false,
+            allowClipHistoryWrite = false,
+            allowRewrite = false,
+            allowAskAi = false,
+            allowVoice = false,
+        )
+        val dispatcher = FakeDispatcher(policy = pwdPolicy, hostText = "s3cr3t!", hostSelection = Utf16Range(0, 7))
+        val cursor = CursorPanelController(InputTarget.HOST_EDITOR, dispatcher, clipStore, sysClip, host)
+
+        val states = cursor.buttonStates().associateBy { it.action }
+        assertEquals("文首", states.getValue(CursorEditAction.HOME).label)
+        assertEquals("文末", states.getValue(CursorEditAction.END).label)
+        assertFalse(states.getValue(CursorEditAction.COPY).visible)
+        assertFalse(states.getValue(CursorEditAction.COPY).enabled)
+        assertFalse(states.getValue(CursorEditAction.CUT).visible)
+        assertFalse(states.getValue(CursorEditAction.CUT).enabled)
+        assertEquals("系统粘贴", states.getValue(CursorEditAction.PASTE).label)
+
+        val blocked = cursor.perform(CursorEditAction.COPY)
+        assertTrue(blocked is CursorActionResult.BlockedByPolicy)
+        assertNull(sysClip.value)
+        assertTrue(clipStore.listByBucket(ClipboardBucket.RECENT).isEmpty())
+
+        // Case 2: Even if allowContextRead=true while allowClipHistoryWrite=false, copy/cut MUST NOT write history!
+        dispatcher.policy = defaultPolicy(
+            allowContextRead = true,
+            allowClipAutoPresent = false,
+            allowClipHistoryWrite = false,
+        )
+        val copyRes = cursor.perform(CursorEditAction.COPY)
+        assertTrue(copyRes is CursorActionResult.Success)
+        assertEquals("s3cr3t!", sysClip.value)
+        assertTrue(clipStore.listByBucket(ClipboardBucket.RECENT).isEmpty())
+
+        // Clipboard panel returns empty when allowClipAutoPresent == false
+        var launchedTarget: InputTarget? = null
+        val clipPanel = ClipboardPanelController(
+            originatingTarget = InputTarget.ASK_PANEL,
+            dispatcher = dispatcher,
+            clipboardStore = clipStore,
+            subPanelHost = host,
+            onLaunchBigBang = { _, t -> launchedTarget = t },
+        )
+        assertTrue(clipPanel.listActiveRecords().isEmpty())
+
+        // Normal policy: 3-bucket operations + BigBang preserves ASK_PANEL target
+        val normalPolicy = defaultPolicy()
+        clipStore.recordCopy("第一行\n第二行", isSensitive = false, policy = normalPolicy)
+        dispatcher.policy = normalPolicy
+        val record = clipPanel.listActiveRecords().single()
+        clipPanel.moveToBucket(record.id, ClipboardBucket.FREQUENT)
+        clipPanel.selectBucket(ClipboardBucket.FREQUENT)
+        assertEquals(1, clipPanel.listActiveRecords().size)
+        clipPanel.launchBigBang(record)
+        assertEquals(InputTarget.ASK_PANEL, launchedTarget)
+    }
+
+    // ==================== QuickMenu & FloatCapsule Tests ====================
+
+    @Test
+    fun quickMenu12ItemsAndPhraseStoreAndFeedback() {
+        val prefStore = InMemoryPrefStore()
+        val phraseStore = InMemoryPhraseStore(listOf("收到，马上处理"))
+        val dispatcher = FakeDispatcher(activeTarget = InputTarget.ASK_PANEL)
+        val host = FakeSubPanelHost()
+        var soundCalls = 0
+        var hapticCalls = 0
+        val feedback = KeyFeedbackController(
+            prefStore = prefStore,
+            driver = object : KeyFeedbackDriver {
+                override fun playClickSound() {
+                    soundCalls++
+                }
+
+                override fun performClickHaptic() {
+                    hapticCalls++
+                }
+            },
+        )
+        val menu = QuickMenuController(
+            originatingTarget = InputTarget.ASK_PANEL,
+            prefStore = prefStore,
+            phraseStore = phraseStore,
+            dispatcher = dispatcher,
+            subPanelHost = host,
+            feedbackController = feedback,
+        )
+
+        assertEquals(12, menu.items().size)
+        menu.onTileClick(QuickMenuItemId.DARK)
+        assertTrue(prefStore.prefs.value.darkMode)
+        assertEquals(1, soundCalls)
+        assertEquals(1, hapticCalls)
+
+        menu.updateSoundOn(false)
+        menu.onTileClick(QuickMenuItemId.SIZE)
+        assertEquals(1, soundCalls)
+        assertEquals(2, hapticCalls)
+
+        menu.addPhrase("稍后回复您")
+        assertEquals(2, menu.listPhrases().size)
+        menu.commitPhrase("稍后回复您")
+        assertEquals("稍后回复您", dispatcher.askBuffer.currentText())
+        assertTrue(dispatcher.hostCommits.isEmpty())
+    }
+
+    @Test
+    fun floatCapsuleDefaultOffAndGatedByOverlayPermission() {
+        val prefStore = InMemoryPrefStore(TypeNeoPrefs(floatCapsuleOn = false))
+        var overlayGranted = false
+        var grantOnRequest = false
+        var requestedKind: RuntimePermissionKind? = null
+
+        val permissionProxy = object : PermissionProxyPort {
+            override fun isGranted(permission: RuntimePermissionKind): Boolean =
+                permission == RuntimePermissionKind.SYSTEM_ALERT_WINDOW && overlayGranted
+
+            override fun requestPermission(
+                permission: RuntimePermissionKind,
+                rationale: String,
+                onResult: (Boolean) -> Unit,
+            ) {
+                requestedKind = permission
+                overlayGranted = grantOnRequest
+                onResult(grantOnRequest)
+            }
+        }
+
+        val overlayHost = object : FloatOverlayHostPort {
+            override var isShowing: Boolean = false
+            var lastX: Int = 0
+            var lastY: Int = 0
+
+            override fun show(x: Int, y: Int, onClick: () -> Unit, onDragTo: (Int, Int) -> Unit) {
+                isShowing = true
+                lastX = x
+                lastY = y
+            }
+
+            override fun updatePosition(x: Int, y: Int) {
+                lastX = x
+                lastY = y
+            }
+
+            override fun hide() {
+                isShowing = false
+            }
+        }
+
+        val capsule = FloatCapsuleController(prefStore, permissionProxy, overlayHost)
+        assertEquals(CapsuleSyncState.HIDDEN_PREF_OFF, capsule.sync())
+        assertFalse(overlayHost.isShowing)
+
+        // Enabling without permission requests SYSTEM_ALERT_WINDOW; denial keeps it OFF
+        var deniedCalled = false
+        capsule.setEnabled(true, onDenied = { deniedCalled = true })
+        assertEquals(RuntimePermissionKind.SYSTEM_ALERT_WINDOW, requestedKind)
+        assertTrue(deniedCalled)
+        assertFalse(prefStore.prefs.value.floatCapsuleOn)
+        assertFalse(overlayHost.isShowing)
+
+        // Pref turned on externally without permission still stays hidden
+        prefStore.update { it.copy(floatCapsuleOn = true) }
+        assertEquals(CapsuleSyncState.HIDDEN_PERMISSION_MISSING, capsule.sync())
+        assertFalse(overlayHost.isShowing)
+
+        // Grant permission and enable -> visible & draggable
+        grantOnRequest = true
+        capsule.setEnabled(true)
+        assertEquals(CapsuleSyncState.VISIBLE, capsule.lastState)
+        assertTrue(overlayHost.isShowing)
+
+        capsule.onDragTo(120, 340)
+        assertEquals(120, overlayHost.lastX)
+        assertEquals(340, overlayHost.lastY)
+    }
+
+    private companion object {
+        fun defaultPolicy(
+            policyRev: Long = 1L,
+            isPasswordOrPin: Boolean = false,
+            allowContextRead: Boolean = true,
+            allowRewrite: Boolean = true,
+            allowAskAi: Boolean = true,
+            allowVoice: Boolean = true,
+            askDefaultEmptyPrompt: Boolean = false,
+            askSingleTurnOnly: Boolean = false,
+            allowClipAutoPresent: Boolean = true,
+            allowClipHistoryWrite: Boolean = true,
+        ) = InputCapabilityPolicy(
+            policyRev = policyRev,
+            isPasswordOrPin = isPasswordOrPin,
+            isIncognito = askSingleTurnOnly,
+            defaultKeyboard = DefaultKeyboardKind.RESTORE_LAST,
+            allowAutoCaps = true,
+            allowSuffixSuggest = true,
+            allowContextRead = allowContextRead,
+            readableSourceMask = 1,
+            allowLearn = !isPasswordOrPin && !askSingleTurnOnly,
+            allowPersonalRank = !isPasswordOrPin && !askSingleTurnOnly,
+            allowTouchCalib = !isPasswordOrPin && !askSingleTurnOnly,
+            allowEnWhitelist = true,
+            allowVoice = allowVoice,
+            allowRewrite = allowRewrite,
+            allowAskAi = allowAskAi,
+            askDefaultEmptyPrompt = askDefaultEmptyPrompt,
+            askSingleTurnOnly = askSingleTurnOnly,
+            allowClipAutoPresent = allowClipAutoPresent,
+            allowClipHistoryWrite = allowClipHistoryWrite,
+            hostSupportsComposing = true,
+        )
+    }
+}

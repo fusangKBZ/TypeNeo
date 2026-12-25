@@ -1,0 +1,729 @@
+package com.typeneo.ime.panels
+
+import android.content.Context
+import android.graphics.Typeface
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.typeneo.ai.ContextProvider
+import com.typeneo.contracts.AiActionTxn
+import com.typeneo.contracts.AiTextClientPort
+import com.typeneo.contracts.ClipboardStorePort
+import com.typeneo.contracts.InputActionDispatcher
+import com.typeneo.contracts.InputTarget
+import com.typeneo.contracts.PrivacySanitizerPort
+import com.typeneo.contracts.ProbeErrorKind
+import com.typeneo.contracts.RedactionEntry
+import com.typeneo.contracts.RedactionRuleKind
+import com.typeneo.contracts.ScopedRead
+import com.typeneo.contracts.SubPanelHost
+import com.typeneo.contracts.ThemeTokens
+import com.typeneo.contracts.Utf16Range
+import com.typeneo.contracts.WriteResult
+import java.util.concurrent.atomic.AtomicLong
+
+enum class RewriteStyle(val id: String, val label: String) {
+    POLISH("polish", "润色"),
+    SHORT("short", "精简"),
+    FORMAL("formal", "改正式"),
+    EQ("eq", "高情商"),
+    CONT("cont", "续写"),
+    EN("en", "译英文"),
+}
+
+enum class StaleAnchorAction {
+    INSERT_AT_CURRENT_CURSOR,
+    COPY_RESULT,
+    CANCEL,
+}
+
+data class RewriteAnchor(
+    val target: InputTarget,
+    val sessionId: Long,
+    val editVersion: Long,
+    val policyRev: Long,
+    val isSelection: Boolean,
+    val selectionRange: Utf16Range?,
+    val fullDraftHash: Long?,
+    val contextWindowHash: Long?,
+    val readScope: ScopedRead,
+)
+
+sealed interface RewriteApplyOutcome {
+    data class Applied(
+        val mode: String,
+        val insertedAt: Int,
+        val text: String,
+    ) : RewriteApplyOutcome
+
+    data class StaleAnchorBlocked(
+        val reason: String,
+        val currentCaretOffset: Int,
+        val availableActions: List<StaleAnchorAction>,
+    ) : RewriteApplyOutcome
+
+    data class Rejected(val reason: String) : RewriteApplyOutcome
+}
+
+data class RewriteUiState(
+    val originatingTarget: InputTarget,
+    val style: RewriteStyle = RewriteStyle.POLISH,
+    val isSelection: Boolean = false,
+    val isStreaming: Boolean = false,
+    val rawText: String = "",
+    val sanitizedPreview: String = "",
+    val redactions: List<RedactionEntry> = emptyList(),
+    val disclaimer: String = "",
+    val cloudSanitizedOutput: String = "",
+    val restoredOutput: String = "",
+    val showSanitizedPreview: Boolean = false,
+    val showDiff: Boolean = false,
+    val stalePrompt: RewriteApplyOutcome.StaleAnchorBlocked? = null,
+    val errorMessage: String? = null,
+)
+
+/**
+ * Pure Kotlin controller for Rewrite/Help-Write panel.
+ *
+ * Security & anchor invariants:
+ * - Jointly validates `(target, sessionId, editVersion, policyRev)` + `fullDraftHash` /
+ *   `contextWindowHash` before any replace or append.
+ * - When anchor is stale, NEVER auto-replaces or auto-appends; explicitly preserves
+ *   `selectionStart == 0` (never falls back to end-of-text!) and only offers explicit user
+ *   actions ("插入到当前光标" / "复制" / "取消").
+ * - Always displays sanitized preview & disclaimer from [PrivacySanitizerPort].
+ */
+class RewritePanelController(
+    val originatingTarget: InputTarget,
+    private val dispatcher: InputActionDispatcher,
+    private val aiClient: AiTextClientPort,
+    private val contextProvider: ContextProvider,
+    private val sanitizer: PrivacySanitizerPort,
+    private val systemClipboard: SystemClipboardPort,
+    private val clipboardStore: ClipboardStorePort,
+    private val subPanelHost: SubPanelHost,
+    private val optionalRulesProvider: () -> Set<RedactionRuleKind> = { setOf(RedactionRuleKind.EMAIL) },
+    private val txnIdGenerator: () -> Long = defaultTxnSeq::incrementAndGet,
+    private val onStateChanged: (RewriteUiState) -> Unit = {},
+) {
+    var uiState: RewriteUiState = RewriteUiState(originatingTarget = originatingTarget)
+        private set
+
+    var anchor: RewriteAnchor? = null
+        private set
+
+    private var activeTxnId: Long = -1L
+
+    fun open(
+        fallbackText: String? = null,
+        style: RewriteStyle = RewriteStyle.POLISH,
+    ): Boolean {
+        val policy = dispatcher.currentPolicy()
+        if (!policy.allowRewrite) {
+            subPanelHost.showToast("当前输入框类型已禁用帮写与改写")
+            return false
+        }
+
+        val snap = dispatcher.snapshot(originatingTarget)
+        val scope = contextProvider.readForRewrite(originatingTarget, policy)
+        val sel = snap.selection
+        val isSel = when (scope) {
+            is ScopedRead.PartialSnippet -> scope.anchorRange.start != scope.anchorRange.end
+            is ScopedRead.FullText -> sel != null && sel.start != sel.end
+            is ScopedRead.Unreadable -> false
+        }
+
+        val rawText = when (scope) {
+            is ScopedRead.FullText -> {
+                if (sel != null && sel.start != sel.end) {
+                    val s = minOf(sel.start, sel.end).coerceIn(0, scope.text.length)
+                    val e = maxOf(sel.start, sel.end).coerceIn(s, scope.text.length)
+                    scope.text.substring(s, e)
+                } else {
+                    scope.text.ifBlank { fallbackText.orEmpty() }
+                }
+            }
+
+            is ScopedRead.PartialSnippet -> scope.selectedText.ifBlank { fallbackText.orEmpty() }
+
+            is ScopedRead.Unreadable -> fallbackText.orEmpty()
+        }
+
+        anchor = RewriteAnchor(
+            target = originatingTarget,
+            sessionId = snap.sessionId,
+            editVersion = snap.editVersion,
+            policyRev = snap.policyRev,
+            isSelection = isSel,
+            selectionRange = when (scope) {
+                is ScopedRead.PartialSnippet -> scope.anchorRange
+                else -> sel?.let { Utf16Range(minOf(it.start, it.end), maxOf(it.start, it.end)) }
+            },
+            fullDraftHash = (scope as? ScopedRead.FullText)?.fullDraftHash ?: snap.fullDraftHash,
+            contextWindowHash = (scope as? ScopedRead.PartialSnippet)?.contextWindowHash ?: snap.contextWindowHash,
+            readScope = scope,
+        )
+
+        runRewrite(rawText, style)
+        return true
+    }
+
+    fun selectStyle(style: RewriteStyle) {
+        if (uiState.rawText.isEmpty() && anchor == null) return
+        runRewrite(uiState.rawText, style)
+    }
+
+    fun retry() {
+        runRewrite(uiState.rawText, uiState.style)
+    }
+
+    fun toggleSanitizedPreview() {
+        updateState {
+            it.copy(
+                showSanitizedPreview = !it.showSanitizedPreview,
+                showDiff = false,
+            )
+        }
+    }
+
+    fun toggleDiff() {
+        updateState {
+            it.copy(
+                showDiff = !it.showDiff,
+                showSanitizedPreview = false,
+            )
+        }
+    }
+
+    fun cancel() {
+        if (activeTxnId >= 0) {
+            aiClient.cancelRequest(activeTxnId)
+            activeTxnId = -1L
+        }
+        updateState { it.copy(isStreaming = false, stalePrompt = null) }
+    }
+
+    /**
+     * Jointly validates `(target, sessionId, editVersion, policyRev)` +
+     * `fullDraftHash` / `contextWindowHash`. Returns null if valid, or a non-null reason if stale.
+     */
+    fun validateAnchor(): String? {
+        val currentAnchor = anchor ?: return "missing_anchor"
+        val currentSnap = dispatcher.snapshot(currentAnchor.target)
+
+        if (currentSnap.target != currentAnchor.target) return "target_changed"
+        if (currentSnap.sessionId != currentAnchor.sessionId) return "session_changed"
+        if (currentSnap.editVersion != currentAnchor.editVersion) return "edit_version_changed"
+        if (currentSnap.policyRev != currentAnchor.policyRev) return "policy_rev_changed"
+
+        val currentRead = contextProvider.readDraft(currentAnchor.target)
+
+        when (currentAnchor.readScope) {
+            is ScopedRead.FullText -> {
+                if (currentRead !is ScopedRead.FullText) return "draft_scope_changed"
+                if (currentAnchor.fullDraftHash != null &&
+                    currentRead.fullDraftHash != currentAnchor.fullDraftHash
+                ) {
+                    return "full_draft_hash_mismatch"
+                }
+                if (currentSnap.fullDraftHash != null &&
+                    currentAnchor.fullDraftHash != null &&
+                    currentSnap.fullDraftHash != currentAnchor.fullDraftHash
+                ) {
+                    return "snapshot_draft_hash_mismatch"
+                }
+            }
+
+            is ScopedRead.PartialSnippet -> {
+                if (currentRead !is ScopedRead.PartialSnippet) return "snippet_scope_changed"
+                if (currentAnchor.contextWindowHash != null &&
+                    currentRead.contextWindowHash != currentAnchor.contextWindowHash
+                ) {
+                    return "context_window_hash_mismatch"
+                }
+                if (currentSnap.contextWindowHash != null &&
+                    currentAnchor.contextWindowHash != null &&
+                    currentSnap.contextWindowHash != currentAnchor.contextWindowHash
+                ) {
+                    return "snapshot_context_hash_mismatch"
+                }
+                if (currentAnchor.selectionRange != null &&
+                    currentRead.anchorRange != currentAnchor.selectionRange
+                ) {
+                    return "anchor_range_mismatch"
+                }
+            }
+
+            is ScopedRead.Unreadable -> {
+                // Only session/editVersion/policyRev apply when draft was unreadable.
+            }
+        }
+        return null
+    }
+
+    fun applyReplace(): RewriteApplyOutcome {
+        val output = uiState.restoredOutput
+        if (output.isEmpty()) return RewriteApplyOutcome.Rejected("empty_output")
+
+        val staleReason = validateAnchor()
+        if (staleReason != null) {
+            return blockForStaleAnchor(staleReason)
+        }
+
+        val currentAnchor = anchor!!
+        val snap = dispatcher.snapshot(originatingTarget)
+        val insertedAt = if (currentAnchor.isSelection && currentAnchor.selectionRange != null) {
+            currentAnchor.selectionRange.start
+        } else {
+            resolveCaretOffset(snap.selection, fallbackWhenNull = 0)
+        }
+
+        dispatcher.onExternalOrManualEdit(originatingTarget, "rewrite_replace")
+        val outcome = dispatcher.commitText(originatingTarget, output, 1)
+        if (outcome.result != WriteResult.COMMITTED) {
+            return RewriteApplyOutcome.Rejected("commit_failed:${outcome.result}")
+        }
+        updateState { it.copy(stalePrompt = null) }
+        subPanelHost.closeToActiveKeyboard()
+        subPanelHost.showToast(if (currentAnchor.isSelection) "已安全替换所选片段" else "已安全替换全文")
+        return RewriteApplyOutcome.Applied(mode = "replace", insertedAt = insertedAt, text = output)
+    }
+
+    fun applyAppend(): RewriteApplyOutcome {
+        val output = uiState.restoredOutput
+        if (output.isEmpty()) return RewriteApplyOutcome.Rejected("empty_output")
+
+        val staleReason = validateAnchor()
+        if (staleReason != null) {
+            return blockForStaleAnchor(staleReason)
+        }
+
+        val currentAnchor = anchor!!
+        val insertedAt = when (val scope = currentAnchor.readScope) {
+            is ScopedRead.FullText -> if (currentAnchor.isSelection && currentAnchor.selectionRange != null) {
+                currentAnchor.selectionRange.end.coerceAtMost(scope.text.length)
+            } else {
+                scope.text.length
+            }
+
+            is ScopedRead.PartialSnippet -> scope.anchorRange.end
+            is ScopedRead.Unreadable -> resolveCaretOffset(dispatcher.snapshot(originatingTarget).selection, fallbackWhenNull = 0)
+        }
+
+        dispatcher.onExternalOrManualEdit(originatingTarget, "rewrite_append")
+        val outcome = dispatcher.commitText(originatingTarget, output, 1)
+        if (outcome.result != WriteResult.COMMITTED) {
+            return RewriteApplyOutcome.Rejected("commit_failed:${outcome.result}")
+        }
+        updateState { it.copy(stalePrompt = null) }
+        subPanelHost.closeToActiveKeyboard()
+        subPanelHost.showToast(if (currentAnchor.isSelection) "已保留原选区并在末尾追加" else "已在草稿末尾追加")
+        return RewriteApplyOutcome.Applied(mode = "append", insertedAt = insertedAt, text = output)
+    }
+
+    /**
+     * Explicit user action when anchor is stale: inserts at exact current cursor offset,
+     * strictly preserving `selectionStart == 0` (never erroneously jumping to end!).
+     */
+    fun confirmInsertAtCurrentCursor(explicitCaretOffset: Int? = null): RewriteApplyOutcome {
+        val output = uiState.restoredOutput
+        if (output.isEmpty()) return RewriteApplyOutcome.Rejected("empty_output")
+
+        val snap = dispatcher.snapshot(originatingTarget)
+        val caretPos = when {
+            explicitCaretOffset != null -> explicitCaretOffset.coerceAtLeast(0)
+            snap.selection != null -> minOf(snap.selection.start, snap.selection.end).coerceAtLeast(0)
+            else -> uiState.stalePrompt?.currentCaretOffset ?: 0
+        }
+
+        dispatcher.onExternalOrManualEdit(originatingTarget, "rewrite_insert_at_cursor")
+        val outcome = dispatcher.commitText(originatingTarget, output, 1)
+        if (outcome.result != WriteResult.COMMITTED) {
+            return RewriteApplyOutcome.Rejected("commit_failed:${outcome.result}")
+        }
+        updateState { it.copy(stalePrompt = null) }
+        subPanelHost.closeToActiveKeyboard()
+        subPanelHost.showToast("已安全插入到当前光标位置（偏移 $caretPos）")
+        return RewriteApplyOutcome.Applied(
+            mode = "insert_at_current_cursor",
+            insertedAt = caretPos,
+            text = output,
+        )
+    }
+
+    fun confirmCopyResult(): String {
+        val output = uiState.restoredOutput
+        if (output.isEmpty()) return ""
+        systemClipboard.setText(output)
+        val policy = dispatcher.currentPolicy()
+        if (policy.allowClipHistoryWrite) {
+            clipboardStore.recordCopy(output, isSensitive = uiState.redactions.isNotEmpty(), policy = policy)
+        }
+        updateState { it.copy(stalePrompt = null) }
+        subPanelHost.showToast("已复制改写结果")
+        return output
+    }
+
+    fun dismissStalePrompt() {
+        updateState { it.copy(stalePrompt = null) }
+    }
+
+    private fun blockForStaleAnchor(reason: String): RewriteApplyOutcome.StaleAnchorBlocked {
+        val snap = dispatcher.snapshot(originatingTarget)
+        // CRITICAL FIX: selectionStart == 0 is valid! Never use (pos || text.length)!
+        val curCaret = resolveCaretOffset(snap.selection, fallbackWhenNull = 0)
+        val blocked = RewriteApplyOutcome.StaleAnchorBlocked(
+            reason = reason,
+            currentCaretOffset = curCaret,
+            availableActions = listOf(
+                StaleAnchorAction.INSERT_AT_CURRENT_CURSOR,
+                StaleAnchorAction.COPY_RESULT,
+                StaleAnchorAction.CANCEL,
+            ),
+        )
+        updateState { it.copy(stalePrompt = blocked) }
+        return blocked
+    }
+
+    private fun runRewrite(rawText: String, style: RewriteStyle) {
+        if (activeTxnId >= 0) {
+            aiClient.cancelRequest(activeTxnId)
+        }
+        val currentAnchor = anchor ?: return
+        val sanitized = sanitizer.sanitize(rawText, optionalRulesProvider())
+        val txnId = txnIdGenerator()
+        activeTxnId = txnId
+
+        updateState {
+            it.copy(
+                style = style,
+                isSelection = currentAnchor.isSelection,
+                isStreaming = true,
+                rawText = rawText,
+                sanitizedPreview = sanitized.sanitizedText,
+                redactions = sanitized.redactions,
+                disclaimer = sanitized.disclaimer,
+                cloudSanitizedOutput = "",
+                restoredOutput = "",
+                showSanitizedPreview = false,
+                showDiff = false,
+                stalePrompt = null,
+                errorMessage = null,
+            )
+        }
+
+        val txn = AiActionTxn(
+            aiTxnId = txnId,
+            target = currentAnchor.target,
+            sessionId = currentAnchor.sessionId,
+            conversationId = null,
+            editVersion = currentAnchor.editVersion,
+            policyRev = currentAnchor.policyRev,
+            readScope = currentAnchor.readScope,
+            sanitizedRequest = sanitized,
+        )
+
+        val redactions = sanitized.redactions
+        val expectedSessionId = currentAnchor.sessionId
+        val sb = StringBuilder()
+
+        aiClient.streamRewrite(
+            txn = txn,
+            styleId = style.id,
+            onDelta = { id, chunk ->
+                if (!isCallbackCurrent(id, expectedSessionId)) return@streamRewrite
+                sb.append(chunk)
+                val cloud = sb.toString()
+                updateState {
+                    it.copy(
+                        isStreaming = true,
+                        cloudSanitizedOutput = cloud,
+                        restoredOutput = sanitizer.restore(cloud, redactions),
+                    )
+                }
+            },
+            onComplete = { id, fullSanitized ->
+                if (!isCallbackCurrent(id, expectedSessionId)) return@streamRewrite
+                val finalSanitized = if (fullSanitized.isNotEmpty()) fullSanitized else sb.toString()
+                updateState {
+                    it.copy(
+                        isStreaming = false,
+                        cloudSanitizedOutput = finalSanitized,
+                        restoredOutput = sanitizer.restore(finalSanitized, redactions),
+                    )
+                }
+            },
+            onError = { id, errorKind: ProbeErrorKind, msg ->
+                if (!isCallbackCurrent(id, expectedSessionId)) return@streamRewrite
+                updateState {
+                    it.copy(
+                        isStreaming = false,
+                        errorMessage = "$errorKind: $msg",
+                    )
+                }
+            },
+        )
+    }
+
+    private fun isCallbackCurrent(txnId: Long, expectedSessionId: Long): Boolean {
+        if (txnId != activeTxnId) return false
+        return dispatcher.snapshot(originatingTarget).sessionId == expectedSessionId
+    }
+
+    private fun updateState(transform: (RewriteUiState) -> RewriteUiState) {
+        val next = transform(uiState)
+        uiState = next
+        onStateChanged(next)
+    }
+
+    companion object {
+        private val defaultTxnSeq = AtomicLong(1000L)
+
+        /**
+         * Resolves caret offset strictly preserving `0` (never treats `0` as falsy/end-of-text).
+         */
+        fun resolveCaretOffset(selection: Utf16Range?, fallbackWhenNull: Int): Int {
+            if (selection == null) return fallbackWhenNull.coerceAtLeast(0)
+            return minOf(selection.start, selection.end).coerceAtLeast(0)
+        }
+    }
+}
+
+/**
+ * Programmatic Android View for the minimalist Rewrite panel.
+ */
+class RewritePanelView(
+    context: Context,
+    private val controller: RewritePanelController,
+    private val tokens: ThemeTokens,
+) : LinearLayout(context) {
+
+    private val pillsRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+    private val outputText = TextView(context)
+    private val disclaimerText = TextView(context)
+    private val privacyPill = Button(context)
+    private val staleBar = LinearLayout(context).apply { orientation = VERTICAL; visibility = View.GONE }
+    private val staleMsg = TextView(context)
+    private val replaceBtn = Button(context)
+
+    init {
+        val d = resources.displayMetrics.density
+        orientation = VERTICAL
+        setBackgroundColor(PanelTheme.bg(tokens))
+        val pad = PanelTheme.dp(6, d)
+        setPadding(pad, pad, pad, PanelTheme.dp(4, d))
+
+        val pillScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = PanelTheme.dp(6, d)
+            }
+            addView(pillsRow)
+        }
+        addView(pillScroll)
+
+        val card = LinearLayout(context).apply {
+            orientation = VERTICAL
+            background = PanelTheme.roundedBg(PanelTheme.surface(tokens), 12f, d)
+            setPadding(PanelTheme.dp(12, d), PanelTheme.dp(10, d), PanelTheme.dp(12, d), PanelTheme.dp(8, d))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                bottomMargin = PanelTheme.dp(6, d)
+            }
+        }
+        val outScroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
+            addView(outputText.apply {
+                textSize = 13.5f
+                setTextColor(PanelTheme.text(tokens))
+            })
+        }
+        card.addView(outScroll)
+
+        val cardFooter = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = PanelTheme.dp(4, d)
+            }
+        }
+        disclaimerText.apply {
+            textSize = 10.5f
+            setTextColor(PanelTheme.sub(tokens))
+            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        }
+        privacyPill.apply {
+            isAllCaps = false
+            textSize = 11f
+            setTextColor(0xFF059669.toInt())
+            background = PanelTheme.roundedBg(0x2410B981, 999f, d)
+            setPadding(PanelTheme.dp(8, d), PanelTheme.dp(3, d), PanelTheme.dp(8, d), PanelTheme.dp(3, d))
+            setOnClickListener {
+                controller.toggleSanitizedPreview()
+                render()
+            }
+        }
+        cardFooter.addView(disclaimerText)
+        cardFooter.addView(privacyPill)
+        card.addView(cardFooter)
+        addView(card)
+
+        // Explicit stale-anchor confirmation bar (never auto-replaces or auto-appends!)
+        staleBar.apply {
+            background = PanelTheme.roundedBg(0x29F59E0B, 10f, d)
+            setPadding(PanelTheme.dp(10, d), PanelTheme.dp(6, d), PanelTheme.dp(10, d), PanelTheme.dp(6, d))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = PanelTheme.dp(6, d)
+            }
+        }
+        staleBar.addView(staleMsg.apply {
+            textSize = 11.5f
+            setTextColor(PanelTheme.text(tokens))
+        })
+        val staleActions = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = PanelTheme.dp(4, d)
+            }
+        }
+        staleActions.addView(makeBtn("取消", false, d) {
+            controller.dismissStalePrompt()
+            render()
+        })
+        staleActions.addView(makeBtn("复制", false, d) {
+            controller.confirmCopyResult()
+            render()
+        })
+        staleActions.addView(makeBtn("插入到当前光标", true, d) {
+            controller.confirmInsertAtCurrentCursor()
+            render()
+        })
+        staleBar.addView(staleActions)
+        addView(staleBar)
+
+        val footer = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(34, d))
+        }
+        footer.addView(makeBtn("换一版", false, d) {
+            controller.retry()
+            render()
+        })
+        footer.addView(makeBtn("对比", false, d) {
+            controller.toggleDiff()
+            render()
+        })
+        footer.addView(makeBtn("追加", false, d) {
+            controller.applyAppend()
+            render()
+        })
+        replaceBtn.apply {
+            text = "替换全文"
+            isAllCaps = false
+            textSize = 12.5f
+            setTextColor(0xFFFFFFFF.toInt())
+            background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 9f, d)
+            layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener {
+                controller.applyReplace()
+                render()
+            }
+        }
+        footer.addView(replaceBtn)
+        addView(footer)
+
+        render()
+    }
+
+    fun render(state: RewriteUiState = controller.uiState) {
+        val d = resources.displayMetrics.density
+        pillsRow.removeAllViews()
+        RewriteStyle.entries.forEach { st ->
+            val active = st == state.style
+            pillsRow.addView(Button(context).apply {
+                text = st.label
+                isAllCaps = false
+                textSize = 12f
+                setTextColor(if (active) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens))
+                background = PanelTheme.roundedBg(
+                    if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
+                    999f,
+                    d,
+                )
+                setPadding(PanelTheme.dp(10, d), PanelTheme.dp(4, d), PanelTheme.dp(10, d), PanelTheme.dp(4, d))
+                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
+                    marginEnd = PanelTheme.dp(5, d)
+                }
+                setOnClickListener {
+                    controller.selectStyle(st)
+                    render()
+                }
+            })
+        }
+
+        when {
+            state.errorMessage != null -> {
+                outputText.typeface = Typeface.DEFAULT
+                outputText.text = state.errorMessage
+            }
+
+            state.showSanitizedPreview -> {
+                outputText.typeface = Typeface.MONOSPACE
+                outputText.text = "【脱敏请求预览】\n${state.sanitizedPreview}"
+            }
+
+            state.showDiff -> {
+                outputText.typeface = Typeface.DEFAULT
+                outputText.text = "原文：${state.rawText}\n\n改写：${state.restoredOutput}"
+            }
+
+            else -> {
+                outputText.typeface = Typeface.DEFAULT
+                outputText.text = state.restoredOutput.ifEmpty { if (state.isStreaming) "正在改写..." else "" }
+            }
+        }
+
+        disclaimerText.text = state.disclaimer
+        if (state.redactions.isNotEmpty()) {
+            privacyPill.visibility = View.VISIBLE
+            privacyPill.text = if (state.showSanitizedPreview) {
+                "👁 查看还原结果"
+            } else {
+                "🛡 已保护 ${state.redactions.size} 项隐私"
+            }
+        } else {
+            privacyPill.visibility = View.GONE
+        }
+
+        val stale = state.stalePrompt
+        if (stale != null) {
+            staleBar.visibility = View.VISIBLE
+            staleMsg.text = "原文锚点已变更（${stale.reason}），已阻止自动覆盖。当前光标偏移：${stale.currentCaretOffset}"
+        } else {
+            staleBar.visibility = View.GONE
+        }
+
+        replaceBtn.text = if (state.isSelection) "替换所选片段" else "替换全文"
+    }
+
+    private fun makeBtn(label: String, primary: Boolean, d: Float, onClick: () -> Unit): Button =
+        Button(context).apply {
+            text = label
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(if (primary) 0xFFFFFFFF.toInt() else PanelTheme.text(tokens))
+            background = PanelTheme.roundedBg(
+                if (primary) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
+                9f,
+                d,
+            )
+            layoutParams = LayoutParams(0, PanelTheme.dp(32, d), 1f).apply {
+                marginEnd = PanelTheme.dp(5, d)
+            }
+            setOnClickListener { onClick() }
+        }
+}
