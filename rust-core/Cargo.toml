@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/typeneo-core",
+    "crates/typeneo-uniffi",
+    "crates/typeneo-py",
+]
+default-members = [
+    "crates/typeneo-core",
+    "crates/typeneo-uniffi",
+]

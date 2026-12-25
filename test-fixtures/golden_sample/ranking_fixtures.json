@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "fixture_kind": "ranking_deterministic",
+  "scoring_log_base": "ln",
+  "tolerance_abs": 1e-5,
+  "cases": [
+    {
+      "id": "RK-01_nizddaufme_standard",
+      "layout_id": "Standard14",
+      "context_before": "",
+      "prev_word": null,
+      "initial_user_state": { "unigrams": {}, "bigrams": {}, "penalties": {} },
+      "keys": [
+        { "kind": "SoftKeyTouch", "key_id": "BN", "norm_x": 0.82, "norm_y": 0.50 },
+        { "kind": "SoftKeyTouch", "key_id": "UI", "norm_x": 0.82, "norm_y": 0.50 },
+        { "kind": "SoftKeyTouch", "key_id": "ZX", "norm_x": 0.18, "norm_y": 0.50 },
+        { "kind": "SoftKeyTouch", "key_id": "DF", "norm_x": 0.18, "norm_y": 0.50 },
+        { "kind": "SoftKeyTouch", "key_id": "DF", "norm_x": 0.32, "norm_y": 0.50 },
+        { "kind": "SoftKeyTouch", "key_id": "AS", "norm_x": 0.18, "norm_y": 0.50 },
+        { "kind": "SoftKeyTouch", "key_id": "UI", "norm_x": 0.18, "norm_y": 0.50 },
+        { "kind": "SoftKeyTouch", "key_id": "DF", "norm_x": 0.82, "norm_y": 0.50 },
+        { "kind": "SoftKeyTouch", "key_id": "M",  "norm_x": 0.50, "norm_y": 0.50 },
+        { "kind": "SoftKeyTouch", "key_id": "ER", "norm_x": 0.18, "norm_y": 0.50 }
+      ],
+      "expect": {
+        "top1_text": "你在打什么",
+        "top1_syllable_path": ["ni", "zd", "da", "uf", "me"],
+        "default_candidate_is_full": true,
+        "slot2_enumerated_contains": ["da", "fa", "ds"]
+      },
+      "expected_score_terms": {
+        "asset_release_id": "golden_sample_v1",
+        "touch_ln": null,
+        "ngram_ln": null,
+        "user_bonus_ln": null,
+        "ext_bonus_ln": null,
+        "total_score": null,
+        "filled_by": "A1-02_golden_manifest_lock"
+      }
+    },
+    {
+      "id": "RK-02_errata_and_physical_exact",
+      "layout_id": "Standard14",
+      "context_before": "",
+      "prev_word": null,
+      "keys": [
+        { "kind": "PhysicalKey", "ch": "r" }, { "kind": "PhysicalKey", "ch": "f" },
+        { "kind": "PhysicalKey", "ch": "g" }, { "kind": "PhysicalKey", "ch": "s" },
+        { "kind": "PhysicalKey", "ch": "v" }, { "kind": "PhysicalKey", "ch": "i" },
+        { "kind": "PhysicalKey", "ch": "n" }, { "kind": "PhysicalKey", "ch": "g" }
+      ],
+      "expect": {
+        "top1_text": "人工智能",
+        "top1_syllable_path": ["rf", "gs", "vi", "ng"]
+      },
+      "expected_score_terms": {
+        "asset_release_id": "golden_sample_v1",
+        "touch_ln": null,
+        "ngram_ln": null,
+        "user_bonus_ln": null,
+        "ext_bonus_ln": null,
+        "total_score": null,
+        "filled_by": "A1-02_golden_manifest_lock"
+      }
+    },
+    {
+      "id": "RK-03_no_long_sentence_dilution",
+      "layout_id": "Standard14",
+      "context_before": "",
+      "prev_word": null,
+      "initial_user_state": {
+        "unigrams": { "陈明轩": { "code": "ifmkxr", "freq": 8 } },
+        "bigrams": { "去见→陈明轩": 4 },
+        "penalties": {}
+      },
+      "keys": [
+        { "kind": "PhysicalKey", "ch": "w" }, { "kind": "PhysicalKey", "ch": "o" },
+        { "kind": "PhysicalKey", "ch": "j" }, { "kind": "PhysicalKey", "ch": "b" },
+        { "kind": "PhysicalKey", "ch": "t" }, { "kind": "PhysicalKey", "ch": "m" },
+        { "kind": "PhysicalKey", "ch": "x" }, { "kind": "PhysicalKey", "ch": "x" },
+        { "kind": "PhysicalKey", "ch": "w" }, { "kind": "PhysicalKey", "ch": "u" },
+        { "kind": "PhysicalKey", "ch": "q" }, { "kind": "PhysicalKey", "ch": "u" },
+        { "kind": "PhysicalKey", "ch": "j" }, { "kind": "PhysicalKey", "ch": "m" },
+        { "kind": "PhysicalKey", "ch": "i" }, { "kind": "PhysicalKey", "ch": "f" },
+        { "kind": "PhysicalKey", "ch": "m" }, { "kind": "PhysicalKey", "ch": "k" },
+        { "kind": "PhysicalKey", "ch": "x" }, { "kind": "PhysicalKey", "ch": "r" },
+        { "kind": "PhysicalKey", "ch": "t" }, { "kind": "PhysicalKey", "ch": "c" },
+        { "kind": "PhysicalKey", "ch": "l" }, { "kind": "PhysicalKey", "ch": "y" }
+      ],
+      "expect": {
+        "top1_text": "我今天下午去见陈明轩讨论",
+        "top1_syllable_path": ["wo", "jb", "tm", "xx", "wu", "qu", "jm", "if", "mk", "xr", "tc", "ly"],
+        "must_contain_word": "陈明轩",
+        "note": "12字24键长句验证：去掉 /m 归一化防止长句稀释，且已学 3 字词完整性偏置 delta_len_ge3 生效"
+      },
+      "expected_score_terms": {
+        "asset_release_id": "golden_sample_v1",
+        "touch_ln": null,
+        "ngram_ln": null,
+        "user_bonus_ln": null,
+        "ext_bonus_ln": null,
+        "total_score": null,
+        "filled_by": "A1-02_golden_manifest_lock"
+      }
+    },
+    {
+      "id": "RK-03b_cross_commit_prev_word",
+      "layout_id": "Standard14",
+      "context_before": "我今天下午去见",
+      "prev_word": "去见",
+      "initial_user_state": {
+        "unigrams": { "陈明轩": { "code": "ifmkxr", "freq": 8 } },
+        "bigrams": { "去见→陈明轩": 4 },
+        "penalties": {}
+      },
+      "keys": [
+        { "kind": "PhysicalKey", "ch": "i" }, { "kind": "PhysicalKey", "ch": "f" },
+        { "kind": "PhysicalKey", "ch": "m" }, { "kind": "PhysicalKey", "ch": "k" },
+        { "kind": "PhysicalKey", "ch": "x" }, { "kind": "PhysicalKey", "ch": "r" }
+      ],
+      "expect": {
+        "top1_text": "陈明轩",
+        "top1_syllable_path": ["if", "mk", "xr"],
+        "note": "验证跨提交 w_prev Bigram (k_0 = 1) 与已学 3 字长词偏置生效"
+      },
+      "expected_score_terms": {
+        "asset_release_id": "golden_sample_v1",
+        "touch_ln": null,
+        "ngram_ln": null,
+        "user_bonus_ln": null,
+        "ext_bonus_ln": null,
+        "total_score": null,
+        "filled_by": "A1-02_golden_manifest_lock"
+      }
+    },
+    {
+      "id": "RK-04_en_whitelist_secondary",
+      "layout_id": "Standard14",
+      "context_before": "发个",
+      "prev_word": "发个",
+      "keys": [
+        { "kind": "PhysicalKey", "ch": "p" },
+        { "kind": "PhysicalKey", "ch": "d" },
+        { "kind": "PhysicalKey", "ch": "f" }
+      ],
+      "expect": {
+        "contains_en_whitelist_candidate": "pdf",
+        "consumed_keys": [0, 3],
+        "is_en_whitelist": true,
+        "must_not_pollute_full_zh_default": true
+      },
+      "expected_score_terms": {
+        "asset_release_id": "golden_sample_v1",
+        "touch_ln": null,
+        "ngram_ln": null,
+        "user_bonus_ln": null,
+        "ext_bonus_ln": null,
+        "total_score": null,
+        "filled_by": "A1-02_golden_manifest_lock"
+      }
+    }
+  ]
+}

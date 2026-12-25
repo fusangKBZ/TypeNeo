@@ -1,0 +1,19 @@
+[package]
+name = "typeneo-uniffi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "rust_ime_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+
+[dependencies]
+typeneo-core = { path = "../typeneo-core" }
+uniffi = { version = "0.28", features = ["cli"] }
+
+[build-dependencies]
+uniffi = { version = "0.28", features = ["build"] }

@@ -1,0 +1,409 @@
+// contracts/rust_ime_core.udl
+// Contract C-1 (Wave 0 Frozen — Aligned with typeneo_wave_0_p0.md & binary_format_spec.md)
+// 裁决原则：强类型左闭右开区间 / 双目标独立句柄 / 默认完整候选铁律 /
+// 统一自然对数 ln 打分语义（TNGM1 log10 加载时乘 LN_10）/
+// 两阶段提交 + Optimistic 异步校准（含合并 onUpdateSelection 累积升级）/
+// 多笔逐词 3s 回滚队列与触控统一 3s 结算 / 精排池内外隔离 /
+// 逐词 source_flags & allowed_flows / restore_id 两阶段恢复 / 导出读快照句柄
+
+namespace rust_ime_core {};
+
+// ==================== 1. 基础强类型与错误定义 ====================
+
+[Error]
+enum ImeCoreError {
+    "InvalidSession",
+    "StaleInputRevision",
+    "BatchNotFound",
+    "CandidateNotFound",
+    "InvalidSlot",
+    "InvalidSyllableCode",
+    "ShardLoadFailed",
+    "ImportFailed",
+    "ImportCancelled",
+    "BackupCryptoFailed",
+    "BackupFormatInvalid",
+    "RestoreStageFailed",
+    "IoError",
+};
+
+enum InputTarget {
+    "HostEditor",
+    "AskPanel",
+};
+
+enum LayoutId {
+    "Standard14",
+    "LowConflict14",
+};
+
+enum HandMode {
+    "Standard",
+    "LeftHand",
+    "RightHand",
+};
+
+// 左闭右开区间 [start, end)，互不隐式转换
+dictionary KeyRange {
+    u32 start;
+    u32 end;
+};
+
+dictionary SlotRange {
+    u32 start;
+    u32 end;
+};
+
+dictionary Utf16Range {
+    u32 start;
+    u32 end;
+};
+
+// 软键二维高斯落点 vs 物理键盘显式精确字符
+[Enum]
+interface KeyInput {
+    SoftKeyTouch(string key_id, f32 norm_x, f32 norm_y, u64 monotonic_ts_ms);
+    PhysicalKey(string ch, u64 monotonic_ts_ms);
+};
+
+// 词源位掩码（合并取并集）：
+// 1<<0 CORE | 1<<1 EXT | 1<<2 CONTACTS | 1<<3 APPS | 1<<4 USER
+// 允许流向位掩码（合并取交集）：
+// 1<<0 LOCAL_DECODE | 1<<1 OFFLINE_ASR_HOTWORD | 1<<2 CLOUD_ASR_HOTWORD | 1<<3 SYSTEM_ASR_HOTWORD
+enum AsrEngineScope {
+    "OfflineSenseVoice",
+    "CloudAsr",
+    "SystemAsr",
+};
+
+// ==================== 2. 会话配置、候选批次与锁音/钉字 ====================
+
+dictionary SessionConfig {
+    LayoutId layout_id;
+    HandMode hand_mode;
+    u32 keyboard_width_px;
+    u32 readable_source_mask;       // 精确表达 CORE_ONLY 对通讯录/应用/个人库的读取隔离
+    boolean allow_learn;
+    boolean allow_personal_rank;
+    boolean allow_touch_calib;
+    boolean allow_neural_rerank;
+    boolean allow_en_whitelist;     // 中文态高频英文白名单次选开关（TNENW1）
+};
+
+dictionary SyllableOption {
+    string code;                    // 2 码小鹤音节 (如 "da", "fa", "ds", "dp", "uh")
+    string display_pinyin;          // 规范展示读音 (如 "da", "fa", "dong", "die", "shang")
+    f32 touch_log_prob;             // 统一自然对数 ln
+    boolean is_locked;
+};
+
+dictionary WordSeg {
+    u32 seg_idx;
+    SlotRange slot_range;
+    Utf16Range cand_utf16_range;
+    Utf16Range? host_utf16_range;   // 写入后由宿主范围映射填入
+    string text;
+    string code;
+    u32 source_flags;
+    u32 allowed_flows;
+};
+
+dictionary CandidateItem {
+    u64 candidate_id;
+    string text;
+    sequence<string> syllable_path;           // 当前锁音/钉字下的唯一生效路径
+    sequence<sequence<string>> alt_paths;     // 同文多音候选路径
+    KeyRange consumed_keys;
+    sequence<WordSeg> word_segments;
+    boolean is_full_coverage;                 // 是否覆盖全部完整中文键对
+    // 是否来自 2k-5k 高频英文白名单次选（TNENW1）：
+    // - 奇数尾键下允许显式点选消费全键区间 [0, N)（如 OP DF DF -> "pdf"），
+    // - 但严禁抢占或影响完整中文默认候选 default_candidate_id（空格仍只提交完整中文键对）。
+    boolean is_en_whitelist;
+    u32 source_flags;
+    u32 allowed_flows;
+    f32 score;                                // 统一自然对数 ln 合成总分（TNGM1 log10 加载时乘 LN_10）
+};
+
+dictionary CandidateBatch {
+    InputTarget target;
+    u64 session_id;
+    u64 input_rev;
+    u64 batch_id;
+    boolean is_reranked;
+    u64? default_candidate_id;      // 有完整键对时必指向完整覆盖中文候选；无解/仅单软键时为 null
+    sequence<CandidateItem> items;
+    sequence<string> active_display_path;
+    boolean has_odd_tail_key;
+    string? odd_tail_display;
+};
+
+// ==================== 3. 两阶段提交、异步坐标校准与回滚 ====================
+
+enum WriteResult {
+    "Committed",
+    "Failed",
+    "Cancelled",
+    "Uncertain",
+};
+
+enum RangeConfidence {
+    "Optimistic",   // commitText() 同步返回后先按 [min(selStart, selEnd), start + len) 推算
+    "Verified",     // 收到匹配 onUpdateSelection() 后升级确认（支持合并回调累积升级）
+    "Unknown",      // 宿主返回 -1、超时未回调或坐标跳变，跳过依赖坐标的跨笔回滚
+};
+
+dictionary CommitPlan {
+    u64 commit_id;
+    InputTarget target;
+    u64 session_id;
+    u64 input_rev;
+    u64 batch_id;
+    u64 candidate_id;
+    string text;
+    KeyRange consumed_keys;
+    sequence<WordSeg> word_segments;
+};
+
+dictionary BackspaceOutcome {
+    u32 rolled_back_words;
+    u32 cancelled_positive_words;
+    boolean penalized_any;
+};
+
+// ==================== 4. 词库分片、个人库管理、导出快照与 .tnbak 两阶段恢复 ====================
+
+enum DictImportFormat {
+    "SogouScel",
+    "RimeYaml",
+    "PlainTxt",
+    "Csv",
+    "BaiduBdict",
+};
+
+enum RestoreMode {
+    "Merge",
+    "Overwrite",
+};
+
+dictionary ShardInfo {
+    string shard_id;
+    string display_name;
+    u32 source_flags;
+    u32 allowed_flows;
+    u32 word_count;
+    boolean enabled;
+};
+
+dictionary UserEntryPage {
+    u32 total_count;
+    sequence<UserEntryItem> items;
+};
+
+dictionary UserEntryItem {
+    string key;           // 词条 / "前词→后词" / 观察词
+    string code;
+    u32 freq;
+    u32 source_flags;
+    u32 allowed_flows;
+};
+
+dictionary RestoreStageResult {
+    string restore_id;
+    u64 rust_gen;
+    string pending_phrases_json;
+    u32 schema_version;
+};
+
+// 导出 .tnbak 时的只读时间点快照句柄：与 PhraseStorePort.withReadSnapshotLock 配合使用
+interface ExportSnapshotHandle {
+    u64 snapshot_ts_ms();
+    void release();
+};
+
+// ==================== 5. 异步回调接口 ====================
+
+callback interface RerankCallback {
+    void on_rerank_batch(CandidateBatch batch);
+};
+
+callback interface ImportProgressCallback {
+    void on_progress(u32 parsed_words, u32 total_hint);
+};
+
+// ==================== 6. 双目标独立会话句柄 ====================
+
+interface EngineSession {
+    // 策略热更新（同框收紧偏好时立即作废旧候选、待学习队列与在途精排）
+    void update_config(SessionConfig config);
+    void set_rerank_callback(RerankCallback? callback);
+
+    // 按键输入与解码（引擎侧为当前 input_rev 保留最近 2 批：首轮 + 精排；全部打分统一 ln 语义）
+    // prev_word 参数约定：
+    // - 显式传入非 null 字符串时，在发生光标跳转或外部编辑后同步/覆盖引擎内部回滚维护的 w_prev（供 k_0 = 1 跨提交 Bigram 使用）；
+    // - 传 null 时保留引擎内部上一笔有效提交（或回滚恢复）的 w_prev；若宿主明确在句首且无前词可传空串 "" 清空。
+    [Throws=ImeCoreError]
+    CandidateBatch push_key(KeyInput key, string? context_before, string? prev_word);
+
+    [Throws=ImeCoreError]
+    CandidateBatch pop_key(string? context_before, string? prev_word);
+
+    [Throws=ImeCoreError]
+    CandidateBatch redecode(string? context_before, string? prev_word);
+
+    void cancel_rerank();
+
+    // 左滑清空与完整撤销快照（按键 + 触点 + 锁音 + 钉字 + 焦点）
+    u64 clear_composing_with_snapshot();
+
+    [Throws=ImeCoreError]
+    CandidateBatch restore_snapshot(u64 snapshot_id, string? context_before, string? prev_word);
+
+    // 定点选音与钉字（基于原始键对枚举 410 合法音节；钉字后按相容路径重选读音）
+    [Throws=ImeCoreError]
+    sequence<SyllableOption> enumerate_valid_syllables(u32 slot);
+
+    [Throws=ImeCoreError]
+    CandidateBatch lock_syllable(u32 slot, string code, string? context_before, string? prev_word);
+
+    [Throws=ImeCoreError]
+    CandidateBatch pin_char(u32 slot, string ch, string? context_before, string? prev_word);
+
+    [Throws=ImeCoreError]
+    CandidateBatch clear_temp_filter(string? context_before, string? prev_word);
+
+    [Throws=ImeCoreError]
+    CandidateBatch unlock_slot(u32 slot, string? context_before, string? prev_word);
+
+    [Throws=ImeCoreError]
+    CandidateBatch unlock_all(string? context_before, string? prev_word);
+
+    // 两阶段提交 + 同步结果回传 + 异步坐标校准（全部幂等）
+    [Throws=ImeCoreError]
+    CommitPlan prepare_commit(u64 input_rev, u64 batch_id, u64 candidate_id);
+
+    [Throws=ImeCoreError]
+    void finish_commit(
+        u64 commit_id,
+        WriteResult result,
+        Utf16Range? written_range,
+        RangeConfidence range_confidence,
+        u64 monotonic_ts_ms
+    );
+
+    // onUpdateSelection() 异步到达时升级 Optimistic -> Verified，超时或跳变传 null 降级为 Unknown；
+    // 当 upgrade_prior_optimistic == true 且 verified_range 与连续前序 Optimistic 笔的累计尾端一致时，
+    // 一并将此前序 Optimistic 提交升级为 Verified，应对宿主合并多次选区回调。
+    void reconcile_commit_range(
+        u64 commit_id,
+        Utf16Range? verified_range,
+        boolean upgrade_prior_optimistic,
+        u64 monotonic_ts_ms
+    );
+
+    // 显式按截止 commit_id 累积校准：将队列中 <= up_to_commit_id 且偏移连续吻合的 Optimistic 笔批量升级为 Verified；
+    // verified_range 为 null 或累积偏移不匹配时将对应未决笔降级为 Unknown。
+    void reconcile_commit_ranges_up_to(
+        u64 up_to_commit_id,
+        Utf16Range? verified_range,
+        u64 monotonic_ts_ms
+    );
+
+    // 多笔逐词 3s 回滚队列 & 触控样本统一 3s 结算
+    BackspaceOutcome on_backspace_progress(
+        Utf16Range deleted_range,
+        boolean is_contiguous_suffix_from_tail,
+        u64 monotonic_ts_ms
+    );
+
+    void on_external_edit_or_insert(Utf16Range affected_range, u64 monotonic_ts_ms);
+    void abort_pending_rollbacks();
+    void flush_matured_learning(u64 monotonic_ts_ms);
+
+    // 会话结束：作废未决状态、释放精排排队并结算已满 3s 的合法笔
+    void end_session(u64 monotonic_ts_ms);
+};
+
+// ==================== 7. 全局解码内核门面 ====================
+
+interface TypeNeoCore {
+    [Throws=ImeCoreError]
+    constructor(string data_dir, string core_manifest_path, string? active_restore_json_path);
+
+    // 为 HostEditor / AskPanel 分别签发完全隔离的引擎句柄
+    [Throws=ImeCoreError]
+    EngineSession open_session(InputTarget target, u64 session_id, SessionConfig config);
+
+    // 可选大参数精排权重加载 / 卸载（失败或卸载后首轮完全独立运行）
+    [Throws=ImeCoreError]
+    void load_rerank_model(string rerank_manifest_path);
+    void unload_rerank_model();
+    void on_memory_pressure(u8 level);
+
+    // 词库分片热挂载、独立卸载与可取消限流转换器（按 import_id 精准取消防串任务）
+    sequence<ShardInfo> list_shards();
+
+    [Throws=ImeCoreError]
+    ShardInfo mount_shard(string shard_path, u32 source_flags, u32 allowed_flows);
+
+    [Throws=ImeCoreError]
+    void set_shard_enabled(string shard_id, boolean enabled);
+
+    [Throws=ImeCoreError]
+    void unmount_shard(string shard_id, boolean purge_files);
+
+    [Throws=ImeCoreError]
+    ShardInfo import_dict(
+        string import_id,
+        string src_path,
+        DictImportFormat format,
+        string dst_shard_path,
+        u32 source_flags,
+        u32 allowed_flows,
+        ImportProgressCallback? progress_cb
+    );
+    void cancel_dict_import(string import_id);
+
+    // 热词「先选定引擎，再按 allowed_flows 过滤导出」（引擎回退时重新调用）
+    sequence<string> export_hotwords(AsrEngineScope engine_scope, u32 limit);
+
+    // 个人词条 / 搭配 / 观察池分页管理
+    UserEntryPage list_user_unigrams(u32 offset, u32 limit);
+    UserEntryPage list_user_bigrams(u32 offset, u32 limit);
+    UserEntryPage list_staging_words(u32 offset, u32 limit);
+    boolean add_manual_user_word(string word, string? code);
+    void delete_user_unigram(string word);
+    void delete_user_bigram(string bigram_key);
+    void delete_staging_word(string word);
+    void clear_staging_pool();
+    void reset_all_learning();
+
+    // .tnbak 加密导出（双方式：直接导出或基于联合读快照句柄导出）& restore_id 两阶段恢复
+    [Throws=ImeCoreError]
+    void export_tnbak(string passphrase, string phrases_json, string dst_path);
+
+    [Throws=ImeCoreError]
+    ExportSnapshotHandle acquire_export_snapshot();
+
+    [Throws=ImeCoreError]
+    void export_tnbak_from_snapshot(
+        ExportSnapshotHandle snapshot,
+        string passphrase,
+        string phrases_json,
+        string dst_path
+    );
+
+    [Throws=ImeCoreError]
+    RestoreStageResult prepare_restore_tnbak(
+        string restore_id,
+        string src_path,
+        string passphrase,
+        RestoreMode mode,
+        boolean import_touch_calib
+    );
+
+    [Throws=ImeCoreError]
+    void activate_restore_generation(string restore_id, u64 rust_gen);
+
+    void discard_restore_staging(string restore_id);
+};

@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "fixture_kind": "interaction_state_machine",
+  "cases": [
+    {
+      "id": "IX-01_G1_pin_fa_then_immediate_comma",
+      "description": "G-1 分支 A：高频前缀「你在」高于整句时，钉「发」后立刻点逗号仍输出「你在发什么，」零尾键",
+      "setup_from": "RK-01_nizddaufme_standard",
+      "mock_prefix_boost": { "word": "你在", "boost": 9.9 },
+      "steps": [
+        { "op": "enumerate_valid_syllables", "slot": 2, "assert_contains": ["da", "fa", "ds"], "assert_no_lock_written": true },
+        { "op": "lock_syllable", "slot": 2, "code": "fa", "assert_top1": "你在发什么" },
+        { "op": "pin_char", "slot": 2, "ch": "发", "assert_top1": "你在发什么" },
+        { "op": "pending_intent", "kind": "PUNCTUATION_AFTER_COMMIT", "payload": "，" }
+      ],
+      "expect": {
+        "committed_text": "你在发什么，",
+        "remaining_keys": 0,
+        "never_reused_stale_spot_batch": true
+      }
+    },
+    {
+      "id": "IX-02_branch_B_undo_and_prefix_shift",
+      "description": "分支 B：钉字快照 -> 左滑清空 -> 撤销 -> 点前缀「你在」消费前 4 键，槽 2 约束平移至槽 0",
+      "setup_from": "RK-01_nizddaufme_standard",
+      "steps": [
+        { "op": "lock_syllable", "slot": 2, "code": "fa" },
+        { "op": "pin_char", "slot": 2, "ch": "发" },
+        { "op": "clear_composing_with_snapshot" },
+        { "op": "restore_snapshot" },
+        { "op": "pick_candidate_by_text", "text": "你在" }
+      ],
+      "expect": {
+        "committed_text": "你在",
+        "remaining_keys": 6,
+        "shifted_lock_slot0": "fa",
+        "shifted_pin_slot0": "发",
+        "top1_after_shift": "发什么"
+      }
+    },
+    {
+      "id": "IX-03_odd_tail_guard",
+      "description": "ZX BN GH：空格提交「小」保留 GH；标点/上滑/切英/切数均拦停不丢键",
+      "steps": [
+        { "op": "push_soft_keys", "keys": ["ZX", "BN", "GH"] },
+        { "op": "pending_intent", "kind": "SWIPE_UP_SYMBOL_AFTER_COMMIT", "payload": "@", "expect_blocked_odd_tail": true },
+        { "op": "pending_intent", "kind": "SPACE_COMMIT" }
+      ],
+      "expect": {
+        "committed_text": "小",
+        "remaining_keys": 1,
+        "remaining_tail_key_id": "GH"
+      }
+    },
+    {
+      "id": "IX-04_G3_comma_double_backspace_and_multi_commit_rollback",
+      "description": "G-3：「小河，」连删两次剩「小」绝不误罚且取消正学习；0.0s「小河」+0.5s「天气」2s 内连删完两笔均回滚且触点不入账",
+      "subcases": [
+        {
+          "name": "comma_break_no_penalty",
+          "events": [
+            { "t_ms": 0, "op": "commit_word", "text": "小河", "code": "xnhe", "range": [0, 2] },
+            { "t_ms": 200, "op": "external_insert", "text": "，", "range": [2, 3] },
+            { "t_ms": 500, "op": "backspace", "deleted": [2, 3], "contiguous_from_tail": false },
+            { "t_ms": 700, "op": "backspace", "deleted": [1, 2], "contiguous_from_tail": false }
+          ],
+          "expect": { "penalized": false, "positive_learning_cancelled": true, "touch_ema_applied": false }
+        },
+        {
+          "name": "cross_commit_3s_rollback",
+          "events": [
+            { "t_ms": 0, "op": "commit_word", "text": "小河", "code": "xnhe", "range": [0, 2] },
+            { "t_ms": 500, "op": "commit_word", "text": "天气", "code": "tmqi", "range": [2, 4] },
+            { "t_ms": 1200, "op": "backspace", "deleted": [3, 4], "contiguous_from_tail": true },
+            { "t_ms": 1400, "op": "backspace", "deleted": [2, 3], "contiguous_from_tail": true },
+            { "t_ms": 1600, "op": "backspace", "deleted": [1, 2], "contiguous_from_tail": true },
+            { "t_ms": 1800, "op": "backspace", "deleted": [0, 1], "contiguous_from_tail": true }
+          ],
+          "expect": { "rolled_back_words": ["天气", "小河"], "touch_ema_applied_count": 0 }
+        }
+      ]
+    },
+    {
+      "id": "IX-05_en_whitelist_odd_tail_isolation",
+      "description": "中文态高频英文白名单与奇数尾键隔离：空格仅提交 2 键中文默认保留 DF，显式点击白名单 pdf 则消费 [0, 3) 归零",
+      "subcases": [
+        {
+          "name": "space_commits_zh_default_keeps_tail",
+          "steps": [
+            { "op": "push_soft_keys", "keys": ["OP", "DF", "DF"] },
+            { "op": "pending_intent", "kind": "SPACE_COMMIT" }
+          ],
+          "expect": {
+            "consumed_keys": [0, 2],
+            "remaining_keys": 1,
+            "remaining_tail_key_id": "DF",
+            "must_not_commit_en_whitelist": true
+          }
+        },
+        {
+          "name": "tap_en_whitelist_consumes_all_3_keys",
+          "steps": [
+            { "op": "push_soft_keys", "keys": ["OP", "DF", "DF"] },
+            { "op": "pick_candidate_by_text", "text": "pdf", "expect_is_en_whitelist": true }
+          ],
+          "expect": {
+            "committed_text": "pdf",
+            "consumed_keys": [0, 3],
+            "remaining_keys": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "IX-06_coalesced_selection_reconcile",
+      "description": "合并 onUpdateSelection() 累积校准与反向选区替换 min(selStart, selEnd) 乐观区间计算",
+      "subcases": [
+        {
+          "name": "coalesced_double_commit",
+          "events": [
+            { "t_ms": 0, "op": "commit_word", "commit_id": 1, "text": "小河", "code": "xnhe", "optimistic_range": [0, 2], "range_confidence": "Optimistic" },
+            { "t_ms": 50, "op": "commit_word", "commit_id": 2, "text": "天气", "code": "tmqi", "optimistic_range": [2, 4], "range_confidence": "Optimistic" },
+            { "t_ms": 90, "op": "on_update_selection", "sel_start": 4, "sel_end": 4, "reconcile_up_to_commit_id": 2 }
+          ],
+          "expect": {
+            "commit_1_confidence": "Verified",
+            "commit_2_confidence": "Verified",
+            "commit_1_verified_range": [0, 2],
+            "commit_2_verified_range": [2, 4]
+          }
+        },
+        {
+          "name": "selection_replace_min_start",
+          "events": [
+            { "t_ms": 0, "op": "set_active_selection", "sel_start": 10, "sel_end": 5 },
+            { "t_ms": 10, "op": "commit_word", "commit_id": 3, "text": "小河", "code": "xnhe", "range_confidence": "Optimistic" }
+          ],
+          "expect": {
+            "optimistic_start": 5,
+            "optimistic_end": 7,
+            "optimistic_range": [5, 7]
+          }
+        }
+      ]
+    }
+  ]
+}

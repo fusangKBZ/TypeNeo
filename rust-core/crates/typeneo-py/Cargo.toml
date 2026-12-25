@@ -1,0 +1,12 @@
+[package]
+name = "typeneo-py"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "typeneo_core_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+typeneo-core = { path = "../typeneo-core" }
+pyo3 = { version = "0.22", features = ["extension-module"] }

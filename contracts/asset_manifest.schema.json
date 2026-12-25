@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://typeneo.local/contracts/asset_manifest.schema.json",
+  "title": "TypeNeo Asset Manifest Contract (C-5 Wave 0 Frozen)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "binary_spec_version",
+    "xiaohe_syllable_count",
+    "endianness",
+    "xiaohe_syllable_table_sha256",
+    "core_dict",
+    "ngram_lm",
+    "scoring_reference",
+    "precision_contract"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "binary_spec_version": { "type": "integer", "const": 1 },
+    "xiaohe_syllable_count": { "type": "integer", "const": 410 },
+    "endianness": { "type": "string", "const": "little" },
+    "asset_release_id": { "type": "string", "minLength": 1 },
+    "xiaohe_syllable_table_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "core_dict": {
+      "type": "object",
+      "required": ["magic", "format_version", "file", "sha256", "vocab_size", "unk_word_id"],
+      "properties": {
+        "magic": { "type": "string", "const": "TNDAT1" },
+        "format_version": { "type": "integer", "const": 1 },
+        "file": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "vocab_size": { "type": "integer", "minimum": 1 },
+        "unk_word_id": { "type": "integer", "const": 0 },
+        "size_bytes_trend_only": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ngram_lm": {
+      "type": "object",
+      "required": ["magic", "format_version", "order", "file", "sha256", "quantization"],
+      "properties": {
+        "magic": { "type": "string", "const": "TNGM1" },
+        "format_version": { "type": "integer", "const": 1 },
+        "order": { "type": "integer", "minimum": 2, "maximum": 5 },
+        "file": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "quantization": {
+          "type": "string",
+          "enum": ["q8_ln", "q16_ln", "f32_ln", "q8_log10", "q16_log10", "f32_log10"]
+        },
+        "size_bytes_trend_only": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "en_whitelist": {
+      "type": "object",
+      "required": ["magic", "format_version", "file", "sha256", "entry_count", "layout_indexes"],
+      "properties": {
+        "magic": { "type": "string", "const": "TNENW1" },
+        "format_version": { "type": "integer", "const": 1 },
+        "file": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "entry_count": { "type": "integer", "minimum": 1000, "maximum": 10000 },
+        "layout_indexes": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["Standard14", "LowConflict14"] },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
+    },
+    "neural_rerank": {
+      "type": ["object", "null"],
+      "required": ["model_id", "runtime", "file", "sha256", "dtype", "pool_top_k_full_only", "pool_boundary_strict"],
+      "properties": {
+        "model_id": { "type": "string" },
+        "runtime": { "type": "string", "enum": ["onnxruntime", "mnn", "llama_cpp"] },
+        "file": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "dtype": { "type": "string", "enum": ["int4", "int8", "fp16", "fp32"] },
+        "layers": { "type": "integer", "minimum": 1 },
+        "hidden_dim": { "type": "integer", "minimum": 64 },
+        "max_context_tokens": { "type": "integer", "minimum": 16 },
+        "pool_top_k_full_only": { "type": "integer", "const": 8 },
+        "pool_boundary_strict": { "type": "boolean", "const": true },
+        "size_bytes_trend_only": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "scoring_reference": {
+      "type": "object",
+      "description": "P0 修订版统一 ln 语义公式：去掉 /m 长句稀释，按 syl(w_k) 加权 + 单音节上限 u_max + 跨提交 w_prev + 已学长词偏置 I[f_uni>0]*delta_len_ge3",
+      "required": [
+        "log_base",
+        "log10_to_ln_factor",
+        "alpha_touch",
+        "beta_ngram",
+        "gamma_neural",
+        "user_unigram_scale_a",
+        "user_unigram_per_syl_cap_u_max",
+        "user_long_word_bonus_ge3",
+        "user_long_word_bonus_requires_learned",
+        "user_bigram_scale_b",
+        "user_bigram_sentence_cap_b_max",
+        "penalty_scale_c",
+        "penalty_cap_p_max",
+        "ext_bonus_sentence_cap",
+        "unseen_bonus_value"
+      ],
+      "properties": {
+        "log_base": { "type": "string", "const": "ln" },
+        "log10_to_ln_factor": { "type": "number", "const": 2.302585092994046 },
+        "alpha_touch": { "type": "number" },
+        "beta_ngram": { "type": "number" },
+        "gamma_neural": { "type": "number" },
+        "user_unigram_scale_a": { "type": "number" },
+        "user_unigram_per_syl_cap_u_max": { "type": "number", "minimum": 0.1, "maximum": 2.0 },
+        "user_long_word_bonus_ge3": { "type": "number", "minimum": 0.0 },
+        "user_long_word_bonus_requires_learned": { "type": "boolean", "const": true },
+        "user_bigram_scale_b": { "type": "number" },
+        "user_bigram_sentence_cap_b_max": { "type": "number" },
+        "penalty_scale_c": { "type": "number" },
+        "penalty_cap_p_max": { "type": "number" },
+        "ext_bonus_sentence_cap": { "type": "number" },
+        "unseen_bonus_value": { "type": "number", "const": 0.0 }
+      }
+    },
+    "precision_contract": {
+      "type": "object",
+      "required": ["same_quantized_cross_end_max_abs_err", "report_float_to_quant_loss_separately"],
+      "properties": {
+        "same_quantized_cross_end_max_abs_err": { "type": "number", "const": 1e-5 },
+        "report_float_to_quant_loss_separately": { "type": "boolean", "const": true }
+      }
+    }
+  }
+}

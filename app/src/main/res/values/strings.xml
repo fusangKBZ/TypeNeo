@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TypeNeo</string>
+    <string name="ime_service_name">TypeNeo 14键双拼</string>
+    <string name="subtype_zh_cn_xiaohe14">中文 (14键小鹤双拼)</string>
+</resources>
