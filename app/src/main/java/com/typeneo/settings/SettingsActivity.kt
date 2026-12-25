@@ -35,6 +35,7 @@ import com.typeneo.contracts.ProbeErrorKind
 import com.typeneo.contracts.RouteBinding
 import com.typeneo.contracts.SylRailPolicy
 import com.typeneo.di.InMemoryPrefStore
+import com.typeneo.di.TypeNeoAppGraph
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -61,6 +62,10 @@ object SettingsDependencies {
     var backupCoordinator: BackupCoordinatorPort = UnboundBackupCoordinator
 
     @Volatile
+    var isExplicitlyInstalled: Boolean = false
+        private set
+
+    @Volatile
     var workerReclaimAction: () -> Unit = {}
 
     fun install(
@@ -75,6 +80,11 @@ object SettingsDependencies {
         this.dictRepository = dictRepository
         this.backupCoordinator = backupCoordinator
         this.workerReclaimAction = workerReclaimAction
+        this.isExplicitlyInstalled = true
+    }
+
+    fun resetForTests() {
+        this.isExplicitlyInstalled = false
     }
 }
 
@@ -140,6 +150,7 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        TypeNeoAppGraph.ensureSettingsInstalled(applicationContext)
 
         overviewController = OverviewSettingsController(
             prefStore = SettingsDependencies.prefStore,

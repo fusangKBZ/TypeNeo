@@ -25,18 +25,21 @@ import com.typeneo.ai.AsrRouter
 import com.typeneo.ai.ByokGateway
 import com.typeneo.ai.ContextProvider
 import com.typeneo.ai.PrivacySanitizer
+import com.typeneo.contracts.ClipboardStorePort
 import com.typeneo.contracts.DefaultKeyboardKind
 import com.typeneo.contracts.GraphemeCount
 import com.typeneo.contracts.InputCapabilityPolicy
 import com.typeneo.contracts.InputTarget
 import com.typeneo.contracts.PendingIntentKind
+import com.typeneo.contracts.PhraseStorePort
+import com.typeneo.contracts.PrefStorePort
 import com.typeneo.contracts.SubPanelHost
 import com.typeneo.contracts.SubPanelId
 import com.typeneo.contracts.SylRailPolicy
 import com.typeneo.contracts.ThemeTokens
 import com.typeneo.contracts.TypeNeoPrefs
-import com.typeneo.di.InMemoryPrefStore
 import com.typeneo.di.PolicySynthesizer
+import com.typeneo.di.TypeNeoAppGraph
 import com.typeneo.ime.guard.AndroidInputConnectionPort
 import com.typeneo.ime.guard.EditorGuard
 import com.typeneo.ime.keyboard.EnShiftState
@@ -82,8 +85,6 @@ import com.typeneo.ime.voice.VoiceSessionObserver
 import com.typeneo.ime.voice.VoiceSessionTxn
 import com.typeneo.ime.voice.VoiceTerminalEvent
 import com.typeneo.settings.SettingsActivity
-import com.typeneo.storage.InMemoryClipboardStore
-import com.typeneo.storage.InMemoryPhraseStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -101,8 +102,11 @@ import kotlin.math.roundToInt
 class TypeNeoImeServiceDelegate(
     private val service: InputMethodService,
     private val policySynthesizer: PolicySynthesizer = PolicySynthesizer(),
-    private val prefStore: InMemoryPrefStore = InMemoryPrefStore(),
-    private val engineFactory: () -> ImeCoreEngineBridge = { createDefaultRustEngineBridge(service) },
+    private val prefStore: PrefStorePort = TypeNeoAppGraph.get(service).prefStore,
+    private val clipboardStore: ClipboardStorePort = TypeNeoAppGraph.get(service).clipboardStore,
+    private val phraseStore: PhraseStorePort = TypeNeoAppGraph.get(service).phraseStore,
+    private val byokGateway: ByokGateway = TypeNeoAppGraph.get(service).byokGateway,
+    private val engineFactory: () -> ImeCoreEngineBridge = { TypeNeoAppGraph.get(service).engineBridge },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -133,10 +137,7 @@ class TypeNeoImeServiceDelegate(
         hostSupportsComposing = true,
     )
 
-    private val clipboardStore = InMemoryClipboardStore()
-    private val phraseStore = InMemoryPhraseStore()
     private val privacySanitizer = PrivacySanitizer()
-    private val byokGateway = ByokGateway(prefsProvider = { prefStore.prefs.value })
     private val aiTextClient = AiTextClient(gateway = byokGateway, sanitizer = privacySanitizer)
     private val asrRouter = AsrRouter(gateway = byokGateway, sanitizer = privacySanitizer, aiTextClient = aiTextClient)
     private val askBuffer = InMemoryAskBuffer()
@@ -281,6 +282,7 @@ class TypeNeoImeServiceDelegate(
     }
 
     fun onCreate() {
+        TypeNeoAppGraph.ensureSettingsInstalled(service)
         scope.launch {
             topBarMachine.uiState.collect { renderTopBarState(it) }
         }
@@ -1583,29 +1585,4 @@ class TypeNeoImeServiceDelegate(
     }
 
     private fun dp(value: Int, density: Float): Int = (value * density).roundToInt()
-}
-
-private fun createDefaultRustEngineBridge(service: InputMethodService): ImeCoreEngineBridge {
-    System.setProperty("uniffi.component.rust_ime_core.libraryOverride", "rust_ime_core")
-    val assetFiles = listOf("asset_manifest.json", "core.tndat1", "lm.tngm1", "en_whitelist.tnenw1")
-    val coreDir = File(service.filesDir, "core_assets").apply { mkdirs() }
-    val dataDir = File(service.filesDir, "typeneo_data").apply { mkdirs() }
-
-    for (name in assetFiles) {
-        val outFile = File(coreDir, name)
-        val assetBytes = service.assets.open("core_assets/$name").use { it.readBytes() }
-        if (!outFile.isFile || outFile.length() != assetBytes.size.toLong()) {
-            outFile.writeBytes(assetBytes)
-        }
-    }
-
-    val manifestFile = File(coreDir, "asset_manifest.json")
-    val activeRestore = File(dataDir, "active_restore.json").takeIf { it.isFile }?.absolutePath
-    val core = uniffi.rust_ime_core.TypeNeoCore(
-        dataDir = dataDir.absolutePath,
-        coreManifestPath = manifestFile.absolutePath,
-        activeRestoreJsonPath = activeRestore,
-    )
-    Log.i("TypeNeo", "Loaded Rust TypeNeoCore from ${manifestFile.absolutePath}")
-    return UniffiImeCoreEngineBridge(core)
 }
