@@ -1,0 +1,1049 @@
+package com.typeneo.ime.keyboard
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.AttributeSet
+import android.view.MotionEvent
+import android.view.View
+import com.typeneo.contracts.HandModePref
+import com.typeneo.contracts.InputCapabilityPolicy
+import com.typeneo.contracts.KeyboardHeightTier
+import com.typeneo.contracts.LayoutPref
+import com.typeneo.contracts.SubPanelId
+import com.typeneo.contracts.SylRailPolicy
+import uniffi.rust_ime_core.SyllableOption
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.truncate
+
+enum class KeyboardMode {
+    ZH_14,
+    EN_26,
+}
+
+enum class EnShiftState {
+    LOWER,
+    SHIFT_ONCE,
+    CAPS_LOCK,
+}
+
+/**
+ * Pure-Kotlin English Shift state machine matching P0 Table 1.3:
+ * - Single tap -> `SHIFT_ONCE`
+ * - Consecutive double-tap (< 380 ms) OR long-press (>= 350 ms) -> `CAPS_LOCK`
+ * - Any non-Shift key / box switch / Caps release resets `lastShiftTapMs = 0`
+ * - `applyAutoCaps` strictly governed by `InputCapabilityPolicy.allowAutoCaps`
+ */
+class ShiftStateController(
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+) {
+    var state: EnShiftState = EnShiftState.LOWER
+        private set
+
+    var lastShiftTapMs: Long = 0L
+        private set
+
+    private var longPressFired: Boolean = false
+
+    fun onShiftDown() {
+        longPressFired = false
+    }
+
+    fun onShiftLongPress(): EnShiftState {
+        longPressFired = true
+        state = EnShiftState.CAPS_LOCK
+        lastShiftTapMs = 0L
+        return state
+    }
+
+    fun onShiftUp(): EnShiftState {
+        if (longPressFired) {
+            longPressFired = false
+            return state
+        }
+        val now = clockMs()
+        state = when {
+            state == EnShiftState.CAPS_LOCK -> {
+                lastShiftTapMs = 0L
+                EnShiftState.LOWER
+            }
+            lastShiftTapMs > 0L && (now - lastShiftTapMs) < DOUBLE_TAP_WINDOW_MS -> {
+                lastShiftTapMs = 0L
+                EnShiftState.CAPS_LOCK
+            }
+            state == EnShiftState.SHIFT_ONCE -> {
+                lastShiftTapMs = now
+                EnShiftState.LOWER
+            }
+            else -> {
+                lastShiftTapMs = now
+                EnShiftState.SHIFT_ONCE
+            }
+        }
+        return state
+    }
+
+    fun onShiftCancel() {
+        longPressFired = false
+    }
+
+    fun onNonShiftKeyPressed() {
+        lastShiftTapMs = 0L
+        if (state == EnShiftState.SHIFT_ONCE) {
+            state = EnShiftState.LOWER
+        }
+    }
+
+    fun onBoxSwitched() {
+        state = EnShiftState.LOWER
+        lastShiftTapMs = 0L
+        longPressFired = false
+    }
+
+    fun applyAutoCaps(policy: InputCapabilityPolicy, cursorCapsMode: Int) {
+        if (!policy.allowAutoCaps) {
+            if (state == EnShiftState.SHIFT_ONCE) state = EnShiftState.LOWER
+            return
+        }
+        if (cursorCapsMode != 0 && state == EnShiftState.LOWER) {
+            state = EnShiftState.SHIFT_ONCE
+        }
+    }
+
+    fun isUpper(): Boolean = state == EnShiftState.SHIFT_ONCE || state == EnShiftState.CAPS_LOCK
+
+    companion object {
+        const val DOUBLE_TAP_WINDOW_MS: Long = 380L
+        const val LONG_PRESS_THRESHOLD_MS: Long = 350L
+    }
+}
+
+/**
+ * Pure-Kotlin mutually exclusive Spacebar gesture controller:
+ * - Tap -> `onSpaceTap()`
+ * - Horizontal drag (> swipeSlopPx) -> Grapheme cursor swipe (`onCursorSwipe(deltaSteps)`)
+ * - Long-press (>= 200 ms) -> Voice overlay callbacks (`onVoiceStart` / `onVoiceMove` / `onVoiceEnd`)
+ */
+class SpaceGestureController(
+    private val swipeSlopPx: Float,
+    private val cursorStepPx: Float,
+    private val allowVoiceProvider: () -> Boolean,
+    private val isComposingProvider: () -> Boolean,
+    private val onSpaceTap: () -> Unit,
+    private val onCursorSwipe: (deltaSteps: Int) -> Unit,
+    private val onVoiceStart: () -> Unit,
+    private val onVoiceMove: (rawX: Float, rawY: Float) -> Unit,
+    private val onVoiceEnd: (cancelled: Boolean) -> Unit,
+) {
+    private var startX = 0f
+    private var swiping = false
+    private var inVoice = false
+    private var lastStep = 0
+    private var active = false
+
+    fun onDown(x: Float) {
+        active = true
+        startX = x
+        swiping = false
+        inVoice = false
+        lastStep = 0
+    }
+
+    fun onLongPressTimeout(): Boolean {
+        if (!active || swiping || inVoice || isComposingProvider() || !allowVoiceProvider()) {
+            return false
+        }
+        inVoice = true
+        onVoiceStart()
+        return true
+    }
+
+    fun onMove(x: Float, rawX: Float, rawY: Float): Boolean {
+        if (!active) return false
+        if (inVoice) {
+            onVoiceMove(rawX, rawY)
+            return true
+        }
+        val dx = x - startX
+        if (!swiping && abs(dx) > swipeSlopPx) {
+            swiping = true
+        }
+        if (swiping && !isComposingProvider()) {
+            val step = truncate(dx / cursorStepPx).toInt()
+            if (step != lastStep) {
+                val delta = step - lastStep
+                lastStep = step
+                onCursorSwipe(delta)
+            }
+            return true
+        }
+        return false
+    }
+
+    fun onUp() {
+        if (!active) return
+        active = false
+        when {
+            inVoice -> {
+                inVoice = false
+                onVoiceEnd(false)
+            }
+            swiping -> Unit
+            else -> onSpaceTap()
+        }
+    }
+
+    fun onCancel() {
+        if (!active) return
+        active = false
+        if (inVoice) {
+            inVoice = false
+            onVoiceEnd(true)
+        }
+    }
+}
+
+/**
+ * Pure-Kotlin Backspace gesture controller with a SINGLE terminal gesture invariant:
+ * - Left swipe (< -leftClearPx) while composing -> `CLEARED` (saves undo snapshot, clears composing only)
+ * - Left swipe while idle -> `CANCELLED` (never bulk-deletes host draft!)
+ * - Right swipe (> +rightCancelPx) after `CLEARED` -> `CANCELLED` (restores undo snapshot)
+ * - Releasing after `CLEARED` or `CANCELLED` NEVER triggers a single backspace tap!
+ */
+class BackspaceGestureController(
+    private val leftClearPx: Float,
+    private val rightCancelPx: Float,
+    private val isComposingProvider: () -> Boolean,
+    private val onBackspaceTap: () -> Unit,
+    private val onClearComposing: () -> Unit,
+    private val onUndoClear: () -> Unit,
+    private val onIdleLeftSwipeBlocked: () -> Unit,
+) {
+    enum class Terminal {
+        NONE,
+        CLEARED,
+        CANCELLED,
+    }
+
+    var terminal: Terminal = Terminal.NONE
+        private set
+
+    private var startX = 0f
+    private var active = false
+
+    fun onDown(x: Float) {
+        active = true
+        startX = x
+        terminal = Terminal.NONE
+    }
+
+    fun onMove(x: Float) {
+        if (!active) return
+        val dx = x - startX
+        if (dx < -leftClearPx && terminal == Terminal.NONE) {
+            if (isComposingProvider()) {
+                terminal = Terminal.CLEARED
+                onClearComposing()
+            } else {
+                terminal = Terminal.CANCELLED
+                onIdleLeftSwipeBlocked()
+            }
+        } else if (dx > rightCancelPx && terminal == Terminal.CLEARED) {
+            terminal = Terminal.CANCELLED
+            onUndoClear()
+        }
+    }
+
+    fun onUp() {
+        if (!active) return
+        active = false
+        if (terminal == Terminal.NONE) {
+            onBackspaceTap()
+        }
+    }
+
+    fun onCancel() {
+        active = false
+        terminal = Terminal.CANCELLED
+    }
+}
+
+interface SwipeBubbleOverlay {
+    fun showSwipeBubble(text: String, anchorCenterX: Float, anchorTopY: Float)
+    fun hideSwipeBubble()
+}
+
+interface KeyboardEventListener {
+    fun onSoftKeyDown()
+    fun onSoftKeyUpOrCancel()
+    fun onZh14LetterKey(keyId: String, normX: Float, normY: Float)
+    fun onEn26LetterKey(ch: String)
+    fun onPunctuationKey(text: String)
+    fun onSwipeUpSymbol(symbol: String)
+    fun onSpaceTap()
+    fun onSpaceCursorSwipe(deltaSteps: Int)
+    fun onVoiceStart()
+    fun onVoiceMove(rawX: Float, rawY: Float)
+    fun onVoiceEnd(cancelled: Boolean)
+    fun onBackspaceTap()
+    fun onBackspaceClearComposing()
+    fun onBackspaceUndoClear()
+    fun onIdleLeftSwipeBlocked()
+    fun onToggleLanguage()
+    fun onOpenSubPanel(panelId: SubPanelId)
+    fun onEnterOrResetKey()
+    fun onSyllableRailSelected(code: String)
+    fun onShiftStateChanged(state: EnShiftState)
+}
+
+/**
+ * Custom Canvas-drawn dual-mode keyboard (`STANDARD_14` / `LOW_CONFLICT_14` + `EN_26`).
+ * - Height tiers: 240 / 268 / 296 dp (total height incl. 42dp topbar + 1dp hairline + 6dp bottom padding).
+ * - Always-reserved 52dp syllable rail width in `ALWAYS_RESERVED` mode guarantees zero key center shift.
+ * - Outer floating layer callback (`SwipeBubbleOverlay`) prevents Row-1 swipe-up bubble clipping.
+ */
+class KeyboardCanvasView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0,
+) : View(context, attrs, defStyleAttr) {
+
+    sealed class KeyKind {
+        data class Zh14Letter(val keyId: String, val left: String, val right: String, val swipeUp: String) : KeyKind()
+        data class En26Letter(val ch: String, val swipeUp: String) : KeyKind()
+        data class Punct(val label: String) : KeyKind()
+        data object Shift : KeyKind()
+        data object Backspace : KeyKind()
+        data object Space : KeyKind()
+        data object LangToggle : KeyKind()
+        data class Panel(val label: String, val panelId: SubPanelId) : KeyKind()
+        data object Enter : KeyKind()
+    }
+
+    data class DrawnKey(
+        val rect: RectF,
+        val kind: KeyKind,
+        val row: Int,
+        val isFn: Boolean = false,
+        val weight: Float = 1f,
+    )
+
+    private data class SylHit(val rect: RectF, val option: SyllableOption)
+
+    var listener: KeyboardEventListener? = null
+    var swipeBubbleOverlay: SwipeBubbleOverlay? = null
+
+    var mode: KeyboardMode = KeyboardMode.ZH_14
+        set(value) {
+            if (field != value) {
+                field = value
+                rebuildLayout()
+                invalidate()
+            }
+        }
+
+    var layoutPref: LayoutPref = LayoutPref.STANDARD_14
+        set(value) {
+            if (field != value) {
+                field = value
+                rebuildLayout()
+                invalidate()
+            }
+        }
+
+    var sylRailPolicy: SylRailPolicy = SylRailPolicy.ALWAYS_RESERVED
+        set(value) {
+            if (field != value) {
+                field = value
+                rebuildLayout()
+                invalidate()
+            }
+        }
+
+    var handMode: HandModePref = HandModePref.OFF
+        set(value) {
+            if (field != value) {
+                field = value
+                rebuildLayout()
+                invalidate()
+            }
+        }
+
+    var heightTier: KeyboardHeightTier = KeyboardHeightTier.STANDARD
+        set(value) {
+            if (field != value) {
+                field = value
+                requestLayout()
+            }
+        }
+
+    var isDark: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    var keyFontScale: Float = 1.0f
+        set(value) {
+            field = value.coerceIn(0.8f, 1.35f)
+            invalidate()
+        }
+
+    var isComposing: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                if (sylRailPolicy == SylRailPolicy.EXPAND_ONLY) {
+                    rebuildLayout()
+                }
+                invalidate()
+            }
+        }
+
+    var enterLabel: String = "↵"
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    var allowVoice: Boolean = true
+
+    var syllableOptions: List<SyllableOption> = emptyList()
+        set(value) {
+            field = value
+            rebuildSyllableHits()
+            invalidate()
+        }
+
+    val shiftController = ShiftStateController()
+
+    private val density = resources.displayMetrics.density
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val keys = ArrayList<DrawnKey>(36)
+    private val sylHits = ArrayList<SylHit>(16)
+    private val railRect = RectF()
+    private var showRail = false
+
+    private var activeKey: DrawnKey? = null
+    private var activePointerId: Int = -1
+    private var downX = 0f
+    private var downY = 0f
+    private var swipedUpSymbol: String? = null
+    private var shiftLongPressRunnable: Runnable? = null
+    private var spaceLongPressRunnable: Runnable? = null
+
+    private val spaceGesture by lazy {
+        SpaceGestureController(
+            swipeSlopPx = 12f * density,
+            cursorStepPx = 12f * density,
+            allowVoiceProvider = { allowVoice },
+            isComposingProvider = { isComposing },
+            onSpaceTap = { listener?.onSpaceTap() },
+            onCursorSwipe = { listener?.onSpaceCursorSwipe(it) },
+            onVoiceStart = { listener?.onVoiceStart() },
+            onVoiceMove = { rx, ry -> listener?.onVoiceMove(rx, ry) },
+            onVoiceEnd = { cancelled -> listener?.onVoiceEnd(cancelled) },
+        )
+    }
+
+    private val backspaceGesture by lazy {
+        BackspaceGestureController(
+            leftClearPx = 28f * density,
+            rightCancelPx = 10f * density,
+            isComposingProvider = { isComposing },
+            onBackspaceTap = { listener?.onBackspaceTap() },
+            onClearComposing = { listener?.onBackspaceClearComposing() },
+            onUndoClear = { listener?.onBackspaceUndoClear() },
+            onIdleLeftSwipeBlocked = { listener?.onIdleLeftSwipeBlocked() },
+        )
+    }
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val keyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    init {
+        isClickable = true
+        isFocusable = false
+        clipToOutline = false
+    }
+
+    fun getKeyAreaHeightPx(): Int = keyAreaHeightPx(heightTier, density)
+
+    fun getLetterKeyCenterX(keyId: String): Float {
+        val k = keys.firstOrNull {
+            (it.kind is KeyKind.Zh14Letter && it.kind.keyId == keyId) ||
+                (it.kind is KeyKind.En26Letter && it.kind.ch.equals(keyId, ignoreCase = true))
+        }
+        return k?.rect?.centerX() ?: -1f
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        val desiredH = getKeyAreaHeightPx()
+        val h = resolveSize(desiredH, heightMeasureSpec)
+        setMeasuredDimension(w, h)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        rebuildLayout()
+    }
+
+    private fun rebuildLayout() {
+        keys.clear()
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val padH = 4f * density
+        val padTop = 4f * density
+        val padBottom = 2f * density
+        val gapX = 5f * density
+        val gapY = 6f * density
+
+        val innerWidth = when (handMode) {
+            HandModePref.OFF -> w
+            HandModePref.LEFT, HandModePref.RIGHT -> w * 0.84f
+        }
+        val innerLeft = when (handMode) {
+            HandModePref.RIGHT -> w - innerWidth
+            else -> 0f
+        }
+
+        // Always-reserved syllable rail width guarantees zero key center shift in Chinese mode!
+        showRail = mode == KeyboardMode.ZH_14 && when (sylRailPolicy) {
+            SylRailPolicy.ALWAYS_RESERVED -> true
+            SylRailPolicy.EXPAND_ONLY -> isComposing
+            SylRailPolicy.HIDDEN -> false
+        }
+        val railW = if (showRail) SYL_RAIL_WIDTH_DP * density else 0f
+        val railGap = if (showRail) 5f * density else 0f
+
+        if (showRail) {
+            railRect.set(innerLeft + padH, padTop, innerLeft + padH + railW, h - padBottom)
+            rebuildSyllableHits()
+        } else {
+            railRect.setEmpty()
+            sylHits.clear()
+        }
+
+        val gridLeft = innerLeft + padH + railW + railGap
+        val gridRight = innerLeft + innerWidth - padH
+        val gridW = (gridRight - gridLeft).coerceAtLeast(1f)
+        val gridH = (h - padTop - padBottom).coerceAtLeast(1f)
+        val rowH = (gridH - gapY * 3f) / 4f
+
+        if (mode == KeyboardMode.ZH_14) {
+            buildZh14Keys(gridLeft, gridW, padTop, rowH, gapX, gapY)
+        } else {
+            buildEn26Keys(gridLeft, gridW, padTop, rowH, gapX, gapY)
+        }
+    }
+
+    private fun buildZh14Keys(
+        gridLeft: Float,
+        gridW: Float,
+        padTop: Float,
+        rowH: Float,
+        gapX: Float,
+        gapY: Float,
+    ) {
+        val isLow = layoutPref == LayoutPref.LOW_CONFLICT_14
+        val r1 = listOf(
+            KeyKind.Zh14Letter("QW", "q", "w", "1"),
+            KeyKind.Zh14Letter("ER", "e", "r", "2"),
+            KeyKind.Zh14Letter("TY", "t", "y", "3"),
+            KeyKind.Zh14Letter("UI", "u", "i", "4"),
+            KeyKind.Zh14Letter("OP", "o", "p", "5"),
+        )
+        val r2 = if (isLow) {
+            listOf(
+                KeyKind.Zh14Letter("AS", "a", "s", "6"),
+                KeyKind.Zh14Letter("DG", "d", "g", "7"),
+                KeyKind.Zh14Letter("FH", "f", "h", "8"),
+                KeyKind.Zh14Letter("JK", "j", "k", "9"),
+                KeyKind.Zh14Letter("L", "l", "", "0"),
+            )
+        } else {
+            listOf(
+                KeyKind.Zh14Letter("AS", "a", "s", "6"),
+                KeyKind.Zh14Letter("DF", "d", "f", "7"),
+                KeyKind.Zh14Letter("GH", "g", "h", "8"),
+                KeyKind.Zh14Letter("JK", "j", "k", "9"),
+                KeyKind.Zh14Letter("L", "l", "", "0"),
+            )
+        }
+        val r3 = listOf(
+            Triple(KeyKind.Punct("、"), 0.86f, true),
+            Triple(KeyKind.Zh14Letter("ZX", "z", "x", "—"), 1.0f, false),
+            Triple(KeyKind.Zh14Letter("CV", "c", "v", "!"), 1.0f, false),
+            Triple(KeyKind.Zh14Letter("BN", "b", "n", "@"), 1.0f, false),
+            Triple(KeyKind.Zh14Letter("M", "m", "", "?"), 1.0f, false),
+            Triple(KeyKind.Backspace, 0.95f, true),
+        )
+        val r4 = buildBottomRowSpecs()
+
+        layoutRow(0, r1.map { Triple(it, 1f, false) }, gridLeft, gridW, padTop, rowH, gapX, gapY)
+        layoutRow(1, r2.map { Triple(it, 1f, false) }, gridLeft, gridW, padTop, rowH, gapX, gapY)
+        layoutRow(2, r3, gridLeft, gridW, padTop, rowH, gapX, gapY)
+        layoutRow(3, r4, gridLeft, gridW, padTop, rowH, gapX, gapY)
+    }
+
+    private fun buildEn26Keys(
+        gridLeft: Float,
+        gridW: Float,
+        padTop: Float,
+        rowH: Float,
+        gapX: Float,
+        gapY: Float,
+    ) {
+        val enGapX = 4f * density
+        val r1 = listOf(
+            "q" to "1", "w" to "2", "e" to "3", "r" to "4", "t" to "5",
+            "y" to "6", "u" to "7", "i" to "8", "o" to "9", "p" to "0",
+        )
+        val r2 = listOf(
+            "a" to "@", "s" to "#", "d" to "$", "f" to "%", "g" to "&",
+            "h" to "*", "j" to "+", "k" to "(", "l" to ")",
+        )
+        val r3 = listOf(
+            "z" to "_", "x" to "-", "c" to "\"", "v" to "'", "b" to ":",
+            "n" to ";", "m" to "!",
+        )
+
+        layoutRow(0, r1.map { Triple(KeyKind.En26Letter(it.first, it.second), 1f, false) }, gridLeft, gridW, padTop, rowH, enGapX, gapY)
+        val midInset = gridW * 0.045f
+        layoutRow(
+            1,
+            r2.map { Triple(KeyKind.En26Letter(it.first, it.second), 1f, false) },
+            gridLeft + midInset,
+            gridW - midInset * 2f,
+            padTop,
+            rowH,
+            enGapX,
+            gapY,
+        )
+        val r3Specs = ArrayList<Triple<KeyKind, Float, Boolean>>(9)
+        r3Specs.add(Triple(KeyKind.Shift, 1.45f, true))
+        r3.forEach { r3Specs.add(Triple(KeyKind.En26Letter(it.first, it.second), 1f, false)) }
+        r3Specs.add(Triple(KeyKind.Backspace, 1.45f, true))
+        layoutRow(2, r3Specs, gridLeft, gridW, padTop, rowH, enGapX, gapY)
+        layoutRow(3, buildBottomRowSpecs(), gridLeft, gridW, padTop, rowH, enGapX, gapY)
+    }
+
+    private fun buildBottomRowSpecs(): List<Triple<KeyKind, Float, Boolean>> = listOf(
+        Triple(KeyKind.Panel("符", SubPanelId.SYMBOLS), 0.85f, true),
+        Triple(KeyKind.Panel("123", SubPanelId.NUMPAD_123), 0.92f, true),
+        Triple(KeyKind.Punct("，"), 0.80f, true),
+        Triple(KeyKind.Space, 2.65f, false),
+        Triple(KeyKind.Punct("。"), 0.80f, true),
+        Triple(KeyKind.LangToggle, 1.02f, true),
+        Triple(KeyKind.Enter, 1.08f, true),
+    )
+
+    private fun layoutRow(
+        row: Int,
+        specs: List<Triple<KeyKind, Float, Boolean>>,
+        left: Float,
+        width: Float,
+        padTop: Float,
+        rowH: Float,
+        gapX: Float,
+        gapY: Float,
+    ) {
+        val totalWeight = specs.sumOf { it.second.toDouble() }.toFloat()
+        val usableW = (width - gapX * (specs.size - 1)).coerceAtLeast(1f)
+        val top = padTop + row * (rowH + gapY)
+        var x = left
+        specs.forEach { (kind, weight, isFn) ->
+            val kw = usableW * (weight / totalWeight)
+            keys.add(DrawnKey(RectF(x, top, x + kw, top + rowH), kind, row, isFn, weight))
+            x += kw + gapX
+        }
+    }
+
+    private fun rebuildSyllableHits() {
+        sylHits.clear()
+        if (!showRail || railRect.isEmpty || syllableOptions.isEmpty()) return
+        val pad = 3f * density
+        val itemH = 26f * density
+        var y = railRect.top + pad
+        for (opt in syllableOptions) {
+            if (y + itemH > railRect.bottom - pad) break
+            sylHits.add(SylHit(RectF(railRect.left + pad, y, railRect.right - pad, y + itemH), opt))
+            y += itemH + 3f * density
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val bgColor = if (isDark) 0xFF161920.toInt() else 0xFFEBEEF2.toInt()
+        val railColor = if (isDark) 0xFF1D212A.toInt() else 0xFFF4F6F8.toInt()
+        val keyNormal = if (isDark) 0xFF2B303C.toInt() else 0xFFFFFFFF.toInt()
+        val keyFn = if (isDark) 0xFF21252F.toInt() else 0xFFD4D8DF.toInt()
+        val keyPress = if (isDark) 0xFF394050.toInt() else 0xFFE2E6EC.toInt()
+        val keyFnPress = if (isDark) 0xFF2F3543.toInt() else 0xFFC3C8D1.toInt()
+        val textColor = if (isDark) 0xFFF2F4F8.toInt() else 0xFF1A1D22.toInt()
+        val subColor = if (isDark) 0xFF7E8796.toInt() else 0xFF88909C.toInt()
+        val accent = if (isDark) 0xFF4C94FF.toInt() else 0xFF2B7BF4.toInt()
+        val shadowColor = if (isDark) 0x73000000 else 0x29000000
+
+        bgPaint.color = bgColor
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+
+        val cornerR = 6f * density
+        if (showRail) {
+            keyPaint.color = railColor
+            canvas.drawRoundRect(railRect, cornerR, cornerR, keyPaint)
+            if (sylHits.isEmpty()) {
+                subPaint.color = subColor
+                subPaint.textSize = 10f * density
+                canvas.drawText("音节", railRect.centerX(), railRect.centerY() + 3f * density, subPaint)
+            } else {
+                for (hit in sylHits) {
+                    keyPaint.color = if (hit.option.isLocked) accent else keyNormal
+                    canvas.drawRoundRect(hit.rect, 5f * density, 5f * density, keyPaint)
+                    textPaint.color = if (hit.option.isLocked) 0xFFFFFFFF.toInt() else textColor
+                    textPaint.textSize = 11.5f * density
+                    canvas.drawText(
+                        hit.option.displayPinyin,
+                        hit.rect.centerX(),
+                        hit.rect.centerY() + 4f * density,
+                        textPaint,
+                    )
+                }
+            }
+        }
+
+        val isUpper = shiftController.isUpper()
+        for (k in keys) {
+            val pressed = k === activeKey
+            val rect = k.rect
+
+            shadowPaint.color = shadowColor
+            canvas.drawRoundRect(
+                rect.left, rect.top + density, rect.right, rect.bottom + density,
+                cornerR, cornerR, shadowPaint,
+            )
+
+            keyPaint.color = when {
+                k.kind is KeyKind.Enter && isComposing -> accent
+                k.kind is KeyKind.Shift && shiftController.state != EnShiftState.LOWER -> accent
+                pressed && k.isFn -> keyFnPress
+                pressed -> keyPress
+                k.isFn -> keyFn
+                else -> keyNormal
+            }
+            canvas.drawRoundRect(rect, cornerR, cornerR, keyPaint)
+
+            val cx = rect.centerX()
+            val cy = rect.centerY()
+            when (val kind = k.kind) {
+                is KeyKind.Zh14Letter -> {
+                    subPaint.color = subColor
+                    subPaint.textSize = 9.5f * density * keyFontScale
+                    canvas.drawText(kind.swipeUp, cx, rect.top + 11f * density, subPaint)
+
+                    val label = if (kind.right.isEmpty()) {
+                        kind.left.uppercase()
+                    } else {
+                        "${kind.left.uppercase()} ${kind.right.uppercase()}"
+                    }
+                    textPaint.color = textColor
+                    textPaint.textSize = 16.5f * density * keyFontScale
+                    canvas.drawText(label, cx, cy + 7.5f * density, textPaint)
+                }
+
+                is KeyKind.En26Letter -> {
+                    subPaint.color = subColor
+                    subPaint.textSize = 9f * density * keyFontScale
+                    canvas.drawText(kind.swipeUp, cx, rect.top + 10.5f * density, subPaint)
+
+                    val ch = if (isUpper) kind.ch.uppercase() else kind.ch.lowercase()
+                    textPaint.color = textColor
+                    textPaint.textSize = 18.5f * density * keyFontScale
+                    canvas.drawText(ch, cx, cy + 8f * density, textPaint)
+                }
+
+                is KeyKind.Punct -> {
+                    textPaint.color = textColor
+                    textPaint.textSize = 16f * density * keyFontScale
+                    canvas.drawText(kind.label, cx, cy + 5.5f * density, textPaint)
+                }
+
+                is KeyKind.Shift -> {
+                    textPaint.color = if (shiftController.state != EnShiftState.LOWER) 0xFFFFFFFF.toInt() else textColor
+                    textPaint.textSize = 17f * density * keyFontScale
+                    val glyph = if (shiftController.state == EnShiftState.CAPS_LOCK) "⇪" else "⇧"
+                    canvas.drawText(glyph, cx, cy + 6f * density, textPaint)
+                    if (shiftController.state == EnShiftState.CAPS_LOCK) {
+                        accentPaint.color = 0xFFFFFFFF.toInt()
+                        canvas.drawRoundRect(
+                            cx - 7f * density, rect.bottom - 7f * density,
+                            cx + 7f * density, rect.bottom - 5f * density,
+                            density, density, accentPaint,
+                        )
+                    }
+                }
+
+                is KeyKind.Backspace -> {
+                    textPaint.color = textColor
+                    textPaint.textSize = 17f * density * keyFontScale
+                    canvas.drawText("⌫", cx, cy + 6f * density, textPaint)
+                }
+
+                is KeyKind.Space -> {
+                    textPaint.color = subColor
+                    textPaint.textSize = 12f * density * keyFontScale
+                    val label = if (mode == KeyboardMode.ZH_14) "空格 · 语音" else "Space"
+                    canvas.drawText(label, cx, cy + 4.5f * density, textPaint)
+                }
+
+                is KeyKind.LangToggle -> {
+                    textPaint.color = textColor
+                    textPaint.textSize = 13f * density * keyFontScale
+                    canvas.drawText(if (mode == KeyboardMode.ZH_14) "中/英" else "英/中", cx, cy + 4.5f * density, textPaint)
+                }
+
+                is KeyKind.Panel -> {
+                    textPaint.color = textColor
+                    textPaint.textSize = 13.5f * density * keyFontScale
+                    canvas.drawText(kind.label, cx, cy + 5f * density, textPaint)
+                }
+
+                is KeyKind.Enter -> {
+                    textPaint.color = if (isComposing) 0xFFFFFFFF.toInt() else textColor
+                    textPaint.textSize = 14f * density * keyFontScale
+                    canvas.drawText(if (isComposing) "重输" else enterLabel, cx, cy + 5f * density, textPaint)
+                }
+            }
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        val x = event.x
+        val y = event.y
+
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
+                downX = x
+                downY = y
+                swipedUpSymbol = null
+
+                // Check syllable rail first
+                if (showRail && railRect.contains(x, y)) {
+                    val hit = sylHits.firstOrNull { it.rect.contains(x, y) }
+                    if (hit != null) {
+                        listener?.onSyllableRailSelected(hit.option.code)
+                    }
+                    return true
+                }
+
+                val hitKey = findNearestKey(x, y)
+                activeKey = hitKey
+                if (hitKey == null) return true
+
+                listener?.onSoftKeyDown()
+
+                when (hitKey.kind) {
+                    is KeyKind.Space -> {
+                        spaceGesture.onDown(x)
+                        val r = Runnable { spaceGesture.onLongPressTimeout() }
+                        spaceLongPressRunnable = r
+                        mainHandler.postDelayed(r, SpaceGestureController_LONG_PRESS_MS)
+                    }
+
+                    is KeyKind.Backspace -> backspaceGesture.onDown(x)
+
+                    is KeyKind.Shift -> {
+                        shiftController.onShiftDown()
+                        val r = Runnable {
+                            val next = shiftController.onShiftLongPress()
+                            listener?.onShiftStateChanged(next)
+                            invalidate()
+                        }
+                        shiftLongPressRunnable = r
+                        mainHandler.postDelayed(r, ShiftStateController.LONG_PRESS_THRESHOLD_MS)
+                    }
+
+                    else -> Unit
+                }
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                val key = activeKey ?: return true
+                when (key.kind) {
+                    is KeyKind.Space -> {
+                        val moved = spaceGesture.onMove(x, event.rawX, event.rawY)
+                        if (moved) cancelSpaceTimer()
+                    }
+
+                    is KeyKind.Backspace -> backspaceGesture.onMove(x)
+
+                    is KeyKind.Zh14Letter -> handleSwipeUpPreview(key, y, key.kind.swipeUp)
+                    is KeyKind.En26Letter -> handleSwipeUpPreview(key, y, key.kind.swipeUp)
+                    else -> Unit
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_UP -> {
+                val key = activeKey
+                activeKey = null
+                activePointerId = -1
+                cancelTimers()
+                swipeBubbleOverlay?.hideSwipeBubble()
+
+                if (key != null) {
+                    dispatchKeyUp(key, x, y)
+                }
+                listener?.onSoftKeyUpOrCancel()
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                val key = activeKey
+                activeKey = null
+                activePointerId = -1
+                cancelTimers()
+                swipeBubbleOverlay?.hideSwipeBubble()
+                when (key?.kind) {
+                    is KeyKind.Space -> spaceGesture.onCancel()
+                    is KeyKind.Backspace -> backspaceGesture.onCancel()
+                    is KeyKind.Shift -> shiftController.onShiftCancel()
+                    else -> Unit
+                }
+                listener?.onSoftKeyUpOrCancel()
+                invalidate()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun handleSwipeUpPreview(key: DrawnKey, y: Float, symbol: String) {
+        val dy = downY - y
+        val threshold = 20f * density
+        val reset = 14f * density
+        if (dy > threshold && swipedUpSymbol == null) {
+            swipedUpSymbol = symbol
+            // Outer floating layer renders bubble above Row-1 without clipping!
+            swipeBubbleOverlay?.showSwipeBubble(symbol, key.rect.centerX(), key.rect.top)
+        } else if (dy <= reset && swipedUpSymbol != null) {
+            swipedUpSymbol = null
+            swipeBubbleOverlay?.hideSwipeBubble()
+        }
+    }
+
+    private fun dispatchKeyUp(key: DrawnKey, upX: Float, upY: Float) {
+        val upSym = swipedUpSymbol
+        swipedUpSymbol = null
+
+        when (val kind = key.kind) {
+            is KeyKind.Zh14Letter -> {
+                if (upSym != null) {
+                    listener?.onSwipeUpSymbol(upSym)
+                } else {
+                    val normX = ((upX - key.rect.left) / key.rect.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    val normY = ((upY - key.rect.top) / key.rect.height().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    listener?.onZh14LetterKey(kind.keyId, normX, normY)
+                }
+            }
+
+            is KeyKind.En26Letter -> {
+                val wasUpper = shiftController.isUpper()
+                shiftController.onNonShiftKeyPressed()
+                if (upSym != null) {
+                    listener?.onSwipeUpSymbol(upSym)
+                } else {
+                    val ch = if (wasUpper) kind.ch.uppercase() else kind.ch.lowercase()
+                    listener?.onEn26LetterKey(ch)
+                }
+                listener?.onShiftStateChanged(shiftController.state)
+            }
+
+            is KeyKind.Punct -> {
+                shiftController.onNonShiftKeyPressed()
+                listener?.onPunctuationKey(kind.label)
+            }
+
+            is KeyKind.Shift -> {
+                val next = shiftController.onShiftUp()
+                listener?.onShiftStateChanged(next)
+            }
+
+            is KeyKind.Backspace -> backspaceGesture.onUp()
+
+            is KeyKind.Space -> spaceGesture.onUp()
+
+            is KeyKind.LangToggle -> listener?.onToggleLanguage()
+
+            is KeyKind.Panel -> listener?.onOpenSubPanel(kind.panelId)
+
+            is KeyKind.Enter -> listener?.onEnterOrResetKey()
+        }
+    }
+
+    private fun findNearestKey(x: Float, y: Float): DrawnKey? {
+        keys.firstOrNull { it.rect.contains(x, y) }?.let { return it }
+        var best: DrawnKey? = null
+        var bestDist = Float.MAX_VALUE
+        for (k in keys) {
+            val dx = (x - k.rect.centerX())
+            val dy = (y - k.rect.centerY())
+            val d = dx * dx + dy * dy
+            if (d < bestDist) {
+                bestDist = d
+                best = k
+            }
+        }
+        return best
+    }
+
+    private fun cancelSpaceTimer() {
+        spaceLongPressRunnable?.let { mainHandler.removeCallbacks(it) }
+        spaceLongPressRunnable = null
+    }
+
+    private fun cancelTimers() {
+        cancelSpaceTimer()
+        shiftLongPressRunnable?.let { mainHandler.removeCallbacks(it) }
+        shiftLongPressRunnable = null
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelTimers()
+        super.onDetachedFromWindow()
+    }
+
+    companion object {
+        const val TOP_BAR_HEIGHT_DP: Int = 42
+        const val HAIRLINE_HEIGHT_DP: Int = 1
+        const val BOTTOM_PADDING_DP: Int = 6
+        const val SYL_RAIL_WIDTH_DP: Float = 52f
+        const val SpaceGestureController_LONG_PRESS_MS: Long = 200L
+
+        fun keyAreaHeightDp(tier: KeyboardHeightTier): Int =
+            (tier.totalHeightDp - TOP_BAR_HEIGHT_DP - HAIRLINE_HEIGHT_DP - BOTTOM_PADDING_DP).coerceAtLeast(160)
+
+        fun keyAreaHeightPx(tier: KeyboardHeightTier, density: Float): Int =
+            (keyAreaHeightDp(tier) * density).roundToInt()
+    }
+}

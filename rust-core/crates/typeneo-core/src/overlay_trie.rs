@@ -1,0 +1,819 @@
+//! Real disk/byte-backed dictionary & overlay loader for:
+//! - `TNDAT1`: core Double-Array Trie dictionary (2-byte ASCII Xiaohe code transitions)
+//! - `TNSHD1`: overlay shards (`EXT` / `CONTACTS` / `APPS`)
+//! - `TNENW1`: dual-layout 14-key English whitelist (`Standard14` / `LowConflict14`)
+//!
+//! Enforces `readable_source_mask` BEFORE merging duplicate `(visible_text, consumed_keys)` entries,
+//! merging `source_flags` via bitwise OR (union) and `allowed_flows` via bitwise AND (intersection),
+//! and guaranteeing that any entry inheriting `SOURCE_CONTACTS` stays `FLOW_LOCAL_DECODE` only.
+
+use crate::binary_format::{
+    BinaryFormatError, CommonHeader, TndatFile, TndatPostingIndex, TndatSyllable, TndatWordEntry,
+    TnenwEntry, TnenwFile, TnshdEntry, TnshdFile, FORMAT_VERSION_V1, MAGIC_TNDAT1,
+    TNDAT1_HEADER_SIZE,
+};
+use crate::engine::{FLOW_LOCAL_DECODE, SOURCE_CONTACTS, SOURCE_CORE, SOURCE_USER};
+use crate::xiaohe_table::{xiaohe_table_sha256, LayoutId, XiaoheTable};
+use std::collections::{BTreeMap, HashMap};
+
+/// Merges two `(source_flags, allowed_flows)` pairs according to P0 contract:
+/// - `source_flags`: bitwise OR (union)
+/// - `allowed_flows`: bitwise AND (intersection)
+/// - `SOURCE_CONTACTS` strictly pins `allowed_flows` to `FLOW_LOCAL_DECODE` only.
+#[inline]
+pub fn merge_entry_masks(src_a: u32, flows_a: u32, src_b: u32, flows_b: u32) -> (u32, u32) {
+    let source_flags = src_a | src_b;
+    let mut allowed_flows = flows_a & flows_b;
+    if source_flags & SOURCE_CONTACTS != 0 {
+        allowed_flows &= FLOW_LOCAL_DECODE;
+    }
+    (source_flags, allowed_flows)
+}
+
+#[inline]
+pub fn sanitize_entry_flows(source_flags: u32, allowed_flows: u32) -> u32 {
+    if source_flags & SOURCE_CONTACTS != 0 {
+        allowed_flows & FLOW_LOCAL_DECODE
+    } else {
+        allowed_flows
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergedLexEntry {
+    pub word_id: u32,
+    pub text: String,
+    pub code: String,
+    pub syllable_count: u8,
+    pub base_log_prob_ln: f32,
+    pub ext_bonus_ln: f32,
+    pub source_flags: u32,
+    pub allowed_flows: u32,
+}
+
+/// Byte/file-backed `TNDAT1` core dictionary with Double-Array Trie transitions.
+#[derive(Debug, Clone)]
+pub struct CoreDict {
+    file: TndatFile,
+    /// Fast `word_id -> index into file.word_entries` lookup (when non-dense IDs appear).
+    word_id_to_idx: HashMap<u32, usize>,
+    /// Text -> best core `word_id` for context/LM mapping (e.g. `prev_word`).
+    text_to_word_id: HashMap<String, u32>,
+    /// Root node index in `dat_base` / `dat_check` (0 by spec).
+    root_node: usize,
+    use_indirect: bool,
+}
+
+impl CoreDict {
+    pub fn from_bytes(buf: &[u8]) -> Result<Self, BinaryFormatError> {
+        let file = TndatFile::decode(buf)?;
+        Ok(Self::from_file(file))
+    }
+
+    pub fn from_file(file: TndatFile) -> Self {
+        let mut word_id_to_idx = HashMap::with_capacity(file.word_entries.len());
+        let mut text_to_word_id = HashMap::with_capacity(file.word_entries.len());
+        for (idx, w) in file.word_entries.iter().enumerate() {
+            word_id_to_idx.insert(w.word_id, idx);
+            if w.syllable_count > 0 {
+                text_to_word_id.entry(w.text.clone()).or_insert(w.word_id);
+            }
+        }
+        let use_indirect = file.common.flags & 0x01 != 0;
+        Self {
+            file,
+            word_id_to_idx,
+            text_to_word_id,
+            root_node: 0,
+            use_indirect,
+        }
+    }
+
+    pub fn vocab_size(&self) -> u32 {
+        self.file.vocab_size
+    }
+
+    pub fn unk_word_id(&self) -> u32 {
+        self.file.unk_word_id
+    }
+
+    pub fn root(&self) -> usize {
+        self.root_node
+    }
+
+    pub fn word_id_for_text(&self, text: &str) -> Option<u32> {
+        self.text_to_word_id.get(text).copied()
+    }
+
+    pub fn word_entry(&self, word_id: u32) -> Option<&TndatWordEntry> {
+        let idx = *self.word_id_to_idx.get(&word_id)?;
+        self.file.word_entries.get(idx)
+    }
+
+    #[inline]
+    pub fn step(&self, curr: usize, byte_val: u8) -> Option<usize> {
+        let base = *self.file.dat_base.get(curr)?;
+        if base < 0 {
+            return None;
+        }
+        let next = (base as i64).checked_add(byte_val as i64)?;
+        if next < 0 || next as usize >= self.file.dat_base.len() {
+            return None;
+        }
+        let next_idx = next as usize;
+        if *self.file.dat_check.get(next_idx)? == curr as i32 {
+            Some(next_idx)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn step_syllable(&self, curr: usize, code_pair: &[u8; 2]) -> Option<usize> {
+        let n1 = self.step(curr, code_pair[0])?;
+        self.step(n1, code_pair[1])
+    }
+
+    /// Resolves terminal entries at `node`.
+    /// Supports both spec conventions:
+    /// 1. Direct leaf negative `base[node] = -(posting_idx + 1)`
+    /// 2. Terminal edge `term_byte = 0x00` leading to negative `base[term_node]`.
+    pub fn terminal_entries(&self, node: usize) -> Vec<&TndatWordEntry> {
+        let base = match self.file.dat_base.get(node) {
+            Some(&b) => b,
+            None => return Vec::new(),
+        };
+        let posting_idx = if base < 0 {
+            let p = (-base).checked_sub(1);
+            match p {
+                Some(v) if v >= 0 => v as usize,
+                _ => return Vec::new(),
+            }
+        } else if let Some(term_node) = self.step(node, 0x00) {
+            match self.file.dat_base.get(term_node) {
+                Some(&tb) if tb < 0 => match (-tb).checked_sub(1) {
+                    Some(v) if v >= 0 => v as usize,
+                    _ => return Vec::new(),
+                },
+                _ => return Vec::new(),
+            }
+        } else {
+            return Vec::new();
+        };
+
+        let Some(p) = self.file.posting_index.get(posting_idx) else {
+            return Vec::new();
+        };
+        let Ok(start) = usize::try_from(p.offset) else {
+            return Vec::new();
+        };
+        let Some(end) = start.checked_add(p.count as usize) else {
+            return Vec::new();
+        };
+
+        if self.use_indirect {
+            let Some(ids) = self.file.posting_word_ids.get(start..end) else {
+                return Vec::new();
+            };
+            ids.iter()
+                .filter_map(|&wid| {
+                    let idx = *self.word_id_to_idx.get(&wid)?;
+                    self.file.word_entries.get(idx)
+                })
+                .collect()
+        } else {
+            self.file
+                .word_entries
+                .get(start..end)
+                .map(|slice| slice.iter().collect())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn lookup_exact(&self, code: &str) -> Vec<&TndatWordEntry> {
+        if self.file.dat_base.is_empty() {
+            return Vec::new();
+        }
+        let mut node = self.root_node;
+        for &b in code.as_bytes() {
+            let Some(next) = self.step(node, b) else {
+                return Vec::new();
+            };
+            node = next;
+        }
+        self.terminal_entries(node)
+    }
+
+    /// Builds a real spec-compliant `TndatFile` (with `flags = 1` indirect `posting_word_ids`
+    /// and a valid Double-Array Trie using `term_byte = 0x00` terminal leaves) from `(code, entry)` pairs.
+    /// Useful for tests and the built-in golden fixture dataset so every decode path uses the real Trie.
+    pub fn build_tndat_file(
+        special_entries: Vec<TndatWordEntry>,
+        lexical_items: Vec<(String, TndatWordEntry)>,
+    ) -> TndatFile {
+        // Group lexical entries by code.
+        let mut by_code: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut word_entries = special_entries;
+        for (code, mut entry) in lexical_items {
+            if entry.word_id == 0 {
+                entry.word_id = word_entries.len() as u32;
+            }
+            let wid = entry.word_id;
+            word_entries.push(entry);
+            by_code.entry(code).or_default().push(wid);
+        }
+
+        // Build posting_index & posting_word_ids
+        let mut posting_index = Vec::with_capacity(by_code.len());
+        let mut posting_word_ids = Vec::new();
+        let mut code_to_posting: BTreeMap<String, usize> = BTreeMap::new();
+        for (code, wids) in &by_code {
+            let pidx = posting_index.len();
+            let offset = posting_word_ids.len() as u64;
+            let count = wids.len() as u32;
+            posting_word_ids.extend_from_slice(wids);
+            posting_index.push(TndatPostingIndex { offset, count });
+            code_to_posting.insert(code.clone(), pidx);
+        }
+
+        // Build pointer trie first.
+        #[derive(Default)]
+        struct TrieNode {
+            children: BTreeMap<u8, usize>,
+            posting_idx: Option<usize>,
+        }
+        let mut nodes = vec![TrieNode::default()];
+        for (code, &pidx) in &code_to_posting {
+            let mut cur = 0usize;
+            for &b in code.as_bytes() {
+                let next = if let Some(&nxt) = nodes[cur].children.get(&b) {
+                    nxt
+                } else {
+                    let nid = nodes.len();
+                    nodes.push(TrieNode::default());
+                    nodes[cur].children.insert(b, nid);
+                    nid
+                };
+                cur = next;
+            }
+            nodes[cur].posting_idx = Some(pidx);
+        }
+
+        // Pack into Double-Array Trie (term_byte = 0x00 for terminal entries).
+        let mut dat_base: Vec<i32> = vec![0; 64];
+        let mut dat_check: Vec<i32> = vec![-1; 64];
+        let ensure_cap = |base: &mut Vec<i32>, check: &mut Vec<i32>, idx: usize| {
+            if idx >= base.len() {
+                let new_len = (idx + 1).next_power_of_two().max(64);
+                base.resize(new_len, 0);
+                check.resize(new_len, -1);
+            }
+        };
+
+        let mut stack: Vec<(usize, usize)> = vec![(0, 0)]; // (trie_node_idx, dat_node_idx)
+        while let Some((tn, dn)) = stack.pop() {
+            let mut edges: Vec<(u8, Option<usize>)> = Vec::new();
+            if let Some(pidx) = nodes[tn].posting_idx {
+                edges.push((0x00, Some(pidx)));
+            }
+            for (&b, &child_tn) in &nodes[tn].children {
+                edges.push((b, None));
+                let _ = child_tn;
+            }
+            if edges.is_empty() {
+                continue;
+            }
+            // Find smallest base >= 1 such that all (base + b) are free.
+            let mut base_val: usize = 1;
+            loop {
+                let mut ok = true;
+                for &(b, _) in &edges {
+                    let slot = base_val + b as usize;
+                    if slot < dat_check.len() && dat_check[slot] != -1 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    break;
+                }
+                base_val += 1;
+            }
+            ensure_cap(&mut dat_base, &mut dat_check, dn);
+            dat_base[dn] = base_val as i32;
+            for &(b, maybe_pidx) in &edges {
+                let slot = base_val + b as usize;
+                ensure_cap(&mut dat_base, &mut dat_check, slot);
+                dat_check[slot] = dn as i32;
+                if let Some(pidx) = maybe_pidx {
+                    dat_base[slot] = -((pidx as i32) + 1);
+                } else {
+                    let child_tn = nodes[tn].children[&b];
+                    stack.push((child_tn, slot));
+                }
+            }
+        }
+        // Trim trailing unused capacity while keeping all referenced indices.
+        let used_len = dat_check
+            .iter()
+            .rposition(|&c| c != -1)
+            .map(|i| i + 1)
+            .unwrap_or(1);
+        dat_base.truncate(used_len);
+        dat_check.truncate(used_len);
+        // Root check=0 sentinel convention
+        if !dat_check.is_empty() && dat_check[0] == -1 {
+            dat_check[0] = 0;
+        }
+
+        // Canonical 410 syllable table.
+        let mut syllables = Vec::with_capacity(410);
+        for (i, code) in XiaoheTable::global().canonical_codes().iter().enumerate() {
+            let bytes = code.as_bytes();
+            syllables.push(TndatSyllable {
+                syllable_id: (i + 1) as u16,
+                code_ascii: [bytes[0], bytes[1]],
+            });
+        }
+
+        TndatFile {
+            common: CommonHeader {
+                magic: MAGIC_TNDAT1.to_string(),
+                format_version: FORMAT_VERSION_V1,
+                header_size: TNDAT1_HEADER_SIZE as u32,
+                flags: 1, // indirect posting_word_ids
+                payload_size: 0,
+                xiaohe_table_sha256: xiaohe_table_sha256(),
+            },
+            vocab_size: word_entries.len() as u32,
+            unk_word_id: 0,
+            syllables,
+            dat_base,
+            dat_check,
+            posting_index,
+            posting_word_ids,
+            word_entries,
+        }
+    }
+}
+
+/// Loaded `TNSHD1` overlay shard (`EXT` / `CONTACTS` / `APPS`).
+#[derive(Debug, Clone)]
+pub struct OverlayShard {
+    pub shard_id: String,
+    pub display_name: String,
+    pub default_source_flags: u32,
+    pub default_allowed_flows: u32,
+    pub enabled: bool,
+    entries: Vec<TnshdEntry>, // sorted by code ASCII bytes
+}
+
+impl OverlayShard {
+    pub fn from_bytes(
+        shard_id: String,
+        display_name: String,
+        buf: &[u8],
+        override_source_flags: Option<u32>,
+        override_allowed_flows: Option<u32>,
+    ) -> Result<Self, BinaryFormatError> {
+        let file = TnshdFile::decode(buf)?;
+        let default_source_flags = override_source_flags.unwrap_or(file.default_source_flags);
+        let default_allowed_flows = sanitize_entry_flows(
+            default_source_flags,
+            override_allowed_flows.unwrap_or(file.default_allowed_flows),
+        );
+        let mut entries = file.entries;
+        for e in &mut entries {
+            if let Some(sf) = override_source_flags {
+                e.source_flags |= sf;
+            }
+            if let Some(af) = override_allowed_flows {
+                e.allowed_flows &= af;
+            }
+            e.allowed_flows = sanitize_entry_flows(e.source_flags, e.allowed_flows);
+        }
+        entries.sort_by(|a, b| a.code.as_bytes().cmp(b.code.as_bytes()));
+        Ok(Self {
+            shard_id,
+            display_name,
+            default_source_flags,
+            default_allowed_flows,
+            enabled: true,
+            entries,
+        })
+    }
+
+    pub fn from_file(
+        shard_id: String,
+        display_name: String,
+        file: TnshdFile,
+    ) -> Self {
+        let mut entries = file.entries;
+        for e in &mut entries {
+            e.allowed_flows = sanitize_entry_flows(e.source_flags, e.allowed_flows);
+        }
+        entries.sort_by(|a, b| a.code.as_bytes().cmp(b.code.as_bytes()));
+        Self {
+            shard_id,
+            display_name,
+            default_source_flags: file.default_source_flags,
+            default_allowed_flows: sanitize_entry_flows(
+                file.default_source_flags,
+                file.default_allowed_flows,
+            ),
+            enabled: true,
+            entries,
+        }
+    }
+
+    pub fn word_count(&self) -> u32 {
+        self.entries.len() as u32
+    }
+
+    pub fn lookup_exact(&self, code: &str) -> &[TnshdEntry] {
+        let target = code.as_bytes();
+        let start = self
+            .entries
+            .partition_point(|e| e.code.as_bytes() < target);
+        let mut end = start;
+        while end < self.entries.len() && self.entries[end].code.as_bytes() == target {
+            end += 1;
+        }
+        &self.entries[start..end]
+    }
+
+    pub fn has_prefix(&self, prefix: &str) -> bool {
+        let p = prefix.as_bytes();
+        let pos = self.entries.partition_point(|e| e.code.as_bytes() < p);
+        self.entries
+            .get(pos)
+            .map(|e| e.code.as_bytes().starts_with(p))
+            .unwrap_or(false)
+    }
+}
+
+/// Unified overlay lookup layer combining `TNDAT1` core dict + `TNSHD1` shards + `TNENW1` English whitelist.
+#[derive(Debug, Clone)]
+pub struct OverlayTrie {
+    core: CoreDict,
+    shards: Vec<OverlayShard>,
+    en_whitelist: Option<TnenwFile>,
+}
+
+impl OverlayTrie {
+    pub fn new(core: CoreDict, en_whitelist: Option<TnenwFile>) -> Self {
+        Self {
+            core,
+            shards: Vec::new(),
+            en_whitelist,
+        }
+    }
+
+    pub fn core(&self) -> &CoreDict {
+        &self.core
+    }
+
+    pub fn en_whitelist(&self) -> Option<&TnenwFile> {
+        self.en_whitelist.as_ref()
+    }
+
+    pub fn set_en_whitelist(&mut self, en: Option<TnenwFile>) {
+        self.en_whitelist = en;
+    }
+
+    pub fn mount_shard(&mut self, shard: OverlayShard) {
+        self.shards.retain(|s| s.shard_id != shard.shard_id);
+        self.shards.push(shard);
+    }
+
+    pub fn set_shard_enabled(&mut self, shard_id: &str, enabled: bool) -> bool {
+        if let Some(s) = self.shards.iter_mut().find(|s| s.shard_id == shard_id) {
+            s.enabled = enabled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn unmount_shard(&mut self, shard_id: &str) -> bool {
+        let before = self.shards.len();
+        self.shards.retain(|s| s.shard_id != shard_id);
+        self.shards.len() < before
+    }
+
+    pub fn shards(&self) -> &[OverlayShard] {
+        &self.shards
+    }
+
+    /// Returns true if ANY readable source (core Trie or enabled overlay shard) has a key with `prefix`.
+    pub fn has_prefix(&self, prefix: &str, readable_source_mask: u32) -> bool {
+        if readable_source_mask & SOURCE_CORE != 0 {
+            let mut node = self.core.root();
+            let mut ok = true;
+            for &b in prefix.as_bytes() {
+                if let Some(next) = self.core.step(node, b) {
+                    node = next;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+        for shard in &self.shards {
+            if !shard.enabled {
+                continue;
+            }
+            if shard.default_source_flags & readable_source_mask == 0 {
+                // Still check in case individual entries carry allowed bits, only skip when disjoint.
+                if !shard.entries.iter().any(|e| {
+                    e.source_flags & readable_source_mask != 0
+                        && e.code.as_bytes().starts_with(prefix.as_bytes())
+                }) {
+                    continue;
+                }
+                return true;
+            }
+            if shard.has_prefix(prefix) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Looks up all words matching exact `code` across `TNDAT1` core dict, enabled `TNSHD1` shards,
+    /// and optional dynamic user entries. Filters strictly by `readable_source_mask` BEFORE merging
+    /// duplicates with `source_flags |=` (union) and `allowed_flows &=` (intersection).
+    pub fn lookup_merged(
+        &self,
+        code: &str,
+        readable_source_mask: u32,
+        user_words: &[(String, f32, u32, u32)], // (text, ext_bonus_ln, source_flags, allowed_flows)
+    ) -> Vec<MergedLexEntry> {
+        let mut by_text: BTreeMap<String, MergedLexEntry> = BTreeMap::new();
+        let syl_count = (code.len() / 2) as u8;
+
+        let mut insert_or_merge = |entry: MergedLexEntry| {
+            if entry.source_flags & readable_source_mask == 0 {
+                return;
+            }
+            if let Some(existing) = by_text.get_mut(&entry.text) {
+                let (sf, af) = merge_entry_masks(
+                    existing.source_flags,
+                    existing.allowed_flows,
+                    entry.source_flags,
+                    entry.allowed_flows,
+                );
+                existing.source_flags = sf;
+                existing.allowed_flows = af;
+                // Prefer valid core word_id (for N-gram lookup) when merging overlay/user with core.
+                if existing.word_id == 0 && entry.word_id != 0 {
+                    existing.word_id = entry.word_id;
+                    existing.base_log_prob_ln = entry.base_log_prob_ln;
+                } else if entry.word_id != 0 && entry.base_log_prob_ln > existing.base_log_prob_ln {
+                    existing.base_log_prob_ln = entry.base_log_prob_ln;
+                }
+                if entry.ext_bonus_ln > existing.ext_bonus_ln {
+                    existing.ext_bonus_ln = entry.ext_bonus_ln;
+                }
+            } else {
+                let af = sanitize_entry_flows(entry.source_flags, entry.allowed_flows);
+                by_text.insert(
+                    entry.text.clone(),
+                    MergedLexEntry {
+                        allowed_flows: af,
+                        ..entry
+                    },
+                );
+            }
+        };
+
+        // 1. Core TNDAT1 entries
+        if readable_source_mask & SOURCE_CORE != 0 {
+            for w in self.core.lookup_exact(code) {
+                insert_or_merge(MergedLexEntry {
+                    word_id: w.word_id,
+                    text: w.text.clone(),
+                    code: code.to_string(),
+                    syllable_count: w.syllable_count,
+                    base_log_prob_ln: w.base_log_prob_ln,
+                    ext_bonus_ln: 0.0,
+                    source_flags: w.source_flags,
+                    allowed_flows: w.allowed_flows,
+                });
+            }
+        }
+
+        // 2. Enabled TNSHD1 shards
+        for shard in &self.shards {
+            if !shard.enabled {
+                continue;
+            }
+            for e in shard.lookup_exact(code) {
+                if e.source_flags & readable_source_mask == 0 {
+                    continue;
+                }
+                let core_wid = self.core.word_id_for_text(&e.word).unwrap_or(0);
+                insert_or_merge(MergedLexEntry {
+                    word_id: core_wid,
+                    text: e.word.clone(),
+                    code: code.to_string(),
+                    syllable_count: syl_count,
+                    base_log_prob_ln: e.freq_score_ln,
+                    ext_bonus_ln: e.freq_score_ln.max(0.0),
+                    source_flags: e.source_flags,
+                    allowed_flows: e.allowed_flows,
+                });
+            }
+        }
+
+        // 3. Dynamic user words matching this code
+        if readable_source_mask & SOURCE_USER != 0 {
+            for (text, ext_bonus, sf, af) in user_words {
+                let core_wid = self.core.word_id_for_text(text).unwrap_or(0);
+                insert_or_merge(MergedLexEntry {
+                    word_id: core_wid,
+                    text: text.clone(),
+                    code: code.to_string(),
+                    syllable_count: syl_count,
+                    base_log_prob_ln: 0.0,
+                    ext_bonus_ln: *ext_bonus,
+                    source_flags: *sf,
+                    allowed_flows: *af,
+                });
+            }
+        }
+
+        by_text.into_values().collect()
+    }
+
+    pub fn lookup_en_whitelist(&self, layout: LayoutId, key_seq: &[u8]) -> Vec<&TnenwEntry> {
+        self.en_whitelist
+            .as_ref()
+            .map(|en| en.lookup(layout, key_seq))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary_format::TnenwFile;
+    use crate::engine::{
+        FLOW_ALL, FLOW_LOCAL_DECODE, FLOW_OFFLINE_ASR_HOTWORD, SOURCE_CONTACTS, SOURCE_EXT,
+    };
+
+    fn special_entries() -> Vec<TndatWordEntry> {
+        vec![
+            TndatWordEntry { word_id: 0, text: "<unk>".into(), syllable_count: 0, base_log_prob_ln: -10.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 1, text: "<bos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 2, text: "<eos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+        ]
+    }
+
+    #[test]
+    fn duplicate_merge_union_sources_and_intersects_flows_contacts_local_only() {
+        let core_file = CoreDict::build_tndat_file(
+            special_entries(),
+            vec![(
+                "ifmkxr".into(),
+                TndatWordEntry {
+                    word_id: 3,
+                    text: "陈明轩".into(),
+                    syllable_count: 3,
+                    base_log_prob_ln: -4.0,
+                    source_flags: SOURCE_CORE,
+                    allowed_flows: FLOW_ALL,
+                },
+            )],
+        );
+        let core_bytes = core_file.encode();
+        let core = CoreDict::from_bytes(&core_bytes).unwrap();
+        let mut overlay = OverlayTrie::new(core, None);
+
+        let contacts_shard = TnshdFile {
+            common: CommonHeader {
+                magic: "TNSHD1".into(),
+                format_version: FORMAT_VERSION_V1,
+                header_size: 112,
+                flags: 0,
+                payload_size: 0,
+                xiaohe_table_sha256: xiaohe_table_sha256(),
+            },
+            shard_id_hash: 0x42,
+            default_source_flags: SOURCE_CONTACTS,
+            default_allowed_flows: FLOW_LOCAL_DECODE,
+            entries: vec![TnshdEntry {
+                code: "ifmkxr".into(),
+                word: "陈明轩".into(),
+                freq_score_ln: 0.5,
+                source_flags: SOURCE_CONTACTS,
+                // Even if a shard mistakenly tried to grant ALL flows, CONTACTS must stay LOCAL_ONLY!
+                allowed_flows: FLOW_ALL,
+            }],
+        };
+        let shd_bytes = contacts_shard.encode().unwrap();
+        overlay.mount_shard(
+            OverlayShard::from_bytes("contacts".into(), "Contacts".into(), &shd_bytes, None, None).unwrap(),
+        );
+
+        let ext_shard = TnshdFile {
+            common: CommonHeader {
+                magic: "TNSHD1".into(),
+                format_version: FORMAT_VERSION_V1,
+                header_size: 112,
+                flags: 0,
+                payload_size: 0,
+                xiaohe_table_sha256: xiaohe_table_sha256(),
+            },
+            shard_id_hash: 0x43,
+            default_source_flags: SOURCE_EXT,
+            default_allowed_flows: FLOW_LOCAL_DECODE | FLOW_OFFLINE_ASR_HOTWORD,
+            entries: vec![TnshdEntry {
+                code: "ifmkxr".into(),
+                word: "陈明轩".into(),
+                freq_score_ln: 0.2,
+                source_flags: SOURCE_EXT,
+                allowed_flows: FLOW_LOCAL_DECODE | FLOW_OFFLINE_ASR_HOTWORD,
+            }],
+        };
+        overlay.mount_shard(OverlayShard::from_file("ext".into(), "Ext".into(), ext_shard));
+
+        // Full mask: all 3 merge -> source_flags = CORE | CONTACTS | EXT, allowed_flows = LOCAL_DECODE ONLY
+        let merged = overlay.lookup_merged("ifmkxr", 0x1F, &[]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source_flags, SOURCE_CORE | SOURCE_CONTACTS | SOURCE_EXT);
+        assert_eq!(merged[0].allowed_flows, FLOW_LOCAL_DECODE);
+        assert_eq!(merged[0].word_id, 3); // preserved core word_id
+
+        // CORE_ONLY mask: CONTACTS and EXT excluded completely
+        let core_only = overlay.lookup_merged("ifmkxr", SOURCE_CORE, &[]);
+        assert_eq!(core_only.len(), 1);
+        assert_eq!(core_only[0].source_flags, SOURCE_CORE);
+        assert_eq!(core_only[0].allowed_flows, FLOW_ALL);
+    }
+
+    #[test]
+    fn non_adjacent_posting_sections_decode_cleanly() {
+        // Build a valid TNDAT1 where posting_word_ids is placed AFTER word_entries (non-adjacent).
+        let base_file = CoreDict::build_tndat_file(
+            special_entries(),
+            vec![(
+                "nizd".into(),
+                TndatWordEntry {
+                    word_id: 3,
+                    text: "你在".into(),
+                    syllable_count: 2,
+                    base_log_prob_ln: -2.0,
+                    source_flags: SOURCE_CORE,
+                    allowed_flows: FLOW_ALL,
+                },
+            )],
+        );
+        let mut buf = base_file.encode();
+        // Relocate posting_word_ids bytes to the very end of the file (after string_pool).
+        let pid_off = u64::from_le_bytes(buf[0x78..0x80].try_into().unwrap()) as usize;
+        let pid_bytes = buf[pid_off..pid_off + 4].to_vec();
+        let new_off = (buf.len() + 7) & !7;
+        buf.resize(new_off, 0);
+        buf.extend_from_slice(&pid_bytes);
+        let new_len = (buf.len() + 7) & !7;
+        buf.resize(new_len, 0);
+        // Update header: payload_size & posting_word_ids_offset
+        let payload_size = (buf.len() - TNDAT1_HEADER_SIZE) as u64;
+        buf[0x10..0x18].copy_from_slice(&payload_size.to_le_bytes());
+        buf[0x78..0x80].copy_from_slice(&(new_off as u64).to_le_bytes());
+
+        let decoded = CoreDict::from_bytes(&buf).unwrap();
+        let hits = decoded.lookup_exact("nizd");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "你在");
+
+        // Also test TNENW1 with posting_ids relocated to the end (decoupled from string_pool_offset).
+        let en = TnenwFile::build(
+            xiaohe_table_sha256(),
+            vec![TnenwEntry {
+                display: "pdf".into(),
+                lower: "pdf".into(),
+                freq_prior_ln: -1.0,
+                min_key_len: 3,
+            }],
+        );
+        let mut ebuf = en.encode();
+        let epid_off = u64::from_le_bytes(ebuf[0x68..0x70].try_into().unwrap()) as usize;
+        let epid_bytes = ebuf[epid_off..epid_off + 4].to_vec();
+        let enew_off = (ebuf.len() + 7) & !7;
+        ebuf.resize(enew_off, 0);
+        ebuf.extend_from_slice(&epid_bytes);
+        let enew_len = (ebuf.len() + 7) & !7;
+        ebuf.resize(enew_len, 0);
+        let epayload = (ebuf.len() - 120) as u64;
+        ebuf[0x10..0x18].copy_from_slice(&epayload.to_le_bytes());
+        ebuf[0x68..0x70].copy_from_slice(&(enew_off as u64).to_le_bytes());
+
+        let decoded_en = TnenwFile::decode(&ebuf).unwrap();
+        assert_eq!(decoded_en.lookup(LayoutId::Standard14, &[4, 6, 6]).len(), 1);
+    }
+}

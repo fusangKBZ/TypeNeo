@@ -426,24 +426,32 @@ impl TndatFile {
 
         let mut posting_word_ids = Vec::new();
         if common.flags & 0x01 != 0 {
-            let start = posting_word_ids_offset as usize;
-            let end = word_entries_offset as usize;
-            if end < start || end > buf.len() {
-                return Err(BinaryFormatError::InvalidField(
-                    "posting_word_ids section bounds invalid".into(),
-                ));
-            }
-            let max_capacity = (end - start) / 4;
+            let start = usize::try_from(posting_word_ids_offset).map_err(|_| {
+                BinaryFormatError::InvalidField("posting_word_ids_offset overflow".into())
+            })?;
             let needed = posting_index
                 .iter()
-                .map(|p| (p.offset as usize).saturating_add(p.count as usize))
-                .max()
-                .unwrap_or(0);
-            if needed > max_capacity {
+                .try_fold(0usize, |acc, p| {
+                    let off = usize::try_from(p.offset).map_err(|_| {
+                        BinaryFormatError::InvalidField("posting_index.offset overflow".into())
+                    })?;
+                    let end = off.checked_add(p.count as usize).ok_or_else(|| {
+                        BinaryFormatError::InvalidField("posting_index range overflow".into())
+                    })?;
+                    Ok(acc.max(end))
+                })?;
+            let byte_len = needed.checked_mul(4).ok_or_else(|| {
+                BinaryFormatError::InvalidField("posting_word_ids byte length overflow".into())
+            })?;
+            let end = start.checked_add(byte_len).ok_or_else(|| {
+                BinaryFormatError::InvalidField("posting_word_ids end offset overflow".into())
+            })?;
+            if end > buf.len() {
                 return Err(BinaryFormatError::InvalidField(
-                    "posting_word_ids shorter than posting_index demands".into(),
+                    "posting_word_ids exceeds buffer bounds".into(),
                 ));
             }
+            posting_word_ids.reserve(needed);
             for i in 0..needed {
                 posting_word_ids.push(read_u32(buf, start + i * 4)?);
             }
@@ -1509,23 +1517,29 @@ impl TnenwFile {
             });
         }
 
-        let pid_start = posting_ids_offset as usize;
-        let pid_end = string_pool_offset as usize;
-        if pid_end < pid_start || pid_end > buf.len() {
-            return Err(BinaryFormatError::InvalidField(
-                "TNENW1 posting_ids bounds invalid".into(),
-            ));
-        }
-        let max_capacity = (pid_end - pid_start) / 4;
+        let pid_start = usize::try_from(posting_ids_offset).map_err(|_| {
+            BinaryFormatError::InvalidField("TNENW1 posting_ids_offset overflow".into())
+        })?;
         let needed = std14_index
             .iter()
             .chain(lowconflict14_index.iter())
-            .map(|r| (r.posting_id_offset as usize).saturating_add(r.posting_count as usize))
-            .max()
-            .unwrap_or(0);
-        if needed > max_capacity {
+            .try_fold(0usize, |acc, r| {
+                let end = (r.posting_id_offset as usize)
+                    .checked_add(r.posting_count as usize)
+                    .ok_or_else(|| {
+                        BinaryFormatError::InvalidField("TNENW1 posting range overflow".into())
+                    })?;
+                Ok(acc.max(end))
+            })?;
+        let byte_len = needed.checked_mul(4).ok_or_else(|| {
+            BinaryFormatError::InvalidField("TNENW1 posting_ids byte length overflow".into())
+        })?;
+        let pid_end = pid_start.checked_add(byte_len).ok_or_else(|| {
+            BinaryFormatError::InvalidField("TNENW1 posting_ids end offset overflow".into())
+        })?;
+        if pid_end > buf.len() {
             return Err(BinaryFormatError::InvalidField(
-                "TNENW1 posting_ids shorter than index records demand".into(),
+                "TNENW1 posting_ids exceeds buffer bounds".into(),
             ));
         }
         let mut posting_ids = Vec::with_capacity(needed);

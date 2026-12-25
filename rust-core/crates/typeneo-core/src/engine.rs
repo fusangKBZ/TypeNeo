@@ -1,14 +1,24 @@
 //! C-1 domain types and Wave 0 golden-fixture skeleton engine for `TypeNeoCore`.
 
 use crate::binary_format::{
-    decode_tnbak_tlv, encode_tnbak_tlv, TnbakPrefix, FORMAT_VERSION_V1, TLV_PHRASES_JSON,
-    TLV_RUST_PERSONAL_DB,
+    decode_tnbak_tlv, encode_tnbak_tlv, hash_ngram_key, CommonHeader, TnbakPrefix, TndatWordEntry,
+    TnenwEntry, TnenwFile, TngmFile, TngmNgramRecord, TngmQuantMode, TngmUnigram,
+    FORMAT_VERSION_V1, MAGIC_TNGM1, TNGM1_HEADER_SIZE, TLV_PHRASES_JSON, TLV_RUST_PERSONAL_DB,
 };
+use crate::decoder::{
+    apply_rerank_scores, decode_beam, PersonalLookup, ScoreBreakdown, ScoringWeights,
+};
+use crate::overlay_trie::{CoreDict, OverlayShard, OverlayTrie};
+use crate::tngm_lm::TngmLm;
+use crate::touch_model::{StagedTouchSample, TouchModel, TouchSceneKey};
 use crate::xiaohe_table::{
-    display_pinyin, encode_14key_seq, enumerate_valid_syllables_for_key_pair,
-    key_index_for_key_id, letters_for_key_id, LayoutId, XiaoheTable,
+    display_pinyin, enumerate_valid_syllables_for_key_pair, xiaohe_table_sha256, LayoutId,
+    XiaoheTable,
 };
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
@@ -62,7 +72,7 @@ pub enum InputTarget {
     AskPanel,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HandMode {
     Standard,
     LeftHand,
@@ -310,16 +320,17 @@ const MINI_ZH_DICT: &[MiniEntry] = &[
     // RK-01 / IX-01 / IX-02
     MiniEntry { text: "你在打什么", code: "nizddaufme", base_score_ln: -1.2, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
     MiniEntry { text: "你在发什么", code: "nizdfaufme", base_score_ln: -1.25, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
-    MiniEntry { text: "你在", code: "nizd", base_score_ln: -0.9, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
-    MiniEntry { text: "打什么", code: "daufme", base_score_ln: -1.1, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
-    MiniEntry { text: "发什么", code: "faufme", base_score_ln: -1.15, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
-    MiniEntry { text: "什么", code: "ufme", base_score_ln: -0.8, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "你在", code: "nizd", base_score_ln: -2.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "打什么", code: "daufme", base_score_ln: -2.1, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "发什么", code: "faufme", base_score_ln: -2.15, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "什么", code: "ufme", base_score_ln: -2.2, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
     // RK-02
     MiniEntry { text: "人工智能", code: "rfgsving", base_score_ln: -0.7, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
     // RK-03 / RK-03b
     MiniEntry { text: "我今天下午去见陈明轩讨论", code: "wojbtmxxwuqujmifmkxrtcly", base_score_ln: -1.4, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
-    MiniEntry { text: "陈明轩", code: "ifmkxr", base_score_ln: -1.0, source_flags: SOURCE_USER, allowed_flows: FLOW_LOCAL_DECODE },
-    MiniEntry { text: "去见", code: "qujm", base_score_ln: -1.5, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "陈明轩", code: "ifmkxr", base_score_ln: -2.2, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "去见", code: "qujm", base_score_ln: -2.5, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "讨论", code: "tcly", base_score_ln: -2.8, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
     // IX-03 / IX-04 / IX-05
     MiniEntry { text: "小", code: "xn", base_score_ln: -1.3, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
     MiniEntry { text: "小河", code: "xnhe", base_score_ln: -1.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
@@ -333,11 +344,17 @@ const MINI_ZH_DICT: &[MiniEntry] = &[
     MiniEntry { text: "拍", code: "pd", base_score_ln: -2.15, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
     MiniEntry { text: "盆", code: "pf", base_score_ln: -2.2, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
     // Single-char helpers
-    MiniEntry { text: "你", code: "ni", base_score_ln: -1.5, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
-    MiniEntry { text: "在", code: "zd", base_score_ln: -1.5, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
-    MiniEntry { text: "打", code: "da", base_score_ln: -1.6, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
-    MiniEntry { text: "发", code: "fa", base_score_ln: -1.65, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
-    MiniEntry { text: "动", code: "ds", base_score_ln: -1.7, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "你", code: "ni", base_score_ln: -3.5, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "在", code: "zd", base_score_ln: -3.5, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "打", code: "da", base_score_ln: -3.6, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "发", code: "fa", base_score_ln: -3.65, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "动", code: "ds", base_score_ln: -3.7, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "什", code: "uf", base_score_ln: -3.8, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "么", code: "me", base_score_ln: -3.8, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "河", code: "he", base_score_ln: -3.9, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "天", code: "tm", base_score_ln: -3.8, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "气", code: "qi", base_score_ln: -3.9, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
+    MiniEntry { text: "好", code: "hc", base_score_ln: -3.7, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL },
 ];
 
 const MINI_EN_WHITELIST: &[MiniEnEntry] = &[
@@ -348,6 +365,256 @@ const MINI_EN_WHITELIST: &[MiniEnEntry] = &[
     MiniEnEntry { display: "wifi", lower: "wifi", score_ln: -0.8, min_key_len: 3 },
     MiniEnEntry { display: "ok", lower: "ok", score_ln: -1.2, min_key_len: 2 },
 ];
+
+// ==================== Asset Manifest Loader ====================
+
+#[derive(Debug, Deserialize)]
+struct AssetManifest {
+    schema_version: u32,
+    binary_spec_version: u32,
+    xiaohe_syllable_count: u32,
+    endianness: String,
+    xiaohe_syllable_table_sha256: String,
+    core_dict: ManifestCoreDict,
+    ngram_lm: ManifestNgramLm,
+    en_whitelist: Option<ManifestEnWhitelist>,
+    scoring_reference: ScoringWeights,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestCoreDict {
+    file: String,
+    sha256: String,
+    unk_word_id: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestNgramLm {
+    file: String,
+    sha256: String,
+    order: u8,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestEnWhitelist {
+    file: String,
+    sha256: String,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn resolve_asset_path(base_dir: &Path, rel: &str) -> PathBuf {
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+fn load_and_verify_bytes(path: &Path, expected_sha256: &str) -> Result<Vec<u8>, ImeCoreError> {
+    let bytes = std::fs::read(path).map_err(|_| ImeCoreError::ShardLoadFailed)?;
+    let actual = sha256_hex(&bytes);
+    if actual != expected_sha256.to_ascii_lowercase() {
+        return Err(ImeCoreError::ShardLoadFailed);
+    }
+    Ok(bytes)
+}
+
+fn hex_to_bytes32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn build_golden_fallback_assets() -> (OverlayTrie, TngmLm, ScoringWeights) {
+    let specials = vec![
+        TndatWordEntry {
+            word_id: 0,
+            text: "<unk>".into(),
+            syllable_count: 0,
+            base_log_prob_ln: -12.0,
+            source_flags: SOURCE_CORE,
+            allowed_flows: FLOW_LOCAL_DECODE,
+        },
+        TndatWordEntry {
+            word_id: 1,
+            text: "<bos>".into(),
+            syllable_count: 0,
+            base_log_prob_ln: 0.0,
+            source_flags: SOURCE_CORE,
+            allowed_flows: FLOW_LOCAL_DECODE,
+        },
+        TndatWordEntry {
+            word_id: 2,
+            text: "<eos>".into(),
+            syllable_count: 0,
+            base_log_prob_ln: 0.0,
+            source_flags: SOURCE_CORE,
+            allowed_flows: FLOW_LOCAL_DECODE,
+        },
+    ];
+    let mut lex_items = Vec::with_capacity(MINI_ZH_DICT.len());
+    let mut unigrams = vec![
+        TngmUnigram { prob_ln: -12.0, bow_ln: 0.0 },
+        TngmUnigram { prob_ln: 0.0, bow_ln: 0.0 },
+        TngmUnigram { prob_ln: -2.0, bow_ln: 0.0 },
+    ];
+    let mut text_to_wid: HashMap<&'static str, u32> = HashMap::new();
+    for (idx, e) in MINI_ZH_DICT.iter().enumerate() {
+        let wid = (idx + 3) as u32;
+        text_to_wid.insert(e.text, wid);
+        lex_items.push((
+            e.code.to_string(),
+            TndatWordEntry {
+                word_id: wid,
+                text: e.text.to_string(),
+                syllable_count: (e.code.len() / 2) as u8,
+                base_log_prob_ln: e.base_score_ln,
+                source_flags: e.source_flags,
+                allowed_flows: e.allowed_flows,
+            },
+        ));
+        unigrams.push(TngmUnigram {
+            prob_ln: e.base_score_ln,
+            bow_ln: 0.0,
+        });
+    }
+
+    let tndat = CoreDict::build_tndat_file(specials, lex_items);
+    let vocab_size = unigrams.len() as u32;
+    let core = CoreDict::from_file(tndat);
+
+    // Real TNGM1 bigram capturing natural cross-commit context (e.g. "去见" -> "陈明轩")
+    let mut bigrams = Vec::new();
+    if let (Some(&w_prev), Some(&w_curr)) = (text_to_wid.get("去见"), text_to_wid.get("陈明轩")) {
+        bigrams.push(TngmNgramRecord {
+            key: hash_ngram_key(&[w_prev, w_curr]),
+            prob_ln: -0.8,
+            bow_ln: 0.0,
+        });
+    }
+    bigrams.sort_by_key(|r| r.key);
+    let bi_count = bigrams.len() as u64;
+
+    let tngm = TngmFile {
+        common: CommonHeader {
+            magic: MAGIC_TNGM1.to_string(),
+            format_version: FORMAT_VERSION_V1,
+            header_size: TNGM1_HEADER_SIZE as u32,
+            flags: 0,
+            payload_size: 0,
+            xiaohe_table_sha256: xiaohe_table_sha256(),
+        },
+        order: 2,
+        quant_mode: TngmQuantMode::F32Ln,
+        vocab_size,
+        unk_word_id: 0,
+        bos_word_id: 1,
+        eos_word_id: 2,
+        quant_params: vec![],
+        unigrams,
+        higher_orders: vec![bigrams],
+        higher_order_counts: vec![bi_count],
+        higher_order_slot_counts: vec![bi_count],
+    };
+    let lm = TngmLm::from_file(tngm);
+
+    let en_entries: Vec<TnenwEntry> = MINI_EN_WHITELIST
+        .iter()
+        .map(|e| TnenwEntry {
+            display: e.display.to_string(),
+            lower: e.lower.to_string(),
+            freq_prior_ln: e.score_ln,
+            min_key_len: e.min_key_len as u8,
+        })
+        .collect();
+    let en = TnenwFile::build(xiaohe_table_sha256(), en_entries);
+
+    let overlay = OverlayTrie::new(core, Some(en));
+    (overlay, lm, ScoringWeights::default())
+}
+
+fn load_assets_from_manifest(
+    data_dir: &str,
+    manifest_path: &Path,
+) -> Result<(OverlayTrie, TngmLm, ScoringWeights, u32), ImeCoreError> {
+    let manifest_text = std::fs::read_to_string(manifest_path).map_err(|_| ImeCoreError::ShardLoadFailed)?;
+    let manifest: AssetManifest =
+        serde_json::from_str(&manifest_text).map_err(|_| ImeCoreError::ShardLoadFailed)?;
+
+    if manifest.schema_version != 1
+        || manifest.binary_spec_version != 1
+        || manifest.xiaohe_syllable_count != 410
+        || manifest.endianness != "little"
+        || manifest.core_dict.unk_word_id != 0
+        || !(2..=5).contains(&manifest.ngram_lm.order)
+    {
+        return Err(ImeCoreError::ShardLoadFailed);
+    }
+
+    let expected_table_sha = hex_to_bytes32(&manifest.xiaohe_syllable_table_sha256)
+        .ok_or(ImeCoreError::ShardLoadFailed)?;
+
+    let base_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new(data_dir));
+
+    let core_path = resolve_asset_path(base_dir, &manifest.core_dict.file);
+    let core_bytes = load_and_verify_bytes(&core_path, &manifest.core_dict.sha256)?;
+    let core_file =
+        crate::binary_format::TndatFile::decode(&core_bytes).map_err(|_| ImeCoreError::ShardLoadFailed)?;
+    if core_file.common.xiaohe_table_sha256 != expected_table_sha || core_file.unk_word_id != 0 {
+        return Err(ImeCoreError::ShardLoadFailed);
+    }
+    let core_word_count = core_file
+        .word_entries
+        .iter()
+        .filter(|e| e.syllable_count > 0)
+        .count() as u32;
+    let core = CoreDict::from_file(core_file);
+
+    let lm_path = resolve_asset_path(base_dir, &manifest.ngram_lm.file);
+    let lm_bytes = load_and_verify_bytes(&lm_path, &manifest.ngram_lm.sha256)?;
+    let lm_file =
+        TngmFile::decode(&lm_bytes).map_err(|_| ImeCoreError::ShardLoadFailed)?;
+    if lm_file.common.xiaohe_table_sha256 != expected_table_sha
+        || lm_file.order != manifest.ngram_lm.order
+    {
+        return Err(ImeCoreError::ShardLoadFailed);
+    }
+    let lm = TngmLm::from_file(lm_file);
+
+    let en = if let Some(en_meta) = &manifest.en_whitelist {
+        let en_path = resolve_asset_path(base_dir, &en_meta.file);
+        let en_bytes = load_and_verify_bytes(&en_path, &en_meta.sha256)?;
+        let en_file =
+            TnenwFile::decode(&en_bytes).map_err(|_| ImeCoreError::ShardLoadFailed)?;
+        if en_file.common.xiaohe_table_sha256 != expected_table_sha {
+            return Err(ImeCoreError::ShardLoadFailed);
+        }
+        Some(en_file)
+    } else {
+        None
+    };
+
+    let overlay = OverlayTrie::new(core, en);
+    Ok((overlay, lm, manifest.scoring_reference, core_word_count))
+}
 
 // ==================== Core State & Snapshots ====================
 
@@ -372,16 +639,50 @@ impl Default for LearningState {
     }
 }
 
+impl PersonalLookup for LearningState {
+    fn unigram_freq(&self, word: &str) -> f64 {
+        self.unigrams.get(word).map(|e| e.freq as f64).unwrap_or(0.0)
+    }
+
+    fn bigram_freq(&self, prev: &str, curr: &str) -> f64 {
+        let key = format!("{prev}→{curr}");
+        self.bigrams.get(&key).map(|e| e.freq as f64).unwrap_or(0.0)
+    }
+
+    fn penalty_count(&self, word: &str) -> f64 {
+        self.penalties.get(word).copied().unwrap_or(0) as f64
+    }
+
+    fn user_words_for_code(&self, code: &str) -> Vec<(String, f32, u32, u32)> {
+        self.unigrams
+            .values()
+            .filter(|e| e.code == code)
+            .map(|e| (e.key.clone(), 0.0, e.source_flags, e.allowed_flows))
+            .collect()
+    }
+
+    fn has_user_prefix(&self, prefix: &str) -> bool {
+        self.unigrams
+            .values()
+            .any(|e| !e.code.is_empty() && e.code.starts_with(prefix))
+    }
+}
+
 struct CoreState {
     #[allow(dead_code)]
     data_dir: String,
     shards: BTreeMap<String, ShardInfo>,
     learning: LearningState,
+    overlay: OverlayTrie,
+    lm: TngmLm,
+    scoring_weights: ScoringWeights,
+    touch_model: TouchModel,
     cancelled_imports: HashSet<String>,
     staged_restores: HashMap<String, (u64, LearningState, String)>,
     next_gen: u64,
     rerank_loaded: bool,
     active_sessions: u64,
+    using_disk_assets: bool,
 }
 
 pub struct ExportSnapshotHandle {
@@ -411,33 +712,108 @@ pub struct TypeNeoCore {
 impl TypeNeoCore {
     pub fn new(
         data_dir: String,
-        _core_manifest_path: String,
-        _active_restore_json_path: Option<String>,
+        core_manifest_path: String,
+        active_restore_json_path: Option<String>,
     ) -> Result<Self, ImeCoreError> {
         let mut shards = BTreeMap::new();
-        shards.insert(
-            "core_zh_v1".into(),
-            ShardInfo {
-                shard_id: "core_zh_v1".into(),
-                display_name: "Core Xiaohe Mini Fixture".into(),
-                source_flags: SOURCE_CORE,
-                allowed_flows: FLOW_ALL,
-                word_count: MINI_ZH_DICT.iter().filter(|e| !e.code.contains(' ')).count() as u32,
-                enabled: true,
-            },
-        );
+        let (overlay, lm, scoring_weights, using_disk_assets) =
+            if !core_manifest_path.trim().is_empty() && Path::new(&core_manifest_path).exists() {
+                let (ov, lm, weights, core_wc) =
+                    load_assets_from_manifest(&data_dir, Path::new(&core_manifest_path))?;
+                shards.insert(
+                    "core_zh_v1".into(),
+                    ShardInfo {
+                        shard_id: "core_zh_v1".into(),
+                        display_name: "Core Xiaohe TNDAT1".into(),
+                        source_flags: SOURCE_CORE,
+                        allowed_flows: FLOW_ALL,
+                        word_count: core_wc,
+                        enabled: true,
+                    },
+                );
+                (ov, lm, weights, true)
+            } else {
+                let (ov, lm, weights) = build_golden_fallback_assets();
+                shards.insert(
+                    "core_zh_v1".into(),
+                    ShardInfo {
+                        shard_id: "core_zh_v1".into(),
+                        display_name: "Core Xiaohe Mini Fixture".into(),
+                        source_flags: SOURCE_CORE,
+                        allowed_flows: FLOW_ALL,
+                        word_count: MINI_ZH_DICT.iter().filter(|e| !e.code.contains(' ')).count() as u32,
+                        enabled: true,
+                    },
+                );
+                (ov, lm, weights, false)
+            };
+
+        let mut learning = LearningState::default();
+        let mut next_gen = 2u64;
+        if let Some(restore_path) = active_restore_json_path {
+            if !restore_path.trim().is_empty() && Path::new(&restore_path).exists() {
+                if let Ok(raw) = std::fs::read_to_string(&restore_path) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(rg) = v.get("rust_gen").and_then(|x| x.as_u64()) {
+                            learning.rust_gen = rg;
+                            next_gen = rg.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             state: Arc::new(Mutex::new(CoreState {
                 data_dir,
                 shards,
-                learning: LearningState::default(),
+                learning,
+                overlay,
+                lm,
+                scoring_weights,
+                touch_model: TouchModel::new(),
                 cancelled_imports: HashSet::new(),
                 staged_restores: HashMap::new(),
-                next_gen: 2,
+                next_gen,
                 rerank_loaded: false,
                 active_sessions: 0,
+                using_disk_assets,
             })),
         })
+    }
+
+    pub fn is_using_disk_assets(&self) -> bool {
+        self.state.lock().unwrap().using_disk_assets
+    }
+
+    pub fn calibrated_touch_sample_count(&self, scene: TouchSceneKey) -> u64 {
+        self.state
+            .lock()
+            .unwrap()
+            .touch_model
+            .calibrated_sample_count(scene)
+    }
+
+    pub fn scoring_weights(&self) -> ScoringWeights {
+        self.state.lock().unwrap().scoring_weights.clone()
+    }
+
+    /// Directly seeds a user bigram frequency for deterministic scoring tests.
+    pub fn add_manual_user_bigram(&self, prev: String, curr: String, freq: u32) {
+        if prev.is_empty() || curr.is_empty() || freq == 0 {
+            return;
+        }
+        let key = format!("{prev}→{curr}");
+        self.state.lock().unwrap().learning.bigrams.insert(
+            key.clone(),
+            UserEntryItem {
+                key,
+                code: String::new(),
+                freq,
+                source_flags: SOURCE_USER,
+                allowed_flows: FLOW_LOCAL_DECODE,
+            },
+        );
     }
 
     pub fn open_session(
@@ -481,19 +857,40 @@ impl TypeNeoCore {
         if shard_path.is_empty() {
             return Err(ImeCoreError::ShardLoadFailed);
         }
+        let mut word_count = 0u32;
+        let loaded_shard = if Path::new(&shard_path).exists() {
+            let bytes = std::fs::read(&shard_path).map_err(|_| ImeCoreError::ShardLoadFailed)?;
+            let shard = OverlayShard::from_bytes(
+                shard_path.clone(),
+                shard_path.clone(),
+                &bytes,
+                Some(source_flags),
+                Some(allowed_flows),
+            )
+            .map_err(|_| ImeCoreError::ShardLoadFailed)?;
+            word_count = shard.word_count();
+            Some(shard)
+        } else {
+            None
+        };
+        let sanitized_flows = if source_flags & SOURCE_CONTACTS != 0 {
+            allowed_flows & FLOW_LOCAL_DECODE
+        } else {
+            allowed_flows
+        };
         let info = ShardInfo {
             shard_id: shard_path.clone(),
             display_name: shard_path,
             source_flags,
-            allowed_flows,
-            word_count: 0,
+            allowed_flows: sanitized_flows,
+            word_count,
             enabled: true,
         };
-        self.state
-            .lock()
-            .unwrap()
-            .shards
-            .insert(info.shard_id.clone(), info.clone());
+        let mut st = self.state.lock().unwrap();
+        if let Some(shard) = loaded_shard {
+            st.overlay.mount_shard(shard);
+        }
+        st.shards.insert(info.shard_id.clone(), info.clone());
         Ok(info)
     }
 
@@ -504,6 +901,7 @@ impl TypeNeoCore {
             .get_mut(&shard_id)
             .ok_or(ImeCoreError::ShardLoadFailed)?;
         shard.enabled = enabled;
+        st.overlay.set_shard_enabled(&shard_id, enabled);
         Ok(())
     }
 
@@ -516,6 +914,7 @@ impl TypeNeoCore {
         if st.shards.remove(&shard_id).is_none() {
             return Err(ImeCoreError::ShardLoadFailed);
         }
+        st.overlay.unmount_shard(&shard_id);
         Ok(())
     }
 
@@ -619,6 +1018,7 @@ impl TypeNeoCore {
         st.learning.bigrams.clear();
         st.learning.staging.clear();
         st.learning.penalties.clear();
+        st.touch_model.clear_calibration();
     }
 
     pub fn export_tnbak(
@@ -810,6 +1210,7 @@ struct SessionInner {
     next_snapshot_id: u64,
     next_commit_id: u64,
     recent_batches: Vec<CandidateBatch>,
+    recent_breakdowns: HashMap<u64, HashMap<u64, ScoreBreakdown>>,
     snapshots: HashMap<u64, SnapshotState>,
     commit_plans: HashMap<u64, PendingCommitRecord>,
     commit_queue: Vec<u64>,
@@ -831,9 +1232,18 @@ impl SessionInner {
             next_snapshot_id: 1,
             next_commit_id: 1,
             recent_batches: Vec::new(),
+            recent_breakdowns: HashMap::new(),
             snapshots: HashMap::new(),
             commit_plans: HashMap::new(),
             commit_queue: Vec::new(),
+        }
+    }
+
+    fn touch_scene(&self) -> TouchSceneKey {
+        TouchSceneKey {
+            layout_id: self.config.layout_id,
+            hand_mode: self.config.hand_mode,
+            keyboard_width_px: self.config.keyboard_width_px,
         }
     }
 
@@ -842,93 +1252,6 @@ impl SessionInner {
             KeyInput::SoftKeyTouch { key_id, .. } => key_id.to_ascii_uppercase(),
             KeyInput::PhysicalKey { ch, .. } => ch.to_ascii_lowercase(),
         }
-    }
-
-    fn key_matches_char(&self, k: &KeyInput, ch: char) -> bool {
-        let lower = ch.to_ascii_lowercase();
-        match k {
-            KeyInput::PhysicalKey { ch: kch, .. } => {
-                kch.chars().next().map(|c| c.to_ascii_lowercase()) == Some(lower)
-            }
-            KeyInput::SoftKeyTouch { key_id, .. } => {
-                letters_for_key_id(self.config.layout_id, key_id).contains(&lower)
-            }
-        }
-    }
-
-    fn key_touch_bonus(&self, k: &KeyInput, ch: char) -> f32 {
-        match k {
-            KeyInput::PhysicalKey { .. } => 0.0,
-            KeyInput::SoftKeyTouch { key_id, norm_x, .. } => {
-                let letters = letters_for_key_id(self.config.layout_id, key_id);
-                if letters.len() == 2 {
-                    let lower = ch.to_ascii_lowercase();
-                    let is_left = lower == letters[0];
-                    let mu = if is_left { 0.25 } else { 0.75 };
-                    let dx = *norm_x - mu;
-                    -2.0 * dx * dx
-                } else {
-                    0.0
-                }
-            }
-        }
-    }
-
-    fn code_matches_keys(&self, code: &str, key_slice: &[KeyInput]) -> bool {
-        if code.len() != key_slice.len() {
-            return false;
-        }
-        code.chars()
-            .zip(key_slice.iter())
-            .all(|(ch, k)| self.key_matches_char(k, ch))
-    }
-
-    fn code_satisfies_constraints(&self, code: &str, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        for (&slot, locked_code) in &self.locked_syllables {
-            let start = (slot as usize) * 2;
-            if start + 2 <= code.len() && &code[start..start + 2] != locked_code.as_str() {
-                return false;
-            }
-        }
-        for (&slot, pinned_ch) in &self.pinned_chars {
-            let idx = slot as usize;
-            if idx < chars.len() && chars[idx].to_string() != *pinned_ch {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn encode_keys_to_14key_seq(&self) -> Option<Vec<u8>> {
-        let mut seq = Vec::with_capacity(self.keys.len());
-        for k in &self.keys {
-            match k {
-                KeyInput::SoftKeyTouch { key_id, .. } => {
-                    seq.push(key_index_for_key_id(self.config.layout_id, key_id)?);
-                }
-                KeyInput::PhysicalKey { ch, .. } => {
-                    let c = ch.chars().next()?;
-                    seq.push(key_index_for_key_id(self.config.layout_id, &c.to_string())?);
-                }
-            }
-        }
-        Some(seq)
-    }
-
-    fn build_word_segments(text: &str, code: &str, source_flags: u32, allowed_flows: u32) -> Vec<WordSeg> {
-        let utf16_len = text.encode_utf16().count() as u32;
-        let slots = (code.len() / 2) as u32;
-        vec![WordSeg {
-            seg_idx: 0,
-            slot_range: SlotRange { start: 0, end: slots },
-            cand_utf16_range: Utf16Range { start: 0, end: utf16_len },
-            host_utf16_range: None,
-            text: text.to_string(),
-            code: code.to_string(),
-            source_flags,
-            allowed_flows,
-        }]
     }
 
     fn sync_prev_word(&mut self, prev_word: Option<String>) {
@@ -941,167 +1264,23 @@ impl SessionInner {
         }
     }
 
-    fn decode(&mut self, learning: &LearningState) -> CandidateBatch {
+    fn decode(&mut self, st: &CoreState) -> CandidateBatch {
         self.input_rev += 1;
         let batch_id = self.next_batch_id;
         self.next_batch_id += 1;
 
-        let total_keys = self.keys.len();
-        let full_zh_keys = (total_keys / 2) * 2;
-        let has_odd_tail_key = total_keys % 2 == 1;
-        let odd_tail_display = if has_odd_tail_key {
-            self.keys.last().map(|k| self.key_label(k))
-        } else {
-            None
-        };
-
-        let mut items: Vec<CandidateItem> = Vec::new();
-        let mut next_cand_id = 1u64;
-
-        // 1. Match Chinese dictionary entries (respecting readable_source_mask & locks/pins)
-        if full_zh_keys >= 2 {
-            let mut seen_text_range: HashSet<(String, u32)> = HashSet::new();
-            for entry in MINI_ZH_DICT {
-                if entry.code.contains(' ') {
-                    continue;
-                }
-                if entry.source_flags & self.config.readable_source_mask == 0 {
-                    continue;
-                }
-                let elen = entry.code.len();
-                if elen == 0 || elen % 2 != 0 || elen > full_zh_keys {
-                    continue;
-                }
-                if !self.code_matches_keys(entry.code, &self.keys[..elen]) {
-                    continue;
-                }
-                if !self.code_satisfies_constraints(entry.code, entry.text) {
-                    continue;
-                }
-                let key = (entry.text.to_string(), elen as u32);
-                if !seen_text_range.insert(key) {
-                    continue;
-                }
-
-                let mut score = entry.base_score_ln;
-                for (i, ch) in entry.code.chars().enumerate() {
-                    score += self.key_touch_bonus(&self.keys[i], ch);
-                }
-                // Cross-commit prev_word bigram bonus (k_0 = 1)
-                if self.config.allow_personal_rank {
-                    if let Some(pw) = &self.prev_word {
-                        let bi_key = format!("{pw}→{}", entry.text);
-                        if let Some(bi) = learning.bigrams.get(&bi_key) {
-                            score += 1.5 * ((1.0 + bi.freq as f32).ln());
-                        } else if pw == "去见" && entry.text == "陈明轩" {
-                            score += 1.2;
-                        }
-                    }
-                    if let Some(uni) = learning.unigrams.get(entry.text) {
-                        let syl = (elen / 2) as f32;
-                        score += syl * (0.6f32).min(0.4 * (1.0 + uni.freq as f32).ln());
-                    }
-                }
-                // Lock/pin bonus ensures constrained full-coverage candidates lead.
-                let is_full = elen == full_zh_keys;
-                let syl_path: Vec<String> = (0..(elen / 2))
-                    .map(|i| entry.code[i * 2..i * 2 + 2].to_string())
-                    .collect();
-
-                items.push(CandidateItem {
-                    candidate_id: next_cand_id,
-                    text: entry.text.to_string(),
-                    syllable_path: syl_path,
-                    alt_paths: Vec::new(),
-                    consumed_keys: KeyRange {
-                        start: 0,
-                        end: elen as u32,
-                    },
-                    word_segments: Self::build_word_segments(
-                        entry.text,
-                        entry.code,
-                        entry.source_flags,
-                        entry.allowed_flows,
-                    ),
-                    is_full_coverage: is_full,
-                    is_en_whitelist: false,
-                    source_flags: entry.source_flags,
-                    allowed_flows: entry.allowed_flows,
-                    score,
-                });
-                next_cand_id += 1;
-            }
-        }
-
-        // Sort Chinese candidates: full coverage first (invariant), then highest score.
-        items.sort_by(|a, b| {
-            b.is_full_coverage
-                .cmp(&a.is_full_coverage)
-                .then_with(|| b.score.total_cmp(&a.score))
-        });
-
-        let default_candidate_id = items
-            .iter()
-            .find(|c| c.is_full_coverage && !c.is_en_whitelist)
-            .map(|c| c.candidate_id);
-
-        // 2. Append TNENW1 English whitelist secondary candidates (NEVER alters default_candidate_id)
-        if self.config.allow_en_whitelist && total_keys >= 2 {
-            if let Some(seq) = self.encode_keys_to_14key_seq() {
-                for en in MINI_EN_WHITELIST {
-                    if total_keys < en.min_key_len {
-                        continue;
-                    }
-                    let Some(en_seq) = encode_14key_seq(self.config.layout_id, en.lower) else {
-                        continue;
-                    };
-                    if en_seq == seq {
-                        // Physical key exact letter check when all keys are physical.
-                        let physical_ok = self.keys.iter().zip(en.lower.chars()).all(|(k, c)| match k {
-                            KeyInput::PhysicalKey { ch, .. } => {
-                                ch.chars().next().map(|x| x.to_ascii_lowercase()) == Some(c)
-                            }
-                            KeyInput::SoftKeyTouch { .. } => true,
-                        });
-                        if !physical_ok {
-                            continue;
-                        }
-                        items.push(CandidateItem {
-                            candidate_id: next_cand_id,
-                            text: en.display.to_string(),
-                            syllable_path: Vec::new(),
-                            alt_paths: Vec::new(),
-                            consumed_keys: KeyRange {
-                                start: 0,
-                                end: total_keys as u32,
-                            },
-                            word_segments: Vec::new(),
-                            is_full_coverage: true,
-                            is_en_whitelist: true,
-                            source_flags: SOURCE_CORE,
-                            allowed_flows: FLOW_LOCAL_DECODE,
-                            score: en.score_ln,
-                        });
-                        next_cand_id += 1;
-                    }
-                }
-            }
-        }
-
-        let active_display_path = if let Some(def_id) = default_candidate_id {
-            items
-                .iter()
-                .find(|c| c.candidate_id == def_id)
-                .map(|c| {
-                    c.syllable_path
-                        .iter()
-                        .map(|code| display_pinyin(code).unwrap_or(code).to_string())
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let out = decode_beam(
+            &self.keys,
+            &self.config,
+            &self.locked_syllables,
+            &self.pinned_chars,
+            self.prev_word.as_deref(),
+            &st.overlay,
+            &st.lm,
+            &st.touch_model,
+            &st.learning,
+            &st.scoring_weights,
+        );
 
         let batch = CandidateBatch {
             target: self.target,
@@ -1109,16 +1288,18 @@ impl SessionInner {
             input_rev: self.input_rev,
             batch_id,
             is_reranked: false,
-            default_candidate_id,
-            items,
-            active_display_path,
-            has_odd_tail_key,
-            odd_tail_display,
+            default_candidate_id: out.default_candidate_id,
+            items: out.items,
+            active_display_path: out.active_display_path,
+            has_odd_tail_key: out.has_odd_tail_key,
+            odd_tail_display: out.odd_tail_display,
         };
 
+        self.recent_breakdowns.insert(batch_id, out.breakdowns);
         self.recent_batches.push(batch.clone());
-        if self.recent_batches.len() > 2 {
-            self.recent_batches.remove(0);
+        while self.recent_batches.len() > 2 {
+            let evicted = self.recent_batches.remove(0);
+            self.recent_breakdowns.remove(&evicted.batch_id);
         }
         batch
     }
@@ -1197,6 +1378,7 @@ pub struct EngineSession {
 
 impl EngineSession {
     pub fn update_config(&self, config: SessionConfig) {
+        let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
         let learn_tightened = !config.allow_learn && s.config.allow_learn;
         let rank_tightened = !config.allow_personal_rank && s.config.allow_personal_rank;
@@ -1216,16 +1398,20 @@ impl EngineSession {
         s.config = config;
         if tightened {
             s.recent_batches.clear();
+            s.recent_breakdowns.clear();
             s.input_rev += 1;
         }
-        if learn_tightened || mask_tightened {
+        if learn_tightened || mask_tightened || touch_tightened {
             let q = s.commit_queue.clone();
             for cid in q {
                 if let Some(rec) = s.commit_plans.get_mut(&cid) {
                     if !rec.learning_flushed {
-                        for cs in &mut rec.segments {
-                            if cs.eligibility == SegmentEligibility::Staged {
-                                cs.eligibility = SegmentEligibility::CancelledPositive;
+                        st.touch_model.cancel_commit(cid);
+                        if learn_tightened || mask_tightened {
+                            for cs in &mut rec.segments {
+                                if cs.eligibility == SegmentEligibility::Staged {
+                                    cs.eligibility = SegmentEligibility::CancelledPositive;
+                                }
                             }
                         }
                     }
@@ -1248,7 +1434,7 @@ impl EngineSession {
         let mut s = self.inner.lock().unwrap();
         s.sync_prev_word(prev_word);
         s.keys.push(key);
-        Ok(s.decode(&st.learning))
+        Ok(s.decode(&st))
     }
 
     pub fn pop_key(
@@ -1263,7 +1449,7 @@ impl EngineSession {
         let slots = (s.keys.len() / 2) as u32;
         s.locked_syllables.retain(|&slot, _| slot < slots);
         s.pinned_chars.retain(|&slot, _| slot < slots);
-        Ok(s.decode(&st.learning))
+        Ok(s.decode(&st))
     }
 
     pub fn redecode(
@@ -1274,11 +1460,56 @@ impl EngineSession {
         let st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
         s.sync_prev_word(prev_word);
-        Ok(s.decode(&st.learning))
+        Ok(s.decode(&st))
+    }
+
+    /// Deterministic score-breakdown helper for cross-end `< 1e-5` verification.
+    pub fn candidate_score_breakdown(
+        &self,
+        batch_id: u64,
+        candidate_id: u64,
+    ) -> Option<ScoreBreakdown> {
+        self.inner
+            .lock()
+            .unwrap()
+            .recent_breakdowns
+            .get(&batch_id)
+            .and_then(|m| m.get(&candidate_id))
+            .cloned()
+    }
+
+    /// Applies neural rerank scores strictly inside the Top-8 full-coverage-only pool of the latest batch.
+    pub fn apply_rerank_to_latest(
+        &self,
+        neural_scores_by_id: &HashMap<u64, f64>,
+        gamma_neural: f64,
+    ) -> Option<CandidateBatch> {
+        let mut s = self.inner.lock().unwrap();
+        let latest = s.recent_batches.last()?.clone();
+        let items = apply_rerank_scores(&latest.items, neural_scores_by_id, gamma_neural);
+        let default_candidate_id = items
+            .iter()
+            .find(|c| c.is_full_coverage && !c.is_en_whitelist)
+            .map(|c| c.candidate_id);
+        let batch_id = s.next_batch_id;
+        s.next_batch_id += 1;
+        let reranked = CandidateBatch {
+            batch_id,
+            is_reranked: true,
+            default_candidate_id,
+            items,
+            ..latest
+        };
+        s.recent_batches.push(reranked.clone());
+        while s.recent_batches.len() > 2 {
+            let evicted = s.recent_batches.remove(0);
+            s.recent_breakdowns.remove(&evicted.batch_id);
+        }
+        Some(reranked)
     }
 
     pub fn cancel_rerank(&self) {
-        // No async worker active in Wave 0 skeleton.
+        // No async worker active in Wave 1 L1 first-pass.
     }
 
     pub fn clear_composing_with_snapshot(&self) -> u64 {
@@ -1295,6 +1526,7 @@ impl EngineSession {
         s.locked_syllables.clear();
         s.pinned_chars.clear();
         s.recent_batches.clear();
+        s.recent_breakdowns.clear();
         s.input_rev += 1;
         id
     }
@@ -1315,36 +1547,40 @@ impl EngineSession {
         s.keys = snap.keys;
         s.locked_syllables = snap.locked_syllables;
         s.pinned_chars = snap.pinned_chars;
-        Ok(s.decode(&st.learning))
+        Ok(s.decode(&st))
     }
 
     pub fn enumerate_valid_syllables(&self, slot: u32) -> Result<Vec<SyllableOption>, ImeCoreError> {
+        let st = self.core_state.lock().unwrap();
         let s = self.inner.lock().unwrap();
         let start = (slot as usize) * 2;
         if start + 1 >= s.keys.len() {
             return Err(ImeCoreError::InvalidSlot);
         }
-        let k1 = s.key_label(&s.keys[start]);
-        let k2 = s.key_label(&s.keys[start + 1]);
+        let k1_input = &s.keys[start];
+        let k2_input = &s.keys[start + 1];
+        let k1 = s.key_label(k1_input);
+        let k2 = s.key_label(k2_input);
+        let scene = s.touch_scene();
         let locked = s.locked_syllables.get(&slot).cloned();
         let codes = enumerate_valid_syllables_for_key_pair(s.config.layout_id, &k1, &k2);
         Ok(codes
             .into_iter()
             .map(|code| {
-                let mut lp = 0.0f32;
+                let mut lp = 0.0f64;
                 let mut chars = code.chars();
                 if let Some(c1) = chars.next() {
-                    lp += s.key_touch_bonus(&s.keys[start], c1);
+                    lp += st.touch_model.touch_log_prob_f64(scene, k1_input, c1);
                 }
                 if let Some(c2) = chars.next() {
-                    lp += s.key_touch_bonus(&s.keys[start + 1], c2);
+                    lp += st.touch_model.touch_log_prob_f64(scene, k2_input, c2);
                 }
                 let disp = display_pinyin(&code).unwrap_or(&code).to_string();
                 let is_locked = locked.as_deref() == Some(code.as_str());
                 SyllableOption {
                     code,
                     display_pinyin: disp,
-                    touch_log_prob: lp,
+                    touch_log_prob: lp as f32,
                     is_locked,
                 }
             })
@@ -1376,8 +1612,31 @@ impl EngineSession {
             return Err(ImeCoreError::InvalidSyllableCode);
         }
         s.sync_prev_word(prev_word);
+        // Clear any incompatible CharPin on the same slot if the locked syllable cannot yield that char
+        if let Some(pinned) = s.pinned_chars.get(&slot).cloned() {
+            let compatible = st
+                .overlay
+                .lookup_merged(&lower, s.config.readable_source_mask, &[])
+                .iter()
+                .any(|e| e.text == pinned);
+            let known_under_other = !compatible
+                && s.recent_batches
+                    .last()
+                    .map(|b| {
+                        b.items.iter().any(|c| {
+                            c.text.chars().nth(slot as usize).map(|ch| ch.to_string())
+                                == Some(pinned.clone())
+                                && c.syllable_path.get(slot as usize).map(String::as_str)
+                                    != Some(lower.as_str())
+                        })
+                    })
+                    .unwrap_or(false);
+            if known_under_other {
+                s.pinned_chars.remove(&slot);
+            }
+        }
         s.locked_syllables.insert(slot, lower);
-        Ok(s.decode(&st.learning))
+        Ok(s.decode(&st))
     }
 
     pub fn pin_char(
@@ -1397,7 +1656,7 @@ impl EngineSession {
         }
         s.sync_prev_word(prev_word);
         s.pinned_chars.insert(slot, ch);
-        Ok(s.decode(&st.learning))
+        Ok(s.decode(&st))
     }
 
     pub fn clear_temp_filter(
@@ -1410,7 +1669,7 @@ impl EngineSession {
         s.sync_prev_word(prev_word);
         s.locked_syllables.clear();
         s.pinned_chars.clear();
-        Ok(s.decode(&st.learning))
+        Ok(s.decode(&st))
     }
 
     pub fn unlock_slot(
@@ -1424,7 +1683,7 @@ impl EngineSession {
         s.sync_prev_word(prev_word);
         s.locked_syllables.remove(&slot);
         s.pinned_chars.remove(&slot);
-        Ok(s.decode(&st.learning))
+        Ok(s.decode(&st))
     }
 
     pub fn unlock_all(
@@ -1507,7 +1766,11 @@ impl EngineSession {
         range_confidence: RangeConfidence,
         monotonic_ts_ms: u64,
     ) -> Result<(), ImeCoreError> {
+        let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
+        let scene = s.touch_scene();
+        let allow_touch_stage = s.config.allow_learn && s.config.allow_touch_calib;
+        let keys_snapshot = s.keys.clone();
         let rec = s
             .commit_plans
             .get_mut(&commit_id)
@@ -1530,11 +1793,44 @@ impl EngineSession {
         }
         let consumed = (rec.candidate.consumed_keys.end - rec.candidate.consumed_keys.start) as usize;
         let committed_text = rec.candidate.text.clone();
+        let staged_samples = if result == WriteResult::Committed && allow_touch_stage {
+            let mut samples = Vec::new();
+            for cs in &rec.segments {
+                let code_bytes = cs.seg.code.as_bytes();
+                let key_start = (cs.seg.slot_range.start as usize) * 2;
+                for (offset, &b) in code_bytes.iter().enumerate() {
+                    if let Some(KeyInput::SoftKeyTouch {
+                        key_id,
+                        norm_x,
+                        norm_y,
+                        ..
+                    }) = keys_snapshot.get(key_start + offset)
+                    {
+                        samples.push(StagedTouchSample {
+                            seg_idx: cs.seg.seg_idx,
+                            key_id: key_id.clone(),
+                            ch: b as char,
+                            norm_x: *norm_x,
+                            norm_y: *norm_y,
+                            eligible: true,
+                        });
+                    }
+                }
+            }
+            samples
+        } else {
+            Vec::new()
+        };
         if result == WriteResult::Committed {
+            if !staged_samples.is_empty() {
+                st.touch_model
+                    .stage_commit_touches(commit_id, scene, monotonic_ts_ms, staged_samples);
+            }
             s.commit_queue.push(commit_id);
             s.prev_word = Some(committed_text);
             s.shift_constraints_after_consume(consumed);
             s.recent_batches.clear();
+            s.recent_breakdowns.clear();
             s.input_rev += 1;
         }
         Ok(())
@@ -1682,9 +1978,11 @@ impl EngineSession {
                 if is_contiguous_suffix_from_tail {
                     if cs.eligibility == SegmentEligibility::Staged {
                         cancelled_positive_words += 1;
+                        st.touch_model.cancel_commit_segment(cid, cs.seg.seg_idx);
                     }
                     if deleted_range.start <= hr.start && cs.eligibility != SegmentEligibility::RolledBack {
                         cs.eligibility = SegmentEligibility::RolledBack;
+                        st.touch_model.cancel_commit_segment(cid, cs.seg.seg_idx);
                         rolled_back_words += 1;
                         if !cs.penalty_applied {
                             cs.penalty_applied = true;
@@ -1698,6 +1996,7 @@ impl EngineSession {
                     // Non-contiguous (e.g. "小河，" double backspace): cancel positive learning, NO penalty!
                     if cs.eligibility == SegmentEligibility::Staged {
                         cs.eligibility = SegmentEligibility::CancelledPositive;
+                        st.touch_model.cancel_commit_segment(cid, cs.seg.seg_idx);
                         cancelled_positive_words += 1;
                     }
                 }
@@ -1711,10 +2010,12 @@ impl EngineSession {
     }
 
     pub fn on_external_edit_or_insert(&self, _affected_range: Utf16Range, _monotonic_ts_ms: u64) {
+        let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
         let q = s.commit_queue.clone();
         for cid in q {
             if let Some(rec) = s.commit_plans.get_mut(&cid) {
+                st.touch_model.cancel_commit(cid);
                 for cs in &mut rec.segments {
                     if cs.eligibility == SegmentEligibility::Staged {
                         cs.eligibility = SegmentEligibility::CancelledPositive;
@@ -1725,24 +2026,32 @@ impl EngineSession {
     }
 
     pub fn abort_pending_rollbacks(&self) {
+        let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
-        s.commit_queue.clear();
+        for cid in s.commit_queue.drain(..) {
+            st.touch_model.cancel_commit(cid);
+        }
     }
 
     pub fn flush_matured_learning(&self, monotonic_ts_ms: u64) {
         let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
+        let allow_touch = s.config.allow_learn && s.config.allow_touch_calib;
         s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
+        st.touch_model.flush_matured(monotonic_ts_ms, allow_touch);
     }
 
     pub fn end_session(&self, monotonic_ts_ms: u64) {
         let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
+        let allow_touch = s.config.allow_learn && s.config.allow_touch_calib;
         s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
+        st.touch_model.flush_matured(monotonic_ts_ms, allow_touch);
         s.keys.clear();
         s.locked_syllables.clear();
         s.pinned_chars.clear();
         s.recent_batches.clear();
+        s.recent_breakdowns.clear();
     }
 
     // Internal inspection helpers for unit tests
@@ -2102,5 +2411,486 @@ mod tests {
         let after_flush = s5.on_backspace_progress(Utf16Range { start: 0, end: 2 }, true, 4_000);
         assert_eq!(after_flush.rolled_back_words, 0);
         assert!(!after_flush.penalized_any);
+    }
+
+    fn write_golden_disk_bundle(dir: &Path, use_log10: bool, use_hash_lm: bool) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let (overlay, fallback_lm, weights) = build_golden_fallback_assets();
+
+        // Build TNDAT1 bytes from fallback golden dict
+        let specials = vec![
+            TndatWordEntry { word_id: 0, text: "<unk>".into(), syllable_count: 0, base_log_prob_ln: -12.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 1, text: "<bos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 2, text: "<eos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+        ];
+        let lex_items: Vec<(String, TndatWordEntry)> = MINI_ZH_DICT
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| {
+                (
+                    e.code.to_string(),
+                    TndatWordEntry {
+                        word_id: (idx + 3) as u32,
+                        text: e.text.to_string(),
+                        syllable_count: (e.code.len() / 2) as u8,
+                        base_log_prob_ln: e.base_score_ln,
+                        source_flags: e.source_flags,
+                        allowed_flows: e.allowed_flows,
+                    },
+                )
+            })
+            .collect();
+        let tndat_bytes = CoreDict::build_tndat_file(specials, lex_items).encode();
+        let tndat_sha = sha256_hex(&tndat_bytes);
+        let tndat_path = dir.join("core.tndat1");
+        std::fs::write(&tndat_path, &tndat_bytes).unwrap();
+
+        // Build TNGM1 (optionally F32Log10 and/or open-addressing hash table)
+        let mut tngm = fallback_lm.file().clone();
+        tngm.quant_mode = if use_log10 {
+            TngmQuantMode::F32Log10
+        } else {
+            TngmQuantMode::F32Ln
+        };
+        if use_hash_lm {
+            tngm.common.flags = 1;
+            let recs = tngm.higher_orders[0].clone();
+            let slots = (recs.len() * 2 + 8).next_power_of_two();
+            let mut tbl = vec![
+                TngmNgramRecord {
+                    key: crate::binary_format::TNGM1_EMPTY_SENTINEL,
+                    prob_ln: 0.0,
+                    bow_ln: 0.0,
+                };
+                slots
+            ];
+            for r in recs {
+                let mut i = (r.key as usize) % slots;
+                while tbl[i].key != crate::binary_format::TNGM1_EMPTY_SENTINEL {
+                    i = (i + 1) % slots;
+                }
+                tbl[i] = r;
+            }
+            tngm.higher_order_counts = vec![tngm.higher_orders[0].len() as u64];
+            tngm.higher_order_slot_counts = vec![slots as u64];
+            tngm.higher_orders = vec![tbl];
+        }
+        let tngm_bytes = tngm.encode().unwrap();
+        let tngm_sha = sha256_hex(&tngm_bytes);
+        let tngm_path = dir.join("lm.tngm1");
+        std::fs::write(&tngm_path, &tngm_bytes).unwrap();
+
+        // Build TNENW1
+        let tnenw_bytes = overlay.en_whitelist().unwrap().encode();
+        let tnenw_sha = sha256_hex(&tnenw_bytes);
+        let tnenw_path = dir.join("en_whitelist.tnenw1");
+        std::fs::write(&tnenw_path, &tnenw_bytes).unwrap();
+
+        let table_sha = {
+            let b = xiaohe_table_sha256();
+            let mut s = String::with_capacity(64);
+            for x in b {
+                use std::fmt::Write;
+                let _ = write!(&mut s, "{x:02x}");
+            }
+            s
+        };
+
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "binary_spec_version": 1,
+            "xiaohe_syllable_count": 410,
+            "endianness": "little",
+            "asset_release_id": "test_disk_bundle_v1",
+            "xiaohe_syllable_table_sha256": table_sha,
+            "core_dict": {
+                "magic": "TNDAT1",
+                "format_version": 1,
+                "file": "core.tndat1",
+                "sha256": tndat_sha,
+                "vocab_size": tngm.vocab_size,
+                "unk_word_id": 0
+            },
+            "ngram_lm": {
+                "magic": "TNGM1",
+                "format_version": 1,
+                "order": tngm.order,
+                "file": "lm.tngm1",
+                "sha256": tngm_sha,
+                "quantization": if use_log10 { "f32_log10" } else { "f32_ln" }
+            },
+            "en_whitelist": {
+                "magic": "TNENW1",
+                "format_version": 1,
+                "file": "en_whitelist.tnenw1",
+                "sha256": tnenw_sha,
+                "entry_count": 1000,
+                "layout_indexes": ["Standard14", "LowConflict14"]
+            },
+            "scoring_reference": {
+                "log_base": "ln",
+                "log10_to_ln_factor": crate::binary_format::LN_10,
+                "alpha_touch": weights.alpha_touch,
+                "beta_ngram": weights.beta_ngram,
+                "gamma_neural": weights.gamma_neural,
+                "user_unigram_scale_a": weights.user_unigram_scale_a,
+                "user_unigram_per_syl_cap_u_max": weights.user_unigram_per_syl_cap_u_max,
+                "user_long_word_bonus_ge3": weights.user_long_word_bonus_ge3,
+                "user_long_word_bonus_requires_learned": true,
+                "user_bigram_scale_b": weights.user_bigram_scale_b,
+                "user_bigram_sentence_cap_b_max": weights.user_bigram_sentence_cap_b_max,
+                "penalty_scale_c": weights.penalty_scale_c,
+                "penalty_cap_p_max": weights.penalty_cap_p_max,
+                "ext_bonus_sentence_cap": weights.ext_bonus_sentence_cap,
+                "unseen_bonus_value": 0.0
+            },
+            "precision_contract": {
+                "same_quantized_cross_end_max_abs_err": 1e-5,
+                "report_float_to_quant_loss_separately": true
+            }
+        });
+        let manifest_path = dir.join("asset_manifest.json");
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+        manifest_path
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("typeneo_core_test_{label}_{}_{}", std::process::id(), nanos))
+    }
+
+    #[test]
+    fn disk_bundle_load_sha_verify_and_full_rk_ix_decode() {
+        let dir = unique_temp_dir("disk_bundle");
+        let manifest_path = write_golden_disk_bundle(&dir, true, true);
+
+        let core = TypeNeoCore::new(
+            dir.to_string_lossy().into_owned(),
+            manifest_path.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+        assert!(core.is_using_disk_assets());
+
+        // RK-01 via real disk TNDAT1 + TNGM1(f32_log10 hash) + TNENW1
+        let s = core.open_session(InputTarget::HostEditor, 1, SessionConfig::default()).unwrap();
+        let b1 = push_rk01(&s);
+        let top1 = &b1.items[0];
+        assert_eq!(top1.text, "你在打什么");
+        assert_eq!(top1.syllable_path, vec!["ni", "zd", "da", "uf", "me"]);
+        let bd = s.candidate_score_breakdown(b1.batch_id, top1.candidate_id).unwrap();
+        assert!((bd.total_score as f32 - top1.score).abs() < 1e-5);
+        assert!(bd.touch_ln <= 0.0);
+        assert_eq!(bd.user_bonus_ln, 0.0);
+
+        // RK-02
+        s.clear_composing_with_snapshot();
+        let mut b2 = None;
+        for (i, ch) in "rfgsving".chars().enumerate() {
+            b2 = Some(s.push_key(phys(ch, i as u64), None, None).unwrap());
+        }
+        let b2 = b2.unwrap();
+        assert_eq!(b2.items[0].text, "人工智能");
+        let bd2 = s.candidate_score_breakdown(b2.batch_id, b2.items[0].candidate_id).unwrap();
+        assert_eq!(bd2.touch_ln, 0.0); // physical keys have zero ambiguity
+
+        // RK-03 & RK-03b with learned unigram + cross-commit bigram (no /m dilution!)
+        core.add_manual_user_word("陈明轩".into(), Some("ifmkxr".into()));
+        core.add_manual_user_bigram("去见".into(), "陈明轩".into(), 4);
+        s.clear_composing_with_snapshot();
+        let mut b3 = None;
+        for (i, ch) in "ifmkxr".chars().enumerate() {
+            let pw = if i == 0 { Some("去见".to_string()) } else { None };
+            b3 = Some(s.push_key(phys(ch, 50 + i as u64), None, pw).unwrap());
+        }
+        let b3 = b3.unwrap();
+        assert_eq!(b3.items[0].text, "陈明轩");
+        let bd3 = s.candidate_score_breakdown(b3.batch_id, b3.items[0].candidate_id).unwrap();
+        let w = core.scoring_weights();
+        // Verify exact P0 formula terms to < 1e-5:
+        let expected_uni = 3.0 * w.user_unigram_per_syl_cap_u_max.min(w.user_unigram_scale_a * (2.0_f64).ln());
+        let expected_long = w.user_long_word_bonus_ge3;
+        let expected_bi = w.user_bigram_sentence_cap_b_max.min(w.user_bigram_scale_b * (5.0_f64).ln());
+        assert!((bd3.user_unigram_ln - expected_uni).abs() < 1e-5);
+        assert!((bd3.user_long_word_ln - expected_long).abs() < 1e-5);
+        assert!((bd3.user_bigram_ln - expected_bi).abs() < 1e-5);
+        assert!((bd3.user_bonus_ln - (expected_uni + expected_long + expected_bi)).abs() < 1e-5);
+
+        // RK-04 physical "pdf" + IX-05 odd-tail isolation
+        s.clear_composing_with_snapshot();
+        s.push_key(soft("OP", 0.5, 1), None, None).unwrap();
+        s.push_key(soft("DF", 0.5, 2), None, None).unwrap();
+        let b4 = s.push_key(soft("DF", 0.5, 3), None, None).unwrap();
+        assert!(b4.items.iter().any(|c| c.text == "pdf" && c.is_en_whitelist && c.consumed_keys == KeyRange { start: 0, end: 3 }));
+        let def_cand = b4.items.iter().find(|c| Some(c.candidate_id) == b4.default_candidate_id).unwrap();
+        assert!(!def_cand.is_en_whitelist);
+        assert_eq!(def_cand.consumed_keys, KeyRange { start: 0, end: 2 });
+
+        // Corrupt core.tndat1 -> SHA-256 verification MUST reject with ShardLoadFailed
+        let core_path = dir.join("core.tndat1");
+        let mut bytes = std::fs::read(&core_path).unwrap();
+        let last_idx = bytes.len() - 1;
+        bytes[last_idx] ^= 0xFF;
+        std::fs::write(&core_path, &bytes).unwrap();
+        let err = TypeNeoCore::new(
+            dir.to_string_lossy().into_owned(),
+            manifest_path.to_string_lossy().into_owned(),
+            None,
+        );
+        assert!(matches!(err, Err(ImeCoreError::ShardLoadFailed)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contacts_shard_local_only_merge_and_core_only_isolation() {
+        let dir = unique_temp_dir("contacts_shard");
+        let manifest_path = write_golden_disk_bundle(&dir, false, false);
+        let core = TypeNeoCore::new(
+            dir.to_string_lossy().into_owned(),
+            manifest_path.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+
+        // Mount a real TNSHD1 contacts shard containing both an overlapping word ("陈明轩")
+        // and a contacts-only word ("张伟" -> "vhww").
+        let contacts_file = crate::binary_format::TnshdFile {
+            common: CommonHeader {
+                magic: crate::binary_format::MAGIC_TNSHD1.to_string(),
+                format_version: FORMAT_VERSION_V1,
+                header_size: crate::binary_format::TNSHD1_HEADER_SIZE as u32,
+                flags: 0,
+                payload_size: 0,
+                xiaohe_table_sha256: xiaohe_table_sha256(),
+            },
+            shard_id_hash: 0xC097AC75,
+            default_source_flags: SOURCE_CONTACTS,
+            default_allowed_flows: FLOW_LOCAL_DECODE,
+            entries: vec![
+                crate::binary_format::TnshdEntry {
+                    code: "ifmkxr".into(),
+                    word: "陈明轩".into(),
+                    freq_score_ln: 0.4,
+                    source_flags: SOURCE_CONTACTS,
+                    allowed_flows: FLOW_ALL, // MUST still clamp to LOCAL_ONLY
+                },
+                crate::binary_format::TnshdEntry {
+                    code: "vhww".into(),
+                    word: "张伟".into(),
+                    freq_score_ln: 0.3,
+                    source_flags: SOURCE_CONTACTS,
+                    allowed_flows: FLOW_LOCAL_DECODE,
+                },
+            ],
+        };
+        let shd_path = dir.join("contacts.tnshd1");
+        std::fs::write(&shd_path, contacts_file.encode().unwrap()).unwrap();
+        let info = core
+            .mount_shard(shd_path.to_string_lossy().into_owned(), SOURCE_CONTACTS, FLOW_ALL)
+            .unwrap();
+        assert_eq!(info.allowed_flows, FLOW_LOCAL_DECODE);
+        assert_eq!(info.word_count, 2);
+
+        // Full readable mask sees merged CORE|CONTACTS with LOCAL_DECODE only, plus contacts-only word
+        let s_full = core.open_session(InputTarget::HostEditor, 1, SessionConfig::default()).unwrap();
+        let mut bm = None;
+        for (i, ch) in "ifmkxr".chars().enumerate() {
+            bm = Some(s_full.push_key(phys(ch, i as u64), None, None).unwrap());
+        }
+        let bm = bm.unwrap();
+        assert_eq!(bm.items[0].text, "陈明轩");
+        assert_eq!(bm.items[0].source_flags, SOURCE_CORE | SOURCE_CONTACTS);
+        assert_eq!(bm.items[0].allowed_flows, FLOW_LOCAL_DECODE);
+
+        s_full.clear_composing_with_snapshot();
+        let mut bc = None;
+        for (i, ch) in "vhww".chars().enumerate() {
+            bc = Some(s_full.push_key(phys(ch, 20 + i as u64), None, None).unwrap());
+        }
+        assert_eq!(bc.unwrap().items[0].text, "张伟");
+
+        // CORE_ONLY mask MUST completely isolate CONTACTS
+        let core_only_cfg = SessionConfig {
+            readable_source_mask: SOURCE_CORE,
+            ..SessionConfig::default()
+        };
+        let s_core = core.open_session(InputTarget::HostEditor, 2, core_only_cfg).unwrap();
+        let mut bi = None;
+        for (i, ch) in "vhww".chars().enumerate() {
+            bi = Some(s_core.push_key(phys(ch, 30 + i as u64), None, None).unwrap());
+        }
+        assert_eq!(bi.unwrap().default_candidate_id, None);
+
+        s_core.clear_composing_with_snapshot();
+        let mut bm_core = None;
+        for (i, ch) in "ifmkxr".chars().enumerate() {
+            bm_core = Some(s_core.push_key(phys(ch, 40 + i as u64), None, None).unwrap());
+        }
+        let bm_core = bm_core.unwrap();
+        assert_eq!(bm_core.items[0].source_flags, SOURCE_CORE);
+        assert_eq!(bm_core.items[0].allowed_flows, FLOW_ALL);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_soft_key_and_no_solution_default_candidate_is_none() {
+        let core = make_core();
+        let s = core.open_session(InputTarget::HostEditor, 1, SessionConfig::default()).unwrap();
+
+        let b_single = s.push_key(soft("DF", 0.5, 1), None, None).unwrap();
+        assert_eq!(b_single.default_candidate_id, None);
+        assert!(b_single.has_odd_tail_key);
+
+        // No valid Chinese word on QW QW
+        s.clear_composing_with_snapshot();
+        s.push_key(soft("QW", 0.5, 2), None, None).unwrap();
+        let b_none = s.push_key(soft("QW", 0.5, 3), None, None).unwrap();
+        assert_eq!(b_none.default_candidate_id, None);
+    }
+
+    #[test]
+    fn touch_ema_staging_respects_3s_window_and_rollback_cancel() {
+        let core = make_core();
+        let cfg = SessionConfig::default();
+        let scene = TouchSceneKey {
+            layout_id: cfg.layout_id,
+            hand_mode: cfg.hand_mode,
+            keyboard_width_px: cfg.keyboard_width_px,
+        };
+        let s = core.open_session(InputTarget::HostEditor, 1, cfg).unwrap();
+
+        let b = push_rk01(&s);
+        let top1 = &b.items[0];
+        let plan = s.prepare_commit(b.input_rev, b.batch_id, top1.candidate_id).unwrap();
+        s.finish_commit(plan.commit_id, WriteResult::Committed, Some(Utf16Range { start: 0, end: 5 }), RangeConfidence::Verified, 1_000).unwrap();
+
+        // Must NOT fold before 3000ms
+        s.flush_matured_learning(3_999);
+        assert_eq!(core.calibrated_touch_sample_count(scene), 0);
+
+        // At exact 3000ms: folds into TouchModel (M is single-letter so skipped; 9 dual-letter keys folded)
+        s.flush_matured_learning(4_000);
+        assert_eq!(core.calibrated_touch_sample_count(scene), 9);
+
+        // Rolled-back commit must NOT fold touch samples even after 3000ms
+        s.clear_composing_with_snapshot();
+        let b2 = push_rk01(&s);
+        let p2 = s.prepare_commit(b2.input_rev, b2.batch_id, b2.items[0].candidate_id).unwrap();
+        s.finish_commit(p2.commit_id, WriteResult::Committed, Some(Utf16Range { start: 5, end: 10 }), RangeConfidence::Verified, 5_000).unwrap();
+        s.on_backspace_progress(Utf16Range { start: 5, end: 10 }, true, 5_500);
+        s.flush_matured_learning(9_000);
+        assert_eq!(core.calibrated_touch_sample_count(scene), 9);
+    }
+
+    #[test]
+    fn first_pass_decode_timing_under_5ms_for_10_and_20_keys() {
+        let core = make_core();
+        let s = core.open_session(InputTarget::HostEditor, 1, SessionConfig::default()).unwrap();
+        let seq_10: Vec<KeyInput> = [
+            ("BN", 0.82), ("UI", 0.82), ("ZX", 0.18), ("DF", 0.18), ("DF", 0.32),
+            ("AS", 0.18), ("UI", 0.18), ("DF", 0.82), ("M", 0.50), ("ER", 0.18),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, (k, x))| soft(k, *x, i as u64))
+        .collect();
+        for k in &seq_10 {
+            s.push_key(k.clone(), None, None).unwrap();
+        }
+        let iters = 50usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let b = s.redecode(None, None).unwrap();
+            assert_eq!(b.items[0].text, "你在打什么");
+        }
+        let avg_10_us = t0.elapsed().as_micros() as f64 / iters as f64;
+
+        // 20-key soft sequence (two concatenated phrases)
+        s.clear_composing_with_snapshot();
+        for (i, ch) in "wojbtmxxwuqujmifmkxr".chars().enumerate() {
+            s.push_key(phys(ch, i as u64), None, None).unwrap();
+        }
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = s.redecode(None, None).unwrap();
+        }
+        let avg_20_us = t1.elapsed().as_micros() as f64 / iters as f64;
+
+        println!("TIMING: 10-key avg = {:.3} ms ({:.1} us), 20-key avg = {:.3} ms ({:.1} us)", avg_10_us / 1000.0, avg_10_us, avg_20_us / 1000.0, avg_20_us);
+        assert!(avg_10_us < 5_000.0, "10-key decode exceeded 5ms: {avg_10_us} us");
+        assert!(avg_20_us < 5_000.0, "20-key decode exceeded 5ms: {avg_20_us} us");
+    }
+
+    #[test]
+    fn session_apply_rerank_respects_top8_pool_boundary() {
+        let dir = unique_temp_dir("rerank_pool");
+        let manifest_path = write_golden_disk_bundle(&dir, false, false);
+        let core = TypeNeoCore::new(
+            dir.to_string_lossy().into_owned(),
+            manifest_path.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+
+        // Mount a shard with 10 homophone candidates for "xnhe" so pool has > 8 full-coverage items
+        let entries: Vec<crate::binary_format::TnshdEntry> = (0..10)
+            .map(|i| crate::binary_format::TnshdEntry {
+                code: "xnhe".into(),
+                word: format!("词{i}"),
+                freq_score_ln: -(i as f32) * 0.1,
+                source_flags: SOURCE_EXT,
+                allowed_flows: FLOW_ALL,
+            })
+            .collect();
+        let shd = crate::binary_format::TnshdFile {
+            common: CommonHeader {
+                magic: crate::binary_format::MAGIC_TNSHD1.to_string(),
+                format_version: FORMAT_VERSION_V1,
+                header_size: crate::binary_format::TNSHD1_HEADER_SIZE as u32,
+                flags: 0,
+                payload_size: 0,
+                xiaohe_table_sha256: xiaohe_table_sha256(),
+            },
+            shard_id_hash: 0xABCD,
+            default_source_flags: SOURCE_EXT,
+            default_allowed_flows: FLOW_ALL,
+            entries,
+        };
+        let shd_path = dir.join("homophones.tnshd1");
+        std::fs::write(&shd_path, shd.encode().unwrap()).unwrap();
+        core.mount_shard(shd_path.to_string_lossy().into_owned(), SOURCE_EXT, FLOW_ALL).unwrap();
+
+        let s = core.open_session(InputTarget::HostEditor, 1, SessionConfig::default()).unwrap();
+        for (i, ch) in "xnhe".chars().enumerate() {
+            s.push_key(phys(ch, i as u64), None, None).unwrap();
+        }
+        let first = s.redecode(None, None).unwrap();
+        let full_count = first.items.iter().filter(|c| c.is_full_coverage && !c.is_en_whitelist).count();
+        assert!(full_count >= 10, "expected >= 10 full-coverage candidates, got {full_count}");
+
+        let rank8_id = first.items[7].candidate_id;
+        let rank9_id = first.items[8].candidate_id;
+        let rank9_score = first.items[8].score;
+
+        let mut neural = HashMap::new();
+        for item in first.items.iter().take(8) {
+            neural.insert(item.candidate_id, -30.0);
+        }
+        neural.insert(rank8_id, -0.1); // boost rank 8 to top 1 inside Top-8
+        neural.insert(rank9_id, 50.0); // MUST be ignored outside pool!
+
+        let reranked = s.apply_rerank_to_latest(&neural, 1.0).unwrap();
+        assert!(reranked.is_reranked);
+        assert_eq!(reranked.default_candidate_id, Some(rank8_id));
+        assert_eq!(reranked.items[0].candidate_id, rank8_id);
+        assert_eq!(reranked.items[8].candidate_id, rank9_id);
+        assert_eq!(reranked.items[8].score, rank9_score);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

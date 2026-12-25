@@ -1,0 +1,274 @@
+{
+  "schema_version": 1,
+  "asset_release_id": "golden_sample_v1",
+  "scoring_log_base": "ln",
+  "log10_to_ln_factor": 2.302585092994046,
+  "tolerance_abs": 1e-05,
+  "touch_model": {
+    "type": "normalized_2d_gaussian_per_key",
+    "left_center_x": 0.25,
+    "right_center_x": 0.75,
+    "center_y": 0.5,
+    "sigma_x": 0.14,
+    "sigma_y": 0.25
+  },
+  "scoring_reference": {
+    "log_base": "ln",
+    "log10_to_ln_factor": 2.302585092994046,
+    "alpha_touch": 1.0,
+    "beta_ngram": 1.0,
+    "gamma_neural": 0.0,
+    "user_unigram_scale_a": 0.25,
+    "user_unigram_per_syl_cap_u_max": 0.7,
+    "user_long_word_bonus_ge3": 0.35,
+    "user_long_word_bonus_requires_learned": true,
+    "user_bigram_scale_b": 0.45,
+    "user_bigram_sentence_cap_b_max": 2.5,
+    "penalty_scale_c": 0.6,
+    "penalty_cap_p_max": 3.0,
+    "ext_bonus_sentence_cap": 1.2,
+    "unseen_bonus_value": 0.0
+  },
+  "lm_quant_report": {
+    "quant_mode": "f32_ln",
+    "use_hash_table": false,
+    "order": 3,
+    "vocab_size": 141,
+    "order_counts": [
+      141,
+      109,
+      95,
+      0,
+      0
+    ],
+    "order_slot_counts": [
+      141,
+      109,
+      95,
+      0,
+      0
+    ],
+    "float_to_quant_max_abs_err_ln": 0.0,
+    "float_to_quant_mean_abs_err_ln": 0.0
+  },
+  "cases": {
+    "RK-01_nizddaufme_standard": {
+      "text": "你在打什么",
+      "segments": [
+        "你在打什么"
+      ],
+      "syllable_path": [
+        "ni",
+        "zd",
+        "da",
+        "uf",
+        "me"
+      ],
+      "touch_ln": -0.012362339533865452,
+      "ngram_ln": -3.570812225341797,
+      "user_bonus_ln": 0.0,
+      "ext_bonus_ln": 0.0,
+      "total_score": -3.583174467086792,
+      "asset_release_id": "golden_sample_v1",
+      "slot2_enumerated_sample": [
+        "da",
+        "ds",
+        "fa"
+      ],
+      "runner_up": {
+        "text": "你在发什么",
+        "segments": [
+          "你在发什么"
+        ],
+        "syllable_path": [
+          "ni",
+          "zd",
+          "fa",
+          "uf",
+          "me"
+        ],
+        "touch_ln": -4.604198932647705,
+        "ngram_ln": -3.570812225341797,
+        "user_bonus_ln": 0.0,
+        "ext_bonus_ln": 0.0,
+        "total_score": -8.17501163482666
+      }
+    },
+    "RK-02_errata_and_physical_exact": {
+      "text": "人工智能",
+      "segments": [
+        "人工智能"
+      ],
+      "syllable_path": [
+        "rf",
+        "gs",
+        "vi",
+        "ng"
+      ],
+      "touch_ln": 0.0,
+      "ngram_ln": -3.570812225341797,
+      "user_bonus_ln": 0.0,
+      "ext_bonus_ln": 0.0,
+      "total_score": -3.570812225341797,
+      "asset_release_id": "golden_sample_v1"
+    },
+    "RK-03_no_long_sentence_dilution": {
+      "text": "我今天下午去见陈明轩讨论",
+      "segments": [
+        "我",
+        "今天",
+        "下午",
+        "去见",
+        "陈明轩",
+        "讨论"
+      ],
+      "syllable_path": [
+        "wo",
+        "jb",
+        "tm",
+        "xx",
+        "wu",
+        "qu",
+        "jm",
+        "if",
+        "mk",
+        "xr",
+        "tc",
+        "ly"
+      ],
+      "touch_ln": 0.0,
+      "ngram_ln": -13.12735652923584,
+      "user_bonus_ln": 2.722165584564209,
+      "ext_bonus_ln": 0.0,
+      "total_score": -10.405190467834473,
+      "asset_release_id": "golden_sample_v1",
+      "split_comparison": {
+        "text": "我今天下午去见陈明轩讨论",
+        "segments": [
+          "我",
+          "今天",
+          "下午",
+          "去见",
+          "陈",
+          "明",
+          "轩",
+          "讨论"
+        ],
+        "syllable_path": [
+          "wo",
+          "jb",
+          "tm",
+          "xx",
+          "wu",
+          "qu",
+          "jm",
+          "if",
+          "mk",
+          "xr",
+          "tc",
+          "ly"
+        ],
+        "touch_ln": 0.0,
+        "ngram_ln": -21.099895477294922,
+        "user_bonus_ln": 0.0,
+        "ext_bonus_ln": 0.0,
+        "total_score": -21.099895477294922
+      }
+    },
+    "RK-03b_cross_commit_prev_word": {
+      "text": "陈明轩",
+      "segments": [
+        "陈明轩"
+      ],
+      "syllable_path": [
+        "if",
+        "mk",
+        "xr"
+      ],
+      "touch_ln": 0.0,
+      "ngram_ln": -2.7437682151794434,
+      "user_bonus_ln": 2.722165584564209,
+      "ext_bonus_ln": 0.0,
+      "total_score": -0.021602721884846687,
+      "asset_release_id": "golden_sample_v1",
+      "without_prev_word_user_bonus_ln": 1.9979184865951538
+    },
+    "RK-04_en_whitelist_secondary": {
+      "asset_release_id": "golden_sample_v1",
+      "text": "pdf",
+      "display": "pdf",
+      "std14_key_seq": [
+        4,
+        6,
+        6
+      ],
+      "lowconflict14_key_seq": [
+        4,
+        6,
+        7
+      ],
+      "touch_ln": 0.0,
+      "ngram_ln": 0.0,
+      "user_bonus_ln": 0.0,
+      "ext_bonus_ln": -3.5,
+      "total_score": -3.5,
+      "is_en_whitelist": true,
+      "must_not_pollute_full_zh_default": true
+    },
+    "IX-03_odd_tail_guard": {
+      "asset_release_id": "golden_sample_v1",
+      "words": {
+        "小": {
+          "code": "xn",
+          "syllable_path": [
+            "xn"
+          ],
+          "std14_key_seq": [
+            10,
+            12
+          ],
+          "word_id": 56,
+          "ngram_ln_from_bos": -3.570812225341797,
+          "total_score": -3.570812225341797
+        }
+      }
+    },
+    "IX-04_G3_rollback_words": {
+      "asset_release_id": "golden_sample_v1",
+      "words": {
+        "小河": {
+          "code": "xnhe",
+          "syllable_path": [
+            "xn",
+            "he"
+          ],
+          "std14_key_seq": [
+            10,
+            12,
+            7,
+            1
+          ],
+          "word_id": 57,
+          "ngram_ln_from_bos": -3.570812225341797,
+          "total_score": -3.570812225341797
+        },
+        "天气": {
+          "code": "tmqi",
+          "syllable_path": [
+            "tm",
+            "qi"
+          ],
+          "std14_key_seq": [
+            2,
+            13,
+            0,
+            3
+          ],
+          "word_id": 59,
+          "ngram_ln_from_bos": -4.520652770996094,
+          "total_score": -4.520652770996094
+        }
+      }
+    }
+  }
+}
