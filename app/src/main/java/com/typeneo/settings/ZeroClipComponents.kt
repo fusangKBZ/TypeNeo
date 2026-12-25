@@ -885,6 +885,7 @@ object ZeroClipComponents {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(theme.surface)
+            elevation = dpF(context, 2f)
             minimumHeight = dp(context, ZeroClipDefaults.MIN_HEADER_HEIGHT_DP)
             setPadding(dp(context, 12), dp(context, 10), dp(context, 14), dp(context, 10))
             layoutParams = LinearLayout.LayoutParams(
@@ -937,8 +938,8 @@ object ZeroClipComponents {
         val scroll = ScrollView(context).apply {
             setBackgroundColor(theme.bg)
             isFillViewport = false
-            clipToPadding = false
-            clipChildren = false
+            clipToPadding = true
+            clipChildren = true
             isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,

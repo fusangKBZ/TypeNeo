@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.SystemClock
+import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -16,6 +17,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import com.typeneo.ai.AiTextClient
 import com.typeneo.ai.AsrRouter
 import com.typeneo.ai.ByokGateway
@@ -95,13 +97,14 @@ class TypeNeoImeServiceDelegate(
     private val service: InputMethodService,
     private val policySynthesizer: PolicySynthesizer = PolicySynthesizer(),
     private val prefStore: InMemoryPrefStore = InMemoryPrefStore(),
-    private val engineFactory: () -> ImeCoreEngineBridge = { NoOpImeCoreEngineBridge() },
+    private val engineFactory: () -> ImeCoreEngineBridge = { createDefaultRustEngineBridge(service) },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val engineBridge: ImeCoreEngineBridge = try {
         engineFactory()
-    } catch (_: UnsatisfiedLinkError) {
+    } catch (t: Throwable) {
+        Log.e("TypeNeo", "Failed to initialize Rust engine bridge; falling back to NoOp", t)
         NoOpImeCoreEngineBridge()
     }
 
@@ -295,6 +298,26 @@ class TypeNeoImeServiceDelegate(
             setPadding(0, 0, 0, dp(KeyboardCanvasView.BOTTOM_PADDING_DP, density))
         }
 
+        // Non-shrinking floating temporary syllable strip (renders above TopBar without shifting key centers)
+        val tempSylBar = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8, density), dp(4, density), dp(8, density), dp(4, density))
+            setBackgroundColor(if (prefs.darkMode) 0xEE1B1F27.toInt() else 0xEEFFFFFF.toInt())
+            visibility = View.GONE
+        }
+        column.addView(tempSylBar)
+
+        // Floating pinyin strip positioned cleanly right above the 42dp TopBar
+        val pyStrip = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8, density), dp(2, density), dp(8, density), dp(2, density))
+            setBackgroundColor(if (prefs.darkMode) 0xEE1D212A.toInt() else 0xEEF4F6F8.toInt())
+            visibility = View.GONE
+        }
+        column.addView(pyStrip)
+
         // 1dp top hairline
         val hairline = View(service).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -319,6 +342,7 @@ class TypeNeoImeServiceDelegate(
 
         val candScroll = HorizontalScrollView(service).apply {
             isHorizontalScrollBarEnabled = false
+            isFillViewport = true
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
         }
         val candRow = LinearLayout(service).apply {
@@ -342,24 +366,6 @@ class TypeNeoImeServiceDelegate(
         topBar.addView(badge)
 
         column.addView(topBar)
-
-        // Non-shrinking floating temporary syllable strip (renders above keys without shifting key centers)
-        val tempSylBar = LinearLayout(service).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8, density), dp(4, density), dp(8, density), dp(4, density))
-            setBackgroundColor(if (prefs.darkMode) 0xEE1B1F27.toInt() else 0xEEFFFFFF.toInt())
-            visibility = View.GONE
-        }
-
-        // Floating pinyin strip container
-        val pyStrip = LinearLayout(service).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8, density), dp(2, density), dp(8, density), dp(2, density))
-            setBackgroundColor(if (prefs.darkMode) 0xEE1D212A.toInt() else 0xEEF4F6F8.toInt())
-            visibility = View.GONE
-        }
 
         // Canvas-drawn dual-mode keyboard
         val kbd = KeyboardCanvasView(service).apply {
@@ -395,27 +401,12 @@ class TypeNeoImeServiceDelegate(
         val panelHost = FrameLayout(service).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                KeyboardCanvasView.keyAreaHeightPx(prefs.heightTier, density),
             )
             visibility = View.GONE
         }
         column.addView(panelHost)
         root.addView(column)
-
-        // Outer floating pinyin & temp syllable stack positioned at TopBar edge
-        val floatStack = LinearLayout(service).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP,
-            ).apply {
-                topMargin = dp(KeyboardCanvasView.HAIRLINE_HEIGHT_DP, density)
-            }
-        }
-        floatStack.addView(pyStrip)
-        floatStack.addView(tempSylBar)
-        root.addView(floatStack)
 
         // Outer floating swipe-up preview bubble (zero clipping above Row 1!)
         val bubble = TextView(service).apply {
@@ -476,6 +467,7 @@ class TypeNeoImeServiceDelegate(
         keyboardView = kbd
         subPanelContainer = panelHost
         voiceOverlayView = voiceOverlay
+        renderTopBarState(topBarMachine.uiState.value)
 
         return root
     }
@@ -518,6 +510,7 @@ class TypeNeoImeServiceDelegate(
 
         topBarMachine.onBoxSwitched()
         topBarMachine.attachSession(InputTarget.HOST_EDITOR, managed.sessionId, managed.session, policy)
+        renderTopBarState(topBarMachine.uiState.value)
 
         suffixSuggester.onCommitBoundary()
 
@@ -568,6 +561,9 @@ class TypeNeoImeServiceDelegate(
     }
 
     fun onComputeInsets(outInsets: InputMethodService.Insets) {
+        if (voiceOverlayView?.isOverlayOpen != true) {
+            return
+        }
         val root = rootFrame ?: return
         val kbdH = keyboardView?.height?.takeIf { it > 0 }
             ?: dp(prefStore.prefs.value.heightTier.totalHeightDp, service.resources.displayMetrics.density)
@@ -575,7 +571,7 @@ class TypeNeoImeServiceDelegate(
             windowWidth = root.width,
             windowHeight = root.height,
             keyboardHeight = kbdH,
-            overlayOpen = voiceOverlayView?.isOverlayOpen == true,
+            overlayOpen = true,
         )
         VoiceInsetsHelper.applyTo(outInsets, state)
     }
@@ -819,6 +815,13 @@ class TypeNeoImeServiceDelegate(
             keyFontScale = prefs.keyFontScale
             allowVoice = policy.allowVoice
         }
+        subPanelContainer?.let { host ->
+            val targetH = KeyboardCanvasView.keyAreaHeightPx(prefs.heightTier, service.resources.displayMetrics.density)
+            if (host.layoutParams?.height != targetH) {
+                host.layoutParams = host.layoutParams?.apply { height = targetH }
+                    ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, targetH)
+            }
+        }
         voiceOverlayView?.syncLanguages(prefs)
     }
 
@@ -940,8 +943,20 @@ class TypeNeoImeServiceDelegate(
         }
 
         activeSubPanel = panelId
+        val targetH = KeyboardCanvasView.keyAreaHeightPx(
+            prefStore.prefs.value.heightTier,
+            service.resources.displayMetrics.density,
+        )
+        host.layoutParams = host.layoutParams?.apply { height = targetH }
+            ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, targetH)
         host.removeAllViews()
-        host.addView(view)
+        host.addView(
+            view,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
         host.visibility = View.VISIBLE
         keyboardView?.visibility = if (panelId == SubPanelId.ASK_AI) View.VISIBLE else View.GONE
     }
@@ -952,8 +967,20 @@ class TypeNeoImeServiceDelegate(
         val ctrl = BigBangSelectionController(target, sourceText)
         val view = BigBangPanelView(service, ctrl, editorGuard, clipboardStore, systemClipboard, subPanelHost, tokens)
         activeSubPanel = SubPanelId.BIG_BANG
+        val targetH = KeyboardCanvasView.keyAreaHeightPx(
+            prefStore.prefs.value.heightTier,
+            service.resources.displayMetrics.density,
+        )
+        host.layoutParams = host.layoutParams?.apply { height = targetH }
+            ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, targetH)
         host.removeAllViews()
-        host.addView(view)
+        host.addView(
+            view,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
         host.visibility = View.VISIBLE
         keyboardView?.visibility = View.GONE
         topBarMachine.openSubPanelHeader(SubPanelId.BIG_BANG, panelLabel(SubPanelId.BIG_BANG))
@@ -1017,20 +1044,46 @@ class TypeNeoImeServiceDelegate(
                 val title = TextView(service).apply {
                     text = state.subPanelTitle ?: ""
                     textSize = 13.5f
-                    setTextColor(0xFF1A1D22.toInt())
+                    setTextColor(if (prefStore.prefs.value.darkMode) 0xFFECEFF4.toInt() else 0xFF1A1D22.toInt())
                     setPadding(dp(8, density), 0, dp(8, density), 0)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val backBtn = TextView(service).apply {
+                    text = "返回"
+                    textSize = 12.5f
+                    setTextColor(0xFF2B7BF4.toInt())
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12, density), dp(4, density), dp(12, density), dp(4, density))
+                    setOnClickListener { subPanelHost.closeToActiveKeyboard() }
                 }
                 candRow.addView(title)
+                candRow.addView(backBtn)
             }
 
             TopBarMode.IDLE -> {
-                val hint = TextView(service).apply {
-                    text = state.statusHint ?: "TypeNeo"
-                    textSize = 13f
-                    setTextColor(0xFF88909C.toInt())
-                    setPadding(dp(8, density), 0, dp(8, density), 0)
+                val isDark = prefStore.prefs.value.darkMode
+                val iconColor = if (isDark) 0xFFECEFF4.toInt() else 0xFF1A1D22.toInt()
+                val toolbarIds = prefStore.prefs.value.toolbarItemIds
+                for (id in toolbarIds) {
+                    val (label, action) = idleToolbarItemSpec(id)
+                    val btn = TextView(service).apply {
+                        text = label
+                        textSize = 16f
+                        gravity = Gravity.CENTER
+                        setTextColor(iconColor)
+                        contentDescription = id
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                        isEnabled = when (id) {
+                            "rewrite" -> currentPolicy.allowRewrite
+                            "ask" -> currentPolicy.allowAskAi
+                            "clip" -> currentPolicy.allowClipAutoPresent
+                            else -> true
+                        }
+                        alpha = if (isEnabled) 0.9f else 0.25f
+                        setOnClickListener { action() }
+                    }
+                    candRow.addView(btn)
                 }
-                candRow.addView(hint)
             }
         }
 
@@ -1108,5 +1161,46 @@ class TypeNeoImeServiceDelegate(
         SubPanelId.KEYBOARD -> ""
     }
 
+    private fun openToolPanel(panelId: SubPanelId) {
+        topBarMachine.openSubPanelHeader(panelId, panelLabel(panelId))
+        subPanelHost.openPanel(panelId, preserveTarget = true)
+    }
+
+    private fun idleToolbarItemSpec(id: String): Pair<String, () -> Unit> = when (id) {
+        "menu" -> "⊞" to { openToolPanel(SubPanelId.QUICK_MENU) }
+        "emoji" -> "☺" to { openToolPanel(SubPanelId.EMOJI) }
+        "cursor" -> "✛" to { openToolPanel(SubPanelId.CURSOR_EDIT) }
+        "clip" -> "剪" to { openToolPanel(SubPanelId.CLIPBOARD) }
+        "rewrite" -> "✨" to { openToolPanel(SubPanelId.REWRITE) }
+        "ask" -> "✦" to { openToolPanel(SubPanelId.ASK_AI) }
+        "hide" -> "⌄" to { service.requestHideSelf(0) }
+        else -> id.take(1) to { Unit }
+    }
+
     private fun dp(value: Int, density: Float): Int = (value * density).roundToInt()
+}
+
+private fun createDefaultRustEngineBridge(service: InputMethodService): ImeCoreEngineBridge {
+    System.setProperty("uniffi.component.rust_ime_core.libraryOverride", "rust_ime_core")
+    val assetFiles = listOf("asset_manifest.json", "core.tndat1", "lm.tngm1", "en_whitelist.tnenw1")
+    val coreDir = File(service.filesDir, "core_assets").apply { mkdirs() }
+    val dataDir = File(service.filesDir, "typeneo_data").apply { mkdirs() }
+
+    for (name in assetFiles) {
+        val outFile = File(coreDir, name)
+        val assetBytes = service.assets.open("core_assets/$name").use { it.readBytes() }
+        if (!outFile.isFile || outFile.length() != assetBytes.size.toLong()) {
+            outFile.writeBytes(assetBytes)
+        }
+    }
+
+    val manifestFile = File(coreDir, "asset_manifest.json")
+    val activeRestore = File(dataDir, "active_restore.json").takeIf { it.isFile }?.absolutePath
+    val core = uniffi.rust_ime_core.TypeNeoCore(
+        dataDir = dataDir.absolutePath,
+        coreManifestPath = manifestFile.absolutePath,
+        activeRestoreJsonPath = activeRestore,
+    )
+    Log.i("TypeNeo", "Loaded Rust TypeNeoCore from ${manifestFile.absolutePath}")
+    return UniffiImeCoreEngineBridge(core)
 }
