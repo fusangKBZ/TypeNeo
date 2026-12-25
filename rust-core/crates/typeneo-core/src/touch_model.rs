@@ -331,6 +331,116 @@ impl TouchModel {
         self.params.clear();
         self.staged.clear();
     }
+
+    pub fn has_calibration(&self) -> bool {
+        !self.params.is_empty()
+    }
+
+    /// Exports calibrated 2D Gaussian offsets as versioned JSON for optional `.tnbak` TLV `0x03`.
+    pub fn to_calibration_json(&self) -> Result<String, String> {
+        let mut buckets: Vec<serde_json::Value> = Vec::with_capacity(self.params.len());
+        for (k, p) in &self.params {
+            let layout = match k.scene.layout_id {
+                LayoutId::Standard14 => "Standard14",
+                LayoutId::LowConflict14 => "LowConflict14",
+            };
+            let hand = match k.scene.hand_mode {
+                HandMode::Standard => "Standard",
+                HandMode::LeftHand => "LeftHand",
+                HandMode::RightHand => "RightHand",
+            };
+            buckets.push(serde_json::json!({
+                "layout_id": layout,
+                "hand_mode": hand,
+                "keyboard_width_px": k.scene.keyboard_width_px,
+                "key_id": k.key_id,
+                "ch": k.ch.to_string(),
+                "mu_x": p.mu_x,
+                "mu_y": p.mu_y,
+                "sigma_x": p.sigma_x,
+                "sigma_y": p.sigma_y,
+                "sample_count": p.sample_count,
+            }));
+        }
+        serde_json::to_string(&serde_json::json!({
+            "schema_version": 1,
+            "buckets": buckets,
+        }))
+        .map_err(|e| format!("serialize touch calib: {e}"))
+    }
+
+    /// Imports calibrated 2D Gaussian offsets from JSON (`overwrite == true` clears existing first).
+    pub fn import_calibration_json(&mut self, json: &str, overwrite: bool) -> Result<(), String> {
+        let val: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("invalid touch calib JSON: {e}"))?;
+        if val.get("schema_version").and_then(|v| v.as_u64()) != Some(1) {
+            return Err("unsupported touch calib schema_version".into());
+        }
+        let buckets = val
+            .get("buckets")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "missing buckets array".to_string())?;
+        if overwrite {
+            self.params.clear();
+        }
+        for b in buckets {
+            let layout_id = match b.get("layout_id").and_then(|v| v.as_str()) {
+                Some("Standard14") => LayoutId::Standard14,
+                Some("LowConflict14") => LayoutId::LowConflict14,
+                _ => continue,
+            };
+            let hand_mode = match b.get("hand_mode").and_then(|v| v.as_str()) {
+                Some("Standard") => HandMode::Standard,
+                Some("LeftHand") => HandMode::LeftHand,
+                Some("RightHand") => HandMode::RightHand,
+                _ => continue,
+            };
+            let Some(width) = b.get("keyboard_width_px").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let Some(key_id) = b.get("key_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(ch_s) = b.get("ch").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(ch) = ch_s.chars().next() else {
+                continue;
+            };
+            let (Some(mu_x), Some(mu_y), Some(sigma_x), Some(sigma_y), Some(sample_count)) = (
+                b.get("mu_x").and_then(|v| v.as_f64()),
+                b.get("mu_y").and_then(|v| v.as_f64()),
+                b.get("sigma_x").and_then(|v| v.as_f64()),
+                b.get("sigma_y").and_then(|v| v.as_f64()),
+                b.get("sample_count").and_then(|v| v.as_u64()),
+            ) else {
+                continue;
+            };
+            if !mu_x.is_finite() || !mu_y.is_finite() || !sigma_x.is_finite() || !sigma_y.is_finite() {
+                continue;
+            }
+            let scene = TouchSceneKey {
+                layout_id,
+                hand_mode,
+                keyboard_width_px: width as u32,
+            };
+            self.params.insert(
+                KeyCharKey {
+                    scene,
+                    key_id: key_id.to_ascii_uppercase(),
+                    ch: ch.to_ascii_lowercase(),
+                },
+                GaussianParams2D {
+                    mu_x: mu_x.clamp(0.05, 0.95),
+                    mu_y: mu_y.clamp(0.10, 0.90),
+                    sigma_x: sigma_x.clamp(MIN_SIGMA, MAX_SIGMA),
+                    sigma_y: sigma_y.clamp(MIN_SIGMA, MAX_SIGMA),
+                    sample_count,
+                },
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

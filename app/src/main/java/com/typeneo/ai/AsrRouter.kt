@@ -1,0 +1,517 @@
+package com.typeneo.ai
+
+import android.os.ParcelFileDescriptor
+import com.typeneo.contracts.AiScene
+import com.typeneo.contracts.AsrRouterPort
+import com.typeneo.contracts.AsrScopeTag
+import com.typeneo.contracts.AsrSessionHandle
+import com.typeneo.contracts.AsrStreamListener
+import com.typeneo.contracts.AudioCaptureMode
+import com.typeneo.contracts.EffectiveRouteInfo
+import com.typeneo.contracts.PrivacySanitizerPort
+import com.typeneo.contracts.RedactionRuleKind
+import com.typeneo.contracts.RouteBinding
+import com.typeneo.contracts.TypeNeoPrefs
+import com.typeneo.contracts.VoicePostAction
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Transport abstraction for starting/finishing/cancelling ASR sessions per resolved [AsrScopeTag].
+ */
+interface AsrSessionTransport {
+    fun openOfflineSession(
+        voiceTxnId: Long,
+        captureId: Long,
+        readPipeFd: ParcelFileDescriptor?,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    )
+
+    fun openCloudSession(
+        providerId: String,
+        voiceTxnId: Long,
+        captureId: Long,
+        readPipeFd: ParcelFileDescriptor?,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    )
+
+    fun openSystemSession(
+        voiceTxnId: Long,
+        captureId: Long,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    )
+
+    fun reportDroppedFrames(scope: AsrScopeTag, voiceTxnId: Long, captureId: Long, droppedFramesTotal: Long)
+    fun finishAudio(scope: AsrScopeTag, voiceTxnId: Long, captureId: Long, deadlineMs: Long)
+    fun cancelSession(scope: AsrScopeTag, voiceTxnId: Long, captureId: Long)
+
+    /**
+     * Optional post-release batch fallback execution using already-buffered PCM.
+     * NEVER invoked for [AsrScopeTag.SYSTEM_ASR].
+     */
+    fun submitPostReleaseBatchFallback(
+        targetScope: AsrScopeTag,
+        targetProviderId: String?,
+        voiceTxnId: Long,
+        captureId: Long,
+        bufferedPcm: ByteArray,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    ): Boolean = false
+}
+
+/**
+ * No-op transport fallback when a host has not yet wired `:ai_worker` / Cloud / System bridges.
+ */
+object NoopAsrSessionTransport : AsrSessionTransport {
+    override fun openOfflineSession(
+        voiceTxnId: Long,
+        captureId: Long,
+        readPipeFd: ParcelFileDescriptor?,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    ) {
+        try { readPipeFd?.close() } catch (_: Throwable) {}
+    }
+
+    override fun openCloudSession(
+        providerId: String,
+        voiceTxnId: Long,
+        captureId: Long,
+        readPipeFd: ParcelFileDescriptor?,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    ) {
+        try { readPipeFd?.close() } catch (_: Throwable) {}
+    }
+
+    override fun openSystemSession(
+        voiceTxnId: Long,
+        captureId: Long,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    ) = Unit
+
+    override fun reportDroppedFrames(scope: AsrScopeTag, voiceTxnId: Long, captureId: Long, droppedFramesTotal: Long) = Unit
+    override fun finishAudio(scope: AsrScopeTag, voiceTxnId: Long, captureId: Long, deadlineMs: Long) = Unit
+    override fun cancelSession(scope: AsrScopeTag, voiceTxnId: Long, captureId: Long) = Unit
+}
+
+/**
+ * Contract C-3 [AsrRouterPort] implementation enforcing:
+ * 1. Resolve [EffectiveRouteInfo.actualScope] FIRST, then call `hotwordProvider(actualScope)`.
+ * 2. [AudioCaptureMode.IME_PIPE_PCM] for `OFFLINE_SENSEVOICE` / `CLOUD_ASR`,
+ *    [AudioCaptureMode.SYSTEM_OWNED_MIC] with `pcmSinkPipe = null` for `SYSTEM_ASR`.
+ * 3. NEVER perform live mid-session fallback to [RouteBinding.SystemNativeAsr].
+ *    Post-release batch fallback may only target `OFFLINE_SENSEVOICE` or alternate `CLOUD_ASR`,
+ *    and MUST re-invoke `hotwordProvider(fallbackScope)` so `LOCAL_ONLY` hotwords never leak.
+ * 4. Strict [RouteBinding.OfflineOnly] boundary (never crosses to cloud/system).
+ * 5. [finishAudio] deadline (default 3,000ms) and [runVoicePostProcess] timeout (default 4,000ms).
+ */
+class AsrRouter(
+    private val gateway: ByokGateway,
+    private val aiTextClient: AiTextClient,
+    private val sanitizer: PrivacySanitizerPort = PrivacySanitizer(),
+    private val transport: AsrSessionTransport = NoopAsrSessionTransport,
+    private val prefsProvider: () -> TypeNeoPrefs = { TypeNeoPrefs() },
+    private val offlinePackReadyProvider: () -> Boolean = { false },
+    private val alternateCloudProviderId: (failedProviderId: String?) -> String? = { null },
+    private val pipeFactory: () -> Pair<ParcelFileDescriptor, ParcelFileDescriptor>? = { createAndroidPipe() },
+    private val enabledOptionalRulesProvider: () -> Set<RedactionRuleKind> = { setOf(RedactionRuleKind.EMAIL) },
+    private val bufferedPcmProvider: ((voiceTxnId: Long, captureId: Long) -> ByteArray?)? = null,
+    private val scheduler: ScheduledExecutorService = defaultScheduler(),
+    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) : AsrRouterPort {
+
+    private data class ActiveSession(
+        val voiceTxnId: Long,
+        val captureId: Long,
+        val route: EffectiveRouteInfo,
+        val initialScope: AsrScopeTag,
+        val hotwordProvider: (AsrScopeTag) -> List<String>,
+        val listener: AsrStreamListener,
+        val terminated: AtomicBoolean = AtomicBoolean(false),
+        val audioFinished: AtomicBoolean = AtomicBoolean(false),
+        val fallbackAttempted: AtomicBoolean = AtomicBoolean(false),
+        @Volatile var currentScope: AsrScopeTag = initialScope,
+        @Volatile var lastPartial: String? = null,
+        @Volatile var deadlineFuture: ScheduledFuture<*>? = null,
+    )
+
+    private data class ActivePostProcess(
+        val aiTxnId: Long,
+        val completed: AtomicBoolean = AtomicBoolean(false),
+        @Volatile var timeoutFuture: ScheduledFuture<*>? = null,
+    )
+
+    private val sessions = ConcurrentHashMap<String, ActiveSession>()
+    private val postProcesses = ConcurrentHashMap<Long, ActivePostProcess>()
+    private val postAiTxnSeq = AtomicLong(1_000_000L)
+
+    override fun startSession(
+        sessionId: Long,
+        voiceTxnId: Long,
+        captureId: Long,
+        hotwordProvider: (scope: AsrScopeTag) -> List<String>,
+        listener: AsrStreamListener,
+    ): AsrSessionHandle {
+        // Step 1: Resolve actualScope FIRST.
+        val route = gateway.resolveEffectiveRoute(AiScene.ONLINE_ASR)
+        val actualScope = route.actualScope
+            ?: run {
+                listener.onIncompleteOrFailed(voiceTxnId, captureId, null, route.reason)
+                return AsrSessionHandle(
+                    route = route,
+                    captureMode = AudioCaptureMode.SYSTEM_OWNED_MIC,
+                    pcmSinkPipe = null,
+                    supportsPostReleaseBatchFallback = false,
+                )
+            }
+
+        // Step 2: Pull hotwords filtered strictly for actualScope.
+        val hotwords = hotwordProvider(actualScope)
+
+        // Step 3: Choose AudioCaptureMode based on actualScope.
+        val captureMode = when (actualScope) {
+            AsrScopeTag.SYSTEM_ASR -> AudioCaptureMode.SYSTEM_OWNED_MIC
+            AsrScopeTag.OFFLINE_SENSEVOICE, AsrScopeTag.CLOUD_ASR -> AudioCaptureMode.IME_PIPE_PCM
+        }
+
+        if (!route.isAvailable) {
+            listener.onIncompleteOrFailed(voiceTxnId, captureId, null, route.reason)
+            return AsrSessionHandle(
+                route = route,
+                captureMode = captureMode,
+                pcmSinkPipe = null,
+                supportsPostReleaseBatchFallback = false,
+            )
+        }
+
+        val key = sessionKey(voiceTxnId, captureId)
+        val session = ActiveSession(
+            voiceTxnId = voiceTxnId,
+            captureId = captureId,
+            route = route,
+            initialScope = actualScope,
+            hotwordProvider = hotwordProvider,
+            listener = listener,
+        )
+        sessions[key] = session
+
+        val wrappedListener = object : AsrStreamListener {
+            override fun onPartial(voiceTxnId: Long, captureId: Long, text: String) {
+                if (session.terminated.get()) return
+                session.lastPartial = text
+                listener.onPartial(voiceTxnId, captureId, text)
+            }
+
+            override fun onFinal(
+                voiceTxnId: Long,
+                captureId: Long,
+                finalText: String,
+                readyMonotonicMs: Long,
+            ) {
+                if (!session.terminated.compareAndSet(false, true)) return
+                session.deadlineFuture?.cancel(false)
+                sessions.remove(key, session)
+                listener.onFinal(voiceTxnId, captureId, finalText, readyMonotonicMs)
+            }
+
+            override fun onIncompleteOrFailed(
+                voiceTxnId: Long,
+                captureId: Long,
+                lastPartial: String?,
+                reason: String,
+            ) {
+                if (session.terminated.get()) return
+                if (lastPartial != null) session.lastPartial = lastPartial
+                // Post-release batch fallback ONLY (never live mid-session, never to SYSTEM_ASR).
+                if (tryPostReleaseBatchFallback(session)) {
+                    return
+                }
+                if (!session.terminated.compareAndSet(false, true)) return
+                session.deadlineFuture?.cancel(false)
+                sessions.remove(key, session)
+                listener.onIncompleteOrFailed(voiceTxnId, captureId, session.lastPartial, reason)
+            }
+        }
+
+        val writePipe: ParcelFileDescriptor? = if (captureMode == AudioCaptureMode.IME_PIPE_PCM) {
+            val pair = pipeFactory()
+            val readPipe = pair?.first
+            val sinkPipe = pair?.second
+            when (actualScope) {
+                AsrScopeTag.OFFLINE_SENSEVOICE -> {
+                    transport.openOfflineSession(voiceTxnId, captureId, readPipe, hotwords, wrappedListener)
+                }
+                AsrScopeTag.CLOUD_ASR -> {
+                    val providerId = (route.selected as? RouteBinding.Provider)?.providerId.orEmpty()
+                    transport.openCloudSession(providerId, voiceTxnId, captureId, readPipe, hotwords, wrappedListener)
+                }
+                AsrScopeTag.SYSTEM_ASR -> Unit // unreachable
+            }
+            sinkPipe
+        } else {
+            transport.openSystemSession(voiceTxnId, captureId, hotwords, wrappedListener)
+            null
+        }
+
+        return AsrSessionHandle(
+            route = route,
+            captureMode = captureMode,
+            pcmSinkPipe = writePipe,
+            supportsPostReleaseBatchFallback = captureMode == AudioCaptureMode.IME_PIPE_PCM,
+        )
+    }
+
+    override fun reportDroppedFrames(voiceTxnId: Long, captureId: Long, droppedFramesTotal: Long) {
+        val session = sessions[sessionKey(voiceTxnId, captureId)] ?: return
+        if (session.terminated.get()) return
+        transport.reportDroppedFrames(session.currentScope, voiceTxnId, captureId, droppedFramesTotal)
+    }
+
+    override fun finishAudio(voiceTxnId: Long, captureId: Long, deadlineMs: Long) {
+        val session = sessions[sessionKey(voiceTxnId, captureId)] ?: return
+        if (session.terminated.get()) return
+        session.audioFinished.set(true)
+        transport.finishAudio(session.currentScope, voiceTxnId, captureId, deadlineMs)
+
+        session.deadlineFuture?.cancel(false)
+        val safeDeadline = deadlineMs.coerceAtLeast(1L)
+        session.deadlineFuture = scheduler.schedule(
+            {
+                if (session.terminated.get()) return@schedule
+                if (tryPostReleaseBatchFallback(session)) return@schedule
+                if (session.terminated.compareAndSet(false, true)) {
+                    sessions.remove(sessionKey(voiceTxnId, captureId), session)
+                    session.listener.onIncompleteOrFailed(
+                        voiceTxnId,
+                        captureId,
+                        session.lastPartial,
+                        "FINISH_AUDIO_TIMEOUT",
+                    )
+                }
+            },
+            safeDeadline,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    override fun cancelSession(voiceTxnId: Long, captureId: Long) {
+        val key = sessionKey(voiceTxnId, captureId)
+        val session = sessions.remove(key) ?: return
+        if (!session.terminated.compareAndSet(false, true)) return
+        session.deadlineFuture?.cancel(false)
+        transport.cancelSession(session.currentScope, voiceTxnId, captureId)
+    }
+
+    private fun tryPostReleaseBatchFallback(session: ActiveSession): Boolean {
+        // Strict rule 1: NEVER live mid-session fallback; ONLY after finishAudio().
+        if (!session.audioFinished.get()) return false
+        // Strict rule 2: Only one fallback attempt per session.
+        if (!session.fallbackAttempted.compareAndSet(false, true)) return false
+        // Strict rule 3: Respect OfflineOnly — NEVER silently cross over to cloud or system.
+        if (session.route.selected == RouteBinding.OfflineOnly) return false
+        // Strict rule 4: SystemNativeAsr never triggers PCM batch fallback.
+        if (session.currentScope == AsrScopeTag.SYSTEM_ASR) return false
+        // Strict rule 5: Must have independent autoFallbackOn enabled.
+        if (!prefsProvider().autoFallbackOn) return false
+
+        val pcm = bufferedPcmProvider?.invoke(session.voiceTxnId, session.captureId)
+        if (pcm == null || pcm.isEmpty()) return false
+
+        val fallbackTarget: Pair<AsrScopeTag, String?> = when (session.currentScope) {
+            AsrScopeTag.CLOUD_ASR -> {
+                val failedId = (session.route.selected as? RouteBinding.Provider)?.providerId
+                if (offlinePackReadyProvider()) {
+                    AsrScopeTag.OFFLINE_SENSEVOICE to null
+                } else {
+                    val altId = alternateCloudProviderId(failedId) ?: return false
+                    AsrScopeTag.CLOUD_ASR to altId
+                }
+            }
+            AsrScopeTag.OFFLINE_SENSEVOICE -> {
+                // Only reaches here when selected was NOT OfflineOnly (e.g. Provider auto-fell back to Offline)
+                val altId = alternateCloudProviderId(null) ?: return false
+                AsrScopeTag.CLOUD_ASR to altId
+            }
+            AsrScopeTag.SYSTEM_ASR -> return false
+        }
+
+        val (targetScope, targetProviderId) = fallbackTarget
+        // Strict rule 6: ALWAYS re-invoke hotwordProvider(targetScope) so LOCAL_ONLY hotwords never leak.
+        val filteredHotwords = session.hotwordProvider(targetScope)
+        session.currentScope = targetScope
+
+        val key = sessionKey(session.voiceTxnId, session.captureId)
+        val fallbackListener = object : AsrStreamListener {
+            override fun onPartial(voiceTxnId: Long, captureId: Long, text: String) {
+                if (session.terminated.get()) return
+                session.lastPartial = text
+                session.listener.onPartial(voiceTxnId, captureId, text)
+            }
+
+            override fun onFinal(
+                voiceTxnId: Long,
+                captureId: Long,
+                finalText: String,
+                readyMonotonicMs: Long,
+            ) {
+                if (!session.terminated.compareAndSet(false, true)) return
+                session.deadlineFuture?.cancel(false)
+                sessions.remove(key, session)
+                session.listener.onFinal(voiceTxnId, captureId, finalText, readyMonotonicMs)
+            }
+
+            override fun onIncompleteOrFailed(
+                voiceTxnId: Long,
+                captureId: Long,
+                lastPartial: String?,
+                reason: String,
+            ) {
+                if (!session.terminated.compareAndSet(false, true)) return
+                session.deadlineFuture?.cancel(false)
+                sessions.remove(key, session)
+                session.listener.onIncompleteOrFailed(
+                    voiceTxnId,
+                    captureId,
+                    lastPartial ?: session.lastPartial,
+                    reason,
+                )
+            }
+        }
+
+        return transport.submitPostReleaseBatchFallback(
+            targetScope = targetScope,
+            targetProviderId = targetProviderId,
+            voiceTxnId = session.voiceTxnId,
+            captureId = session.captureId,
+            bufferedPcm = pcm,
+            hotwords = filteredHotwords,
+            listener = fallbackListener,
+        )
+    }
+
+    override fun runVoicePostProcess(
+        sessionId: Long,
+        voiceTxnId: Long,
+        action: VoicePostAction,
+        targetLangCode: String?,
+        finalAsrText: String,
+        timeoutMs: Long,
+        onSuccess: (voiceTxnId: Long, finalText: String, usedRouteLabel: String) -> Unit,
+        onTimeoutOrFail: (voiceTxnId: Long, reason: String) -> Unit,
+    ) {
+        if (action == VoicePostAction.DIRECT_RAW) {
+            onSuccess(voiceTxnId, finalAsrText, "direct-raw")
+            return
+        }
+
+        val route = gateway.resolveEffectiveRoute(AiScene.VOICE_POST_PROCESS)
+        if (!route.isAvailable) {
+            onTimeoutOrFail(voiceTxnId, route.reason)
+            return
+        }
+
+        val aiTxnId = postAiTxnSeq.incrementAndGet()
+        val entry = ActivePostProcess(aiTxnId = aiTxnId)
+        postProcesses[voiceTxnId] = entry
+
+        val sanitized = sanitizer.sanitize(finalAsrText, enabledOptionalRulesProvider())
+        val systemPrompt = when (action) {
+            VoicePostAction.DIRECT_RAW -> ""
+            VoicePostAction.POLISH ->
+                "请对语音转写文本做轻度顺句和标点修正，保持原意，保留所有脱敏占位符不变，仅输出结果。"
+            VoicePostAction.TRANSLATE_LEFT, VoicePostAction.TRANSLATE_RIGHT ->
+                "请将以下文本准确翻译为 ${targetLangCode ?: "EN"}，保留所有脱敏占位符不变，仅输出译文。"
+            VoicePostAction.ASK_AI ->
+                "请简洁回答以下语音提问，保留所有脱敏占位符不变。"
+        }
+
+        val safeTimeout = timeoutMs.coerceAtLeast(1L)
+        entry.timeoutFuture = scheduler.schedule(
+            {
+                if (entry.completed.compareAndSet(false, true)) {
+                    postProcesses.remove(voiceTxnId, entry)
+                    aiTextClient.cancelRequest(aiTxnId)
+                    onTimeoutOrFail(voiceTxnId, "POST_PROCESS_TIMEOUT")
+                }
+            },
+            safeTimeout,
+            TimeUnit.MILLISECONDS,
+        )
+
+        aiTextClient.streamForScene(
+            scene = AiScene.VOICE_POST_PROCESS,
+            txnId = aiTxnId,
+            systemPrompt = systemPrompt,
+            userText = sanitized.sanitizedText,
+            historyPairs = emptyList(),
+            onDelta = { _, _ -> Unit },
+            onComplete = { _, fullSanitized ->
+                if (entry.completed.compareAndSet(false, true)) {
+                    entry.timeoutFuture?.cancel(false)
+                    postProcesses.remove(voiceTxnId, entry)
+                    val restored = sanitizer.restore(fullSanitized, sanitized.redactions)
+                    onSuccess(voiceTxnId, restored, route.actualLabel)
+                }
+            },
+            onError = { _, errorKind, msg ->
+                if (entry.completed.compareAndSet(false, true)) {
+                    entry.timeoutFuture?.cancel(false)
+                    postProcesses.remove(voiceTxnId, entry)
+                    onTimeoutOrFail(voiceTxnId, "$errorKind: $msg")
+                }
+            },
+        )
+    }
+
+    override fun cancelVoicePostProcess(voiceTxnId: Long) {
+        val entry = postProcesses.remove(voiceTxnId) ?: return
+        if (entry.completed.compareAndSet(false, true)) {
+            entry.timeoutFuture?.cancel(false)
+            aiTextClient.cancelRequest(entry.aiTxnId)
+        }
+    }
+
+    fun shutdown() {
+        sessions.keys.toList().forEach { key ->
+            val session = sessions.remove(key) ?: return@forEach
+            if (session.terminated.compareAndSet(false, true)) {
+                session.deadlineFuture?.cancel(false)
+                transport.cancelSession(session.currentScope, session.voiceTxnId, session.captureId)
+            }
+        }
+        postProcesses.keys.toList().forEach { cancelVoicePostProcess(it) }
+        scheduler.shutdownNow()
+    }
+
+    private fun sessionKey(voiceTxnId: Long, captureId: Long): String = "$voiceTxnId:$captureId"
+
+    companion object {
+        const val DEFAULT_FINISH_AUDIO_DEADLINE_MS: Long = 3_000L
+        const val DEFAULT_POST_PROCESS_TIMEOUT_MS: Long = 4_000L
+
+        private fun createAndroidPipe(): Pair<ParcelFileDescriptor, ParcelFileDescriptor>? {
+            return try {
+                val fds = ParcelFileDescriptor.createPipe()
+                if (fds != null && fds.size == 2) fds[0] to fds[1] else null
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun defaultScheduler(): ScheduledExecutorService =
+            Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "typeneo-asr-router-timer").apply { isDaemon = true }
+            }
+    }
+}

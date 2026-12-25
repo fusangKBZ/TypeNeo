@@ -1,23 +1,29 @@
 //! C-1 domain types and Wave 0 golden-fixture skeleton engine for `TypeNeoCore`.
 
+use crate::backup_crypto::{
+    atomic_write_file, open_tnbak, restore_mode_label, seal_tnbak, staging_file_path, KdfParams,
+    StagedRestoreFile,
+};
 use crate::binary_format::{
-    decode_tnbak_tlv, encode_tnbak_tlv, hash_ngram_key, CommonHeader, TnbakPrefix, TndatWordEntry,
-    TnenwEntry, TnenwFile, TngmFile, TngmNgramRecord, TngmQuantMode, TngmUnigram,
-    FORMAT_VERSION_V1, MAGIC_TNGM1, TNGM1_HEADER_SIZE, TLV_PHRASES_JSON, TLV_RUST_PERSONAL_DB,
+    hash_ngram_key, CommonHeader, TndatWordEntry, TnenwEntry, TnenwFile, TngmFile,
+    TngmNgramRecord, TngmQuantMode, TngmUnigram, FORMAT_VERSION_V1, MAGIC_TNGM1,
+    TNGM1_HEADER_SIZE,
 };
-use crate::decoder::{
-    apply_rerank_scores, decode_beam, PersonalLookup, ScoreBreakdown, ScoringWeights,
-};
+use crate::decoder::{apply_rerank_scores, decode_beam, ScoreBreakdown, ScoringWeights};
+use crate::dict_importer::{import_dict_to_tnshd, ImportCancellationToken, ImportLimits};
+use crate::neural_rerank::{RerankBackend, RerankRequest, RerankScheduler};
 use crate::overlay_trie::{CoreDict, OverlayShard, OverlayTrie};
+use crate::personal_stats::RollbackQueue;
 use crate::tngm_lm::TngmLm;
 use crate::touch_model::{StagedTouchSample, TouchModel, TouchSceneKey};
+use crate::user_dict::UserDict;
 use crate::xiaohe_table::{
     display_pinyin, enumerate_valid_syllables_for_key_pair, xiaohe_table_sha256, LayoutId,
     XiaoheTable,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -618,76 +624,27 @@ fn load_assets_from_manifest(
 
 // ==================== Core State & Snapshots ====================
 
-#[derive(Debug, Clone)]
-struct LearningState {
-    unigrams: BTreeMap<String, UserEntryItem>,
-    bigrams: BTreeMap<String, UserEntryItem>,
-    staging: BTreeMap<String, UserEntryItem>,
-    penalties: BTreeMap<String, u32>,
-    rust_gen: u64,
-}
-
-impl Default for LearningState {
-    fn default() -> Self {
-        Self {
-            unigrams: BTreeMap::new(),
-            bigrams: BTreeMap::new(),
-            staging: BTreeMap::new(),
-            penalties: BTreeMap::new(),
-            rust_gen: 1,
-        }
-    }
-}
-
-impl PersonalLookup for LearningState {
-    fn unigram_freq(&self, word: &str) -> f64 {
-        self.unigrams.get(word).map(|e| e.freq as f64).unwrap_or(0.0)
-    }
-
-    fn bigram_freq(&self, prev: &str, curr: &str) -> f64 {
-        let key = format!("{prev}→{curr}");
-        self.bigrams.get(&key).map(|e| e.freq as f64).unwrap_or(0.0)
-    }
-
-    fn penalty_count(&self, word: &str) -> f64 {
-        self.penalties.get(word).copied().unwrap_or(0) as f64
-    }
-
-    fn user_words_for_code(&self, code: &str) -> Vec<(String, f32, u32, u32)> {
-        self.unigrams
-            .values()
-            .filter(|e| e.code == code)
-            .map(|e| (e.key.clone(), 0.0, e.source_flags, e.allowed_flows))
-            .collect()
-    }
-
-    fn has_user_prefix(&self, prefix: &str) -> bool {
-        self.unigrams
-            .values()
-            .any(|e| !e.code.is_empty() && e.code.starts_with(prefix))
-    }
-}
-
 struct CoreState {
-    #[allow(dead_code)]
     data_dir: String,
     shards: BTreeMap<String, ShardInfo>,
-    learning: LearningState,
+    learning: UserDict,
     overlay: OverlayTrie,
     lm: TngmLm,
     scoring_weights: ScoringWeights,
     touch_model: TouchModel,
-    cancelled_imports: HashSet<String>,
-    staged_restores: HashMap<String, (u64, LearningState, String)>,
+    import_cancels: HashMap<String, ImportCancellationToken>,
+    staged_restores: HashMap<String, (u64, PathBuf)>,
     next_gen: u64,
-    rerank_loaded: bool,
+    rerank_scheduler: RerankScheduler,
+    backup_kdf_params: KdfParams,
     active_sessions: u64,
     using_disk_assets: bool,
 }
 
 pub struct ExportSnapshotHandle {
     snapshot_ts_ms: u64,
-    learning_snapshot: LearningState,
+    learning_snapshot: UserDict,
+    touch_calib_json: Option<String>,
     released: Mutex<bool>,
 }
 
@@ -748,7 +705,7 @@ impl TypeNeoCore {
                 (ov, lm, weights, false)
             };
 
-        let mut learning = LearningState::default();
+        let mut learning = UserDict::default();
         let mut next_gen = 2u64;
         if let Some(restore_path) = active_restore_json_path {
             if !restore_path.trim().is_empty() && Path::new(&restore_path).exists() {
@@ -772,10 +729,11 @@ impl TypeNeoCore {
                 lm,
                 scoring_weights,
                 touch_model: TouchModel::new(),
-                cancelled_imports: HashSet::new(),
+                import_cancels: HashMap::new(),
                 staged_restores: HashMap::new(),
                 next_gen,
-                rerank_loaded: false,
+                rerank_scheduler: RerankScheduler::new(),
+                backup_kdf_params: KdfParams::default(),
                 active_sessions: 0,
                 using_disk_assets,
             })),
@@ -800,20 +758,49 @@ impl TypeNeoCore {
 
     /// Directly seeds a user bigram frequency for deterministic scoring tests.
     pub fn add_manual_user_bigram(&self, prev: String, curr: String, freq: u32) {
-        if prev.is_empty() || curr.is_empty() || freq == 0 {
-            return;
-        }
-        let key = format!("{prev}→{curr}");
-        self.state.lock().unwrap().learning.bigrams.insert(
-            key.clone(),
-            UserEntryItem {
-                key,
-                code: String::new(),
-                freq,
-                source_flags: SOURCE_USER,
-                allowed_flows: FLOW_LOCAL_DECODE,
-            },
-        );
+        self.state.lock().unwrap().learning.seed_bigram(&prev, &curr, freq);
+    }
+
+    /// Overrides Argon2id parameters (primarily for fast unit tests; default is spec 65536/3/1).
+    pub fn set_backup_kdf_params(&self, params: KdfParams) -> Result<(), ImeCoreError> {
+        params.validate()?;
+        self.state.lock().unwrap().backup_kdf_params = params;
+        Ok(())
+    }
+
+    /// Installs a custom pluggable rerank backend into the core scheduler.
+    pub fn set_rerank_backend(
+        &self,
+        backend: Arc<dyn RerankBackend>,
+        gamma_neural: f64,
+        latency_guard_ms: f64,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .rerank_scheduler
+            .load_backend(backend, gamma_neural, latency_guard_ms);
+    }
+
+    pub fn is_rerank_loaded(&self) -> bool {
+        self.state.lock().unwrap().rerank_scheduler.is_loaded()
+    }
+
+    pub fn is_rerank_paused_for_latency(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .rerank_scheduler
+            .is_paused_for_latency()
+    }
+
+    /// Applies exponential frequency decay to user unigrams and bigrams.
+    pub fn apply_learning_decay(&self, now_ts_ms: u64, half_life_ms: u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .learning
+            .apply_exponential_decay(now_ts_ms, half_life_ms);
     }
 
     pub fn open_session(
@@ -829,19 +816,22 @@ impl TypeNeoCore {
         }))
     }
 
-    pub fn load_rerank_model(&self, _rerank_manifest_path: String) -> Result<(), ImeCoreError> {
-        self.state.lock().unwrap().rerank_loaded = true;
-        Ok(())
+    pub fn load_rerank_model(&self, rerank_manifest_path: String) -> Result<(), ImeCoreError> {
+        let mut st = self.state.lock().unwrap();
+        st.rerank_scheduler
+            .load_from_manifest_path(Path::new(&rerank_manifest_path))
     }
 
     pub fn unload_rerank_model(&self) {
-        self.state.lock().unwrap().rerank_loaded = false;
+        self.state.lock().unwrap().rerank_scheduler.unload();
     }
 
     pub fn on_memory_pressure(&self, level: u8) {
-        if level >= 2 {
-            self.state.lock().unwrap().rerank_loaded = false;
-        }
+        self.state
+            .lock()
+            .unwrap()
+            .rerank_scheduler
+            .on_memory_pressure(level);
     }
 
     pub fn list_shards(&self) -> Vec<ShardInfo> {
@@ -922,33 +912,55 @@ impl TypeNeoCore {
     pub fn import_dict(
         &self,
         import_id: String,
-        _src_path: String,
-        _format: DictImportFormat,
+        src_path: String,
+        format: DictImportFormat,
         dst_shard_path: String,
         source_flags: u32,
         allowed_flows: u32,
         progress_cb: Option<Box<dyn ImportProgressCallback>>,
     ) -> Result<ShardInfo, ImeCoreError> {
-        {
+        let token = {
             let mut st = self.state.lock().unwrap();
-            if st.cancelled_imports.remove(&import_id) {
+            let tok = st
+                .import_cancels
+                .entry(import_id.clone())
+                .or_insert_with(ImportCancellationToken::new)
+                .clone();
+            if tok.is_cancelled() {
+                st.import_cancels.remove(&import_id);
                 return Err(ImeCoreError::ImportCancelled);
             }
-        }
-        if let Some(cb) = progress_cb {
-            cb.on_progress(1, 1);
-        }
+            tok
+        };
+
+        let cb_ref = progress_cb.as_deref();
+        let res = import_dict_to_tnshd(
+            Path::new(&src_path),
+            format,
+            Path::new(&dst_shard_path),
+            source_flags,
+            allowed_flows,
+            ImportLimits::default(),
+            Some(&token),
+            cb_ref,
+        );
+
         {
             let mut st = self.state.lock().unwrap();
-            if st.cancelled_imports.remove(&import_id) {
-                return Err(ImeCoreError::ImportCancelled);
-            }
+            st.import_cancels.remove(&import_id);
         }
+
+        let _info = res?;
         self.mount_shard(dst_shard_path, source_flags, allowed_flows)
     }
 
     pub fn cancel_dict_import(&self, import_id: String) {
-        self.state.lock().unwrap().cancelled_imports.insert(import_id);
+        let mut st = self.state.lock().unwrap();
+        let tok = st
+            .import_cancels
+            .entry(import_id)
+            .or_insert_with(ImportCancellationToken::new);
+        tok.cancel();
     }
 
     pub fn export_hotwords(&self, engine_scope: AsrEngineScope, limit: u32) -> Vec<String> {
@@ -964,60 +976,40 @@ impl TypeNeoCore {
     }
 
     pub fn list_user_unigrams(&self, offset: u32, limit: u32) -> UserEntryPage {
-        let st = self.state.lock().unwrap();
-        paginate(&st.learning.unigrams, offset, limit)
+        self.state.lock().unwrap().learning.list_unigrams(offset, limit)
     }
 
     pub fn list_user_bigrams(&self, offset: u32, limit: u32) -> UserEntryPage {
-        let st = self.state.lock().unwrap();
-        paginate(&st.learning.bigrams, offset, limit)
+        self.state.lock().unwrap().learning.list_bigrams(offset, limit)
     }
 
     pub fn list_staging_words(&self, offset: u32, limit: u32) -> UserEntryPage {
-        let st = self.state.lock().unwrap();
-        paginate(&st.learning.staging, offset, limit)
+        self.state.lock().unwrap().learning.list_staging(offset, limit)
     }
 
     pub fn add_manual_user_word(&self, word: String, code: Option<String>) -> bool {
-        if word.trim().is_empty() {
-            return false;
-        }
-        let mut st = self.state.lock().unwrap();
-        st.learning.unigrams.insert(
-            word.clone(),
-            UserEntryItem {
-                key: word,
-                code: code.unwrap_or_default(),
-                freq: 1,
-                source_flags: SOURCE_USER,
-                allowed_flows: FLOW_LOCAL_DECODE | FLOW_OFFLINE_ASR_HOTWORD,
-            },
-        );
-        true
+        self.state.lock().unwrap().learning.add_manual_word(word, code)
     }
 
     pub fn delete_user_unigram(&self, word: String) {
-        self.state.lock().unwrap().learning.unigrams.remove(&word);
+        self.state.lock().unwrap().learning.delete_unigram(&word);
     }
 
     pub fn delete_user_bigram(&self, bigram_key: String) {
-        self.state.lock().unwrap().learning.bigrams.remove(&bigram_key);
+        self.state.lock().unwrap().learning.delete_bigram(&bigram_key);
     }
 
     pub fn delete_staging_word(&self, word: String) {
-        self.state.lock().unwrap().learning.staging.remove(&word);
+        self.state.lock().unwrap().learning.delete_staging(&word);
     }
 
     pub fn clear_staging_pool(&self) {
-        self.state.lock().unwrap().learning.staging.clear();
+        self.state.lock().unwrap().learning.clear_staging();
     }
 
     pub fn reset_all_learning(&self) {
         let mut st = self.state.lock().unwrap();
-        st.learning.unigrams.clear();
-        st.learning.bigrams.clear();
-        st.learning.staging.clear();
-        st.learning.penalties.clear();
+        st.learning.clear_all();
         st.touch_model.clear_calibration();
     }
 
@@ -1039,9 +1031,15 @@ impl TypeNeoCore {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let touch_calib_json = if st.touch_model.has_calibration() {
+            st.touch_model.to_calibration_json().ok()
+        } else {
+            None
+        };
         Ok(Arc::new(ExportSnapshotHandle {
             snapshot_ts_ms: ts,
             learning_snapshot: st.learning.clone(),
+            touch_calib_json,
             released: Mutex::new(false),
         }))
     }
@@ -1056,35 +1054,20 @@ impl TypeNeoCore {
         if snapshot.is_released() || passphrase.is_empty() {
             return Err(ImeCoreError::BackupCryptoFailed);
         }
-        // Wave 0 framing placeholder: writes exact TNBAK1 prefix + AAD + TLV checksum.
-        // Real Argon2id + AES-256-GCM sealing is scheduled in Wave 2 (A2-05a).
-        let db_json = serde_json::json!({
-            "rust_gen": snapshot.learning_snapshot.rust_gen,
-            "unigram_count": snapshot.learning_snapshot.unigrams.len(),
-            "bigram_count": snapshot.learning_snapshot.bigrams.len(),
-        })
-        .to_string();
-        let tlv = encode_tnbak_tlv(&[
-            (TLV_RUST_PERSONAL_DB, db_json.as_bytes()),
-            (TLV_PHRASES_JSON, phrases_json.as_bytes()),
-        ]);
-        let prefix = TnbakPrefix {
-            format_version: FORMAT_VERSION_V1,
-            kdf_id: 1,
-            aead_id: 1,
-            argon2_m_kib: 65536,
-            argon2_t_cost: 3,
-            argon2_p_cost: 1,
-            salt: [0u8; 16],
-            nonce: [0u8; 12],
-            aad_json_utf8: format!(
-                r#"{{"schema_version":1,"created_epoch_ms":{},"includes_touch_calib":false}}"#,
-                snapshot.snapshot_ts_ms
-            ),
-        };
-        let mut bytes = prefix.write_header();
-        bytes.extend_from_slice(&tlv);
-        std::fs::write(&dst_path, bytes).map_err(|_| ImeCoreError::IoError)
+        let kdf_params = self.state.lock().unwrap().backup_kdf_params;
+        let db_json = snapshot
+            .learning_snapshot
+            .to_snapshot_json()
+            .map_err(|_| ImeCoreError::BackupFormatInvalid)?;
+        let sealed = seal_tnbak(
+            &passphrase,
+            &db_json,
+            &phrases_json,
+            snapshot.touch_calib_json.as_deref(),
+            snapshot.snapshot_ts_ms,
+            kdf_params,
+        )?;
+        atomic_write_file(Path::new(&dst_path), &sealed)
     }
 
     pub fn prepare_restore_tnbak(
@@ -1092,35 +1075,62 @@ impl TypeNeoCore {
         restore_id: String,
         src_path: String,
         passphrase: String,
-        _mode: RestoreMode,
-        _import_touch_calib: bool,
+        mode: RestoreMode,
+        import_touch_calib: bool,
     ) -> Result<RestoreStageResult, ImeCoreError> {
         if passphrase.is_empty() {
             return Err(ImeCoreError::BackupCryptoFailed);
         }
         let raw = std::fs::read(&src_path).map_err(|_| ImeCoreError::IoError)?;
-        let (_prefix, _aad, body) =
-            TnbakPrefix::parse_and_verify_aad(&raw).map_err(|_| ImeCoreError::BackupFormatInvalid)?;
-        let records = decode_tnbak_tlv(body).map_err(|_| ImeCoreError::BackupFormatInvalid)?;
-        let pending_phrases_json = records
-            .iter()
-            .find(|(t, _)| *t == TLV_PHRASES_JSON)
-            .and_then(|(_, v)| String::from_utf8(v.clone()).ok())
-            .unwrap_or_else(|| "[]".to_string());
+        let decrypted = open_tnbak(&raw, &passphrase)?;
+        let incoming = UserDict::from_snapshot_json(&decrypted.rust_personal_db_json)
+            .map_err(|_| ImeCoreError::BackupFormatInvalid)?;
 
         let mut st = self.state.lock().unwrap();
         let rust_gen = st.next_gen;
-        st.next_gen += 1;
-        let mut staged = st.learning.clone();
-        staged.rust_gen = rust_gen;
+        st.next_gen = st.next_gen.saturating_add(1);
+
+        let mut staged_dict = match mode {
+            RestoreMode::Merge => {
+                let mut merged = st.learning.clone();
+                merged.merge_from(&incoming);
+                merged
+            }
+            RestoreMode::Overwrite => incoming,
+        };
+        staged_dict.rust_gen = rust_gen;
+        let staged_db_json = staged_dict
+            .to_snapshot_json()
+            .map_err(|_| ImeCoreError::RestoreStageFailed)?;
+
+        let staged_file = StagedRestoreFile {
+            restore_id: restore_id.clone(),
+            rust_gen,
+            schema_version: decrypted.schema_version,
+            mode: restore_mode_label(mode).to_string(),
+            import_touch_calib,
+            rust_personal_db_json: staged_db_json,
+            pending_phrases_json: decrypted.phrases_json.clone(),
+            touch_calib_json: if import_touch_calib {
+                decrypted.touch_calib_json
+            } else {
+                None
+            },
+        };
+        let stage_path = staging_file_path(&st.data_dir, &restore_id);
+        let stage_bytes =
+            serde_json::to_vec(&staged_file).map_err(|_| ImeCoreError::RestoreStageFailed)?;
+        atomic_write_file(&stage_path, &stage_bytes)
+            .map_err(|_| ImeCoreError::RestoreStageFailed)?;
+
         st.staged_restores
-            .insert(restore_id.clone(), (rust_gen, staged, pending_phrases_json.clone()));
+            .insert(restore_id.clone(), (rust_gen, stage_path));
 
         Ok(RestoreStageResult {
             restore_id,
             rust_gen,
-            pending_phrases_json,
-            schema_version: 1,
+            pending_phrases_json: decrypted.phrases_json,
+            schema_version: decrypted.schema_version,
         })
     }
 
@@ -1130,30 +1140,38 @@ impl TypeNeoCore {
         rust_gen: u64,
     ) -> Result<(), ImeCoreError> {
         let mut st = self.state.lock().unwrap();
-        let Some((staged_gen, staged_state, _)) = st.staged_restores.remove(&restore_id) else {
+        let Some((staged_gen, stage_path)) = st.staged_restores.remove(&restore_id) else {
             return Err(ImeCoreError::RestoreStageFailed);
         };
         if staged_gen != rust_gen {
+            let _ = std::fs::remove_file(&stage_path);
             return Err(ImeCoreError::RestoreStageFailed);
         }
-        st.learning = staged_state;
+        let raw = std::fs::read(&stage_path).map_err(|_| ImeCoreError::RestoreStageFailed)?;
+        let staged_file: StagedRestoreFile =
+            serde_json::from_slice(&raw).map_err(|_| ImeCoreError::RestoreStageFailed)?;
+        if staged_file.restore_id != restore_id || staged_file.rust_gen != rust_gen {
+            return Err(ImeCoreError::RestoreStageFailed);
+        }
+        let new_dict = UserDict::from_snapshot_json(&staged_file.rust_personal_db_json)
+            .map_err(|_| ImeCoreError::RestoreStageFailed)?;
+        if staged_file.import_touch_calib {
+            if let Some(ref tc_json) = staged_file.touch_calib_json {
+                let overwrite = staged_file.mode == "overwrite";
+                let _ = st.touch_model.import_calibration_json(tc_json, overwrite);
+            }
+        }
+        st.learning = new_dict;
+        let _ = std::fs::remove_file(&stage_path);
         Ok(())
     }
 
     pub fn discard_restore_staging(&self, restore_id: String) {
-        self.state.lock().unwrap().staged_restores.remove(&restore_id);
+        let removed = self.state.lock().unwrap().staged_restores.remove(&restore_id);
+        if let Some((_, stage_path)) = removed {
+            let _ = std::fs::remove_file(stage_path);
+        }
     }
-}
-
-fn paginate(map: &BTreeMap<String, UserEntryItem>, offset: u32, limit: u32) -> UserEntryPage {
-    let total_count = map.len() as u32;
-    let items = map
-        .values()
-        .skip(offset as usize)
-        .take(limit as usize)
-        .cloned()
-        .collect();
-    UserEntryPage { total_count, items }
 }
 
 // ==================== EngineSession ====================
@@ -1163,37 +1181,6 @@ struct SnapshotState {
     keys: Vec<KeyInput>,
     locked_syllables: BTreeMap<u32, String>,
     pinned_chars: BTreeMap<u32, String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SegmentEligibility {
-    Staged,
-    CancelledPositive,
-    RolledBack,
-}
-
-#[derive(Debug, Clone)]
-struct CommittedSeg {
-    seg: WordSeg,
-    eligibility: SegmentEligibility,
-    penalty_applied: bool,
-}
-
-#[derive(Debug, Clone)]
-struct PendingCommitRecord {
-    #[allow(dead_code)]
-    commit_id: u64,
-    #[allow(dead_code)]
-    input_rev: u64,
-    #[allow(dead_code)]
-    batch_id: u64,
-    candidate: CandidateItem,
-    final_result: Option<WriteResult>,
-    range_confidence: RangeConfidence,
-    written_range: Option<Utf16Range>,
-    committed_ts_ms: u64,
-    segments: Vec<CommittedSeg>,
-    learning_flushed: bool,
 }
 
 struct SessionInner {
@@ -1212,8 +1199,7 @@ struct SessionInner {
     recent_batches: Vec<CandidateBatch>,
     recent_breakdowns: HashMap<u64, HashMap<u64, ScoreBreakdown>>,
     snapshots: HashMap<u64, SnapshotState>,
-    commit_plans: HashMap<u64, PendingCommitRecord>,
-    commit_queue: Vec<u64>,
+    rollback: RollbackQueue,
 }
 
 impl SessionInner {
@@ -1234,8 +1220,7 @@ impl SessionInner {
             recent_batches: Vec::new(),
             recent_breakdowns: HashMap::new(),
             snapshots: HashMap::new(),
-            commit_plans: HashMap::new(),
-            commit_queue: Vec::new(),
+            rollback: RollbackQueue::new(),
         }
     }
 
@@ -1331,42 +1316,26 @@ impl SessionInner {
 
     fn flush_matured_locked(
         &mut self,
-        learning: &mut LearningState,
+        learning: &mut UserDict,
         monotonic_ts_ms: u64,
         force_all: bool,
     ) {
-        for &cid in &self.commit_queue {
-            let Some(rec) = self.commit_plans.get_mut(&cid) else {
-                continue;
-            };
-            if rec.learning_flushed || rec.final_result != Some(WriteResult::Committed) {
-                continue;
-            }
-            if !force_all && monotonic_ts_ms.saturating_sub(rec.committed_ts_ms) < ROLLBACK_WINDOW_MS {
-                continue;
-            }
-            rec.learning_flushed = true;
-            if !self.config.allow_learn {
-                continue;
-            }
-            for cs in &rec.segments {
-                if cs.eligibility != SegmentEligibility::Staged {
-                    continue;
-                }
-                let entry = learning
-                    .unigrams
-                    .entry(cs.seg.text.clone())
-                    .or_insert_with(|| UserEntryItem {
-                        key: cs.seg.text.clone(),
-                        code: cs.seg.code.clone(),
-                        freq: 0,
-                        source_flags: cs.seg.source_flags | SOURCE_USER,
-                        allowed_flows: cs.seg.allowed_flows,
-                    });
-                entry.freq += 1;
-                entry.source_flags |= cs.seg.source_flags;
-                entry.allowed_flows &= cs.seg.allowed_flows;
-            }
+        self.rollback
+            .flush_matured(learning, self.config.allow_learn, monotonic_ts_ms, force_all);
+    }
+
+    fn maybe_enqueue_rerank(&self, st: &mut CoreState, batch: &CandidateBatch) {
+        if self.config.allow_neural_rerank
+            && st.rerank_scheduler.is_loaded()
+            && !st.rerank_scheduler.is_paused_for_latency()
+        {
+            st.rerank_scheduler.submit(RerankRequest {
+                target: self.target,
+                session_id: self.session_id,
+                input_rev: batch.input_rev,
+                prev_word: self.prev_word.clone(),
+                first_pass_batch: batch.clone(),
+            });
         }
     }
 }
@@ -1400,23 +1369,13 @@ impl EngineSession {
             s.recent_batches.clear();
             s.recent_breakdowns.clear();
             s.input_rev += 1;
+            st.rerank_scheduler.cancel_target(s.target);
         }
         if learn_tightened || mask_tightened || touch_tightened {
-            let q = s.commit_queue.clone();
-            for cid in q {
-                if let Some(rec) = s.commit_plans.get_mut(&cid) {
-                    if !rec.learning_flushed {
-                        st.touch_model.cancel_commit(cid);
-                        if learn_tightened || mask_tightened {
-                            for cs in &mut rec.segments {
-                                if cs.eligibility == SegmentEligibility::Staged {
-                                    cs.eligibility = SegmentEligibility::CancelledPositive;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            s.rollback.cancel_unflushed_learning(
+                &mut st.touch_model,
+                learn_tightened || mask_tightened,
+            );
         }
     }
 
@@ -1430,11 +1389,13 @@ impl EngineSession {
         _context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
-        let st = self.core_state.lock().unwrap();
+        let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
         s.sync_prev_word(prev_word);
         s.keys.push(key);
-        Ok(s.decode(&st))
+        let batch = s.decode(&st);
+        s.maybe_enqueue_rerank(&mut st, &batch);
+        Ok(batch)
     }
 
     pub fn pop_key(
@@ -1442,14 +1403,16 @@ impl EngineSession {
         _context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
-        let st = self.core_state.lock().unwrap();
+        let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
         s.sync_prev_word(prev_word);
         s.keys.pop();
         let slots = (s.keys.len() / 2) as u32;
         s.locked_syllables.retain(|&slot, _| slot < slots);
         s.pinned_chars.retain(|&slot, _| slot < slots);
-        Ok(s.decode(&st))
+        let batch = s.decode(&st);
+        s.maybe_enqueue_rerank(&mut st, &batch);
+        Ok(batch)
     }
 
     pub fn redecode(
@@ -1457,10 +1420,34 @@ impl EngineSession {
         _context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
-        let st = self.core_state.lock().unwrap();
+        let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
         s.sync_prev_word(prev_word);
-        Ok(s.decode(&st))
+        let batch = s.decode(&st);
+        s.maybe_enqueue_rerank(&mut st, &batch);
+        Ok(batch)
+    }
+
+    /// Executes the latest queued rerank request for this session's target (Last-Wins).
+    pub fn run_pending_rerank(&self) -> Option<CandidateBatch> {
+        let mut st = self.core_state.lock().unwrap();
+        let mut s = self.inner.lock().unwrap();
+        let next_bid = s.next_batch_id;
+        let reranked = st.rerank_scheduler.execute_next(
+            s.target,
+            next_bid,
+            s.rerank_callback.as_deref(),
+        )?;
+        if reranked.input_rev != s.input_rev {
+            return None;
+        }
+        s.next_batch_id += 1;
+        s.recent_batches.push(reranked.clone());
+        while s.recent_batches.len() > 2 {
+            let evicted = s.recent_batches.remove(0);
+            s.recent_breakdowns.remove(&evicted.batch_id);
+        }
+        Some(reranked)
     }
 
     /// Deterministic score-breakdown helper for cross-end `< 1e-5` verification.
@@ -1509,7 +1496,9 @@ impl EngineSession {
     }
 
     pub fn cancel_rerank(&self) {
-        // No async worker active in Wave 1 L1 first-pass.
+        let mut st = self.core_state.lock().unwrap();
+        let s = self.inner.lock().unwrap();
+        st.rerank_scheduler.cancel_target(s.target);
     }
 
     pub fn clear_composing_with_snapshot(&self) -> u64 {
@@ -1718,32 +1707,10 @@ impl EngineSession {
 
         let commit_id = s.next_commit_id;
         s.next_commit_id += 1;
+        let prev_before = s.prev_word.clone();
 
-        let segments = cand
-            .word_segments
-            .iter()
-            .map(|ws| CommittedSeg {
-                seg: ws.clone(),
-                eligibility: SegmentEligibility::Staged,
-                penalty_applied: false,
-            })
-            .collect();
-
-        s.commit_plans.insert(
-            commit_id,
-            PendingCommitRecord {
-                commit_id,
-                input_rev,
-                batch_id,
-                candidate: cand.clone(),
-                final_result: None,
-                range_confidence: RangeConfidence::Unknown,
-                written_range: None,
-                committed_ts_ms: 0,
-                segments,
-                learning_flushed: false,
-            },
-        );
+        s.rollback
+            .insert_pending(commit_id, input_rev, batch_id, cand.clone(), prev_before);
 
         Ok(CommitPlan {
             commit_id,
@@ -1772,8 +1739,8 @@ impl EngineSession {
         let allow_touch_stage = s.config.allow_learn && s.config.allow_touch_calib;
         let keys_snapshot = s.keys.clone();
         let rec = s
-            .commit_plans
-            .get_mut(&commit_id)
+            .rollback
+            .get_mut(commit_id)
             .ok_or(ImeCoreError::BatchNotFound)?;
         // Idempotent: once finalized, ignore duplicate/late calls.
         if rec.final_result.is_some() {
@@ -1826,7 +1793,7 @@ impl EngineSession {
                 st.touch_model
                     .stage_commit_touches(commit_id, scene, monotonic_ts_ms, staged_samples);
             }
-            s.commit_queue.push(commit_id);
+            s.rollback.push_committed(commit_id);
             s.prev_word = Some(committed_text);
             s.shift_constraints_after_consume(consumed);
             s.recent_batches.clear();
@@ -1841,31 +1808,13 @@ impl EngineSession {
         commit_id: u64,
         verified_range: Option<Utf16Range>,
         upgrade_prior_optimistic: bool,
-        monotonic_ts_ms: u64,
+        _monotonic_ts_ms: u64,
     ) {
-        let mut s = self.inner.lock().unwrap();
-        let Some(vr) = verified_range else {
-            if let Some(rec) = s.commit_plans.get_mut(&commit_id) {
-                if rec.range_confidence == RangeConfidence::Optimistic {
-                    rec.range_confidence = RangeConfidence::Unknown;
-                }
-            }
-            return;
-        };
-        if upgrade_prior_optimistic {
-            drop(s);
-            self.reconcile_commit_ranges_up_to(commit_id, Some(vr), monotonic_ts_ms);
-            return;
-        }
-        if let Some(rec) = s.commit_plans.get_mut(&commit_id) {
-            if rec.range_confidence == RangeConfidence::Optimistic {
-                if rec.written_range == Some(vr) {
-                    rec.range_confidence = RangeConfidence::Verified;
-                } else {
-                    rec.range_confidence = RangeConfidence::Unknown;
-                }
-            }
-        }
+        self.inner
+            .lock()
+            .unwrap()
+            .rollback
+            .reconcile_single(commit_id, verified_range, upgrade_prior_optimistic);
     }
 
     pub fn reconcile_commit_ranges_up_to(
@@ -1874,70 +1823,11 @@ impl EngineSession {
         verified_range: Option<Utf16Range>,
         _monotonic_ts_ms: u64,
     ) {
-        let mut s = self.inner.lock().unwrap();
-        let candidates: Vec<u64> = s
-            .commit_queue
-            .iter()
-            .copied()
-            .filter(|&cid| cid <= up_to_commit_id)
-            .collect();
-        let Some(vr) = verified_range else {
-            for cid in candidates {
-                if let Some(rec) = s.commit_plans.get_mut(&cid) {
-                    if rec.range_confidence == RangeConfidence::Optimistic {
-                        rec.range_confidence = RangeConfidence::Unknown;
-                    }
-                }
-            }
-            return;
-        };
-
-        // Walk backwards from the latest commit <= up_to_commit_id.
-        // Upgrade the contiguous Optimistic tail ending at vr.end to Verified.
-        // Stop contiguous upgrading at any non-Optimistic boundary (e.g. already Verified).
-        // Downgrade mismatched or range-less Optimistic commits in the tail to Unknown.
-        let mut expected_end = vr.end;
-        let mut tail_broken = false;
-        let mut upgraded = Vec::new();
-        let mut downgraded = Vec::new();
-
-        for cid in candidates.into_iter().rev() {
-            let Some(rec) = s.commit_plans.get(&cid) else {
-                continue;
-            };
-            if rec.range_confidence != RangeConfidence::Optimistic {
-                // Do not let an earlier Verified/Unknown commit break an already-matched suffix.
-                if !upgraded.is_empty() {
-                    break;
-                }
-                continue;
-            }
-            if tail_broken {
-                downgraded.push(cid);
-                continue;
-            }
-            match rec.written_range {
-                Some(wr) if wr.end == expected_end => {
-                    upgraded.push(cid);
-                    expected_end = wr.start;
-                }
-                _ => {
-                    tail_broken = true;
-                    downgraded.push(cid);
-                }
-            }
-        }
-
-        for cid in upgraded {
-            if let Some(rec) = s.commit_plans.get_mut(&cid) {
-                rec.range_confidence = RangeConfidence::Verified;
-            }
-        }
-        for cid in downgraded {
-            if let Some(rec) = s.commit_plans.get_mut(&cid) {
-                rec.range_confidence = RangeConfidence::Unknown;
-            }
-        }
+        self.inner
+            .lock()
+            .unwrap()
+            .rollback
+            .reconcile_up_to(up_to_commit_id, verified_range);
     }
 
     pub fn on_backspace_progress(
@@ -1947,90 +1837,32 @@ impl EngineSession {
         monotonic_ts_ms: u64,
     ) -> BackspaceOutcome {
         let mut st = self.core_state.lock().unwrap();
+        let st_ref = &mut *st;
         let mut s = self.inner.lock().unwrap();
-        let mut rolled_back_words = 0u32;
-        let mut cancelled_positive_words = 0u32;
-        let mut penalized_any = false;
-
-        let q = s.commit_queue.clone();
-        for cid in q.into_iter().rev() {
-            let Some(rec) = s.commit_plans.get_mut(&cid) else {
-                continue;
-            };
-            if rec.learning_flushed
-                || rec.final_result != Some(WriteResult::Committed)
-                || monotonic_ts_ms.saturating_sub(rec.committed_ts_ms) > ROLLBACK_WINDOW_MS
-            {
-                continue;
-            }
-            if rec.range_confidence == RangeConfidence::Unknown {
-                continue;
-            }
-            for cs in &mut rec.segments {
-                let Some(hr) = cs.seg.host_utf16_range else {
-                    continue;
-                };
-                // Check overlap [start, end)
-                let overlaps = deleted_range.start < hr.end && deleted_range.end > hr.start;
-                if !overlaps {
-                    continue;
-                }
-                if is_contiguous_suffix_from_tail {
-                    if cs.eligibility == SegmentEligibility::Staged {
-                        cancelled_positive_words += 1;
-                        st.touch_model.cancel_commit_segment(cid, cs.seg.seg_idx);
-                    }
-                    if deleted_range.start <= hr.start && cs.eligibility != SegmentEligibility::RolledBack {
-                        cs.eligibility = SegmentEligibility::RolledBack;
-                        st.touch_model.cancel_commit_segment(cid, cs.seg.seg_idx);
-                        rolled_back_words += 1;
-                        if !cs.penalty_applied {
-                            cs.penalty_applied = true;
-                            *st.learning.penalties.entry(cs.seg.text.clone()).or_insert(0) += 1;
-                            penalized_any = true;
-                        }
-                    } else if cs.eligibility == SegmentEligibility::Staged {
-                        cs.eligibility = SegmentEligibility::CancelledPositive;
-                    }
-                } else {
-                    // Non-contiguous (e.g. "小河，" double backspace): cancel positive learning, NO penalty!
-                    if cs.eligibility == SegmentEligibility::Staged {
-                        cs.eligibility = SegmentEligibility::CancelledPositive;
-                        st.touch_model.cancel_commit_segment(cid, cs.seg.seg_idx);
-                        cancelled_positive_words += 1;
-                    }
-                }
-            }
+        let (outcome, restored_prev) = s.rollback.on_backspace_progress(
+            deleted_range,
+            is_contiguous_suffix_from_tail,
+            monotonic_ts_ms,
+            &mut st_ref.learning,
+            &mut st_ref.touch_model,
+        );
+        if let Some(pw) = restored_prev {
+            s.prev_word = pw;
         }
-        BackspaceOutcome {
-            rolled_back_words,
-            cancelled_positive_words,
-            penalized_any,
-        }
+        outcome
     }
 
-    pub fn on_external_edit_or_insert(&self, _affected_range: Utf16Range, _monotonic_ts_ms: u64) {
+    pub fn on_external_edit_or_insert(&self, affected_range: Utf16Range, _monotonic_ts_ms: u64) {
         let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
-        let q = s.commit_queue.clone();
-        for cid in q {
-            if let Some(rec) = s.commit_plans.get_mut(&cid) {
-                st.touch_model.cancel_commit(cid);
-                for cs in &mut rec.segments {
-                    if cs.eligibility == SegmentEligibility::Staged {
-                        cs.eligibility = SegmentEligibility::CancelledPositive;
-                    }
-                }
-            }
-        }
+        s.rollback
+            .on_external_edit_or_insert(affected_range, &mut st.touch_model);
     }
 
     pub fn abort_pending_rollbacks(&self) {
         let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
-        for cid in s.commit_queue.drain(..) {
-            st.touch_model.cancel_commit(cid);
-        }
+        s.rollback.abort_all(&mut st.touch_model);
     }
 
     pub fn flush_matured_learning(&self, monotonic_ts_ms: u64) {
@@ -2047,11 +1879,16 @@ impl EngineSession {
         let allow_touch = s.config.allow_learn && s.config.allow_touch_calib;
         s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
         st.touch_model.flush_matured(monotonic_ts_ms, allow_touch);
+        st.rerank_scheduler.cancel_target(s.target);
         s.keys.clear();
         s.locked_syllables.clear();
         s.pinned_chars.clear();
         s.recent_batches.clear();
         s.recent_breakdowns.clear();
+    }
+
+    pub fn current_prev_word(&self) -> Option<String> {
+        self.inner.lock().unwrap().prev_word.clone()
     }
 
     // Internal inspection helpers for unit tests
@@ -2060,8 +1897,8 @@ impl EngineSession {
         self.inner
             .lock()
             .unwrap()
-            .commit_plans
-            .get(&commit_id)
+            .rollback
+            .get(commit_id)
             .map(|r| r.range_confidence)
     }
 
@@ -2070,8 +1907,8 @@ impl EngineSession {
         self.inner
             .lock()
             .unwrap()
-            .commit_plans
-            .get(&commit_id)
+            .rollback
+            .get(commit_id)
             .and_then(|r| r.final_result)
     }
 }
@@ -2257,6 +2094,12 @@ mod tests {
 
     #[test]
     fn import_cancel_is_keyed_by_import_id() {
+        let dir = unique_temp_dir("import_cancel");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_b = dir.join("b.txt");
+        let dst_b = dir.join("b.tnshd1");
+        std::fs::write(&src_b, "你好\tni hao\t10\n").unwrap();
+
         let core = make_core();
         core.cancel_dict_import("job-a".into());
         assert_eq!(
@@ -2265,8 +2108,18 @@ mod tests {
         );
         // Unrelated job-b proceeds normally.
         assert!(
-            core.import_dict("job-b".into(), "b.txt".into(), DictImportFormat::PlainTxt, "b.tnshd".into(), SOURCE_EXT, FLOW_ALL, None).is_ok()
+            core.import_dict(
+                "job-b".into(),
+                src_b.to_string_lossy().into_owned(),
+                DictImportFormat::PlainTxt,
+                dst_b.to_string_lossy().into_owned(),
+                SOURCE_EXT,
+                FLOW_ALL,
+                None,
+            )
+            .is_ok()
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
