@@ -88,8 +88,10 @@ class AndroidKeyFeedbackDriver(context: Context, soundResId: Int = 0) : KeyFeedb
 
     override fun performClickHaptic() {
         val v = vibrator ?: return
-        if (v.hasVibrator()) {
-            v.vibrate(VibrationEffect.createOneShot(12L, VibrationEffect.DEFAULT_AMPLITUDE))
+        runCatching {
+            if (v.hasVibrator()) {
+                v.vibrate(VibrationEffect.createOneShot(12L, VibrationEffect.DEFAULT_AMPLITUDE))
+            }
         }
     }
 

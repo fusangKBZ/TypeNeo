@@ -60,6 +60,8 @@ data class TopBarUiState(
     val tempSyllableOptions: List<SyllableOption> = emptyList(),
     val candidates: List<CandidateItem> = emptyList(),
     val defaultCandidateId: Long? = null,
+    val activeSyllableSlot: Int? = null,
+    val activeSyllableOptions: List<SyllableOption> = emptyList(),
     val hasOddTailKey: Boolean = false,
     val suffixSuggestion: SuffixSuggestion? = null,
     val showUndoChip: Boolean = false,
@@ -369,6 +371,10 @@ class TopBarStateMachine(
         val st = stateFor(target)
         val session = st.session ?: return
         if (!st.hasKeys) return
+        if (st.spotEditSlot == slot) {
+            closeSpotEdit(target)
+            return
+        }
         st.spotEditSlot = slot
         st.phase = ComposingPhase.SPOT_EDIT
         st.tempSyllableOptions = session.enumerateValidSyllables(slot)
@@ -935,16 +941,36 @@ class TopBarStateMachine(
 
     private fun emitState(overrideSuffix: SuffixSuggestion? = suffixSuggester.currentSuggestion) {
         val st = stateFor(activeTarget)
+        if (!st.hasKeys && activePanel == SubPanelId.CANDIDATE_EXPANDED) {
+            activePanel = SubPanelId.KEYBOARD
+            subPanelTitle = null
+            subPanelTag = null
+        }
         val suffix = if (activeTarget == InputTarget.HOST_EDITOR && !st.hasKeys) overrideSuffix else null
 
         val mode = when {
-            activePanel != SubPanelId.KEYBOARD -> TopBarMode.SUB_PANEL_HEADER
+            activePanel != SubPanelId.KEYBOARD && activePanel != SubPanelId.CANDIDATE_EXPANDED -> TopBarMode.SUB_PANEL_HEADER
             st.hasKeys -> TopBarMode.CANDIDATE
             suffix != null -> TopBarMode.SUFFIX_SUGGEST
             else -> TopBarMode.IDLE
         }
 
         val batch = st.currentBatch
+        val pairCount = batch?.activeDisplayPath?.size ?: 0
+        val activeSlot = if (st.hasKeys) {
+            st.spotEditSlot ?: (pairCount - 1).takeIf { it >= 0 }
+        } else {
+            null
+        }
+        val activeSylOpts = if (st.hasKeys && activeSlot != null) {
+            if (st.spotEditSlot == activeSlot && st.tempSyllableOptions.isNotEmpty()) {
+                st.tempSyllableOptions
+            } else {
+                st.session?.enumerateValidSyllables(activeSlot).orEmpty()
+            }
+        } else {
+            emptyList()
+        }
         _uiState.value = TopBarUiState(
             mode = mode,
             composingPhase = st.phase,
@@ -954,11 +980,15 @@ class TopBarStateMachine(
             subPanelTag = subPanelTag,
             badgeText = buildBadgeText(st.policy),
             pinyinSegments = if (st.hasKeys) buildPinyinSegments(st) else emptyList(),
-            showTempSyllableBar = st.phase == ComposingPhase.SPOT_EDIT && st.tempSyllableOptions.isNotEmpty(),
+            showTempSyllableBar = st.phase == ComposingPhase.SPOT_EDIT &&
+                activePanel != SubPanelId.CANDIDATE_EXPANDED &&
+                st.tempSyllableOptions.isNotEmpty(),
             tempSyllableSlot = st.spotEditSlot,
             tempSyllableOptions = st.tempSyllableOptions,
             candidates = if (st.hasKeys) batch?.items.orEmpty() else emptyList(),
             defaultCandidateId = if (st.hasKeys) batch?.defaultCandidateId?.toLong() else null,
+            activeSyllableSlot = activeSlot,
+            activeSyllableOptions = activeSylOpts,
             hasOddTailKey = st.hasKeys && (batch?.hasOddTailKey == true),
             suffixSuggestion = suffix,
             showUndoChip = st.undoSnapshotId != null && !st.hasKeys,

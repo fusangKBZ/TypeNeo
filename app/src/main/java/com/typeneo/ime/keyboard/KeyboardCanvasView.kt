@@ -3,6 +3,7 @@ package com.typeneo.ime.keyboard
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
@@ -400,9 +401,6 @@ class KeyboardCanvasView @JvmOverloads constructor(
         set(value) {
             if (field != value) {
                 field = value
-                if (sylRailPolicy == SylRailPolicy.EXPAND_ONLY) {
-                    rebuildLayout()
-                }
                 invalidate()
             }
         }
@@ -472,6 +470,14 @@ class KeyboardCanvasView @JvmOverloads constructor(
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val iconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
 
     init {
         isClickable = true
@@ -522,12 +528,9 @@ class KeyboardCanvasView @JvmOverloads constructor(
             else -> 0f
         }
 
-        // Always-reserved syllable rail width guarantees zero key center shift in Chinese mode!
-        showRail = mode == KeyboardMode.ZH_14 && when (sylRailPolicy) {
-            SylRailPolicy.ALWAYS_RESERVED -> true
-            SylRailPolicy.EXPAND_ONLY -> isComposing
-            SylRailPolicy.HIDDEN -> false
-        }
+        // Main keyboard syllable rail ONLY renders in ALWAYS_RESERVED mode (never shifts mid-typing!).
+        // In EXPAND_ONLY mode, the side syllable rail appears only when the user manually expands candidates.
+        showRail = mode == KeyboardMode.ZH_14 && sylRailPolicy == SylRailPolicy.ALWAYS_RESERVED
         val railW = if (showRail) SYL_RAIL_WIDTH_DP * density else 0f
         val railGap = if (showRail) 5f * density else 0f
 
@@ -643,15 +646,18 @@ class KeyboardCanvasView @JvmOverloads constructor(
         layoutRow(3, buildBottomRowSpecs(), gridLeft, gridW, padTop, rowH, enGapX, gapY)
     }
 
-    private fun buildBottomRowSpecs(): List<Triple<KeyKind, Float, Boolean>> = listOf(
-        Triple(KeyKind.Panel("符", SubPanelId.SYMBOLS), 0.85f, true),
-        Triple(KeyKind.Panel("123", SubPanelId.NUMPAD_123), 0.92f, true),
-        Triple(KeyKind.Punct("，"), 0.80f, true),
-        Triple(KeyKind.Space, 2.65f, false),
-        Triple(KeyKind.Punct("。"), 0.80f, true),
-        Triple(KeyKind.LangToggle, 1.02f, true),
-        Triple(KeyKind.Enter, 1.08f, true),
-    )
+    private fun buildBottomRowSpecs(): List<Triple<KeyKind, Float, Boolean>> {
+        val isEn = mode == KeyboardMode.EN_26
+        return listOf(
+            Triple(KeyKind.Panel("符", SubPanelId.SYMBOLS), 0.90f, true),
+            Triple(KeyKind.Panel("123", SubPanelId.NUMPAD_123), 0.95f, true),
+            Triple(KeyKind.Punct(if (isEn) "," else "，"), 0.72f, false),
+            Triple(KeyKind.Space, 2.20f, false),
+            Triple(KeyKind.Punct(if (isEn) "." else "。"), 0.72f, false),
+            Triple(KeyKind.LangToggle, 0.95f, true),
+            Triple(KeyKind.Enter, 1.05f, true),
+        )
+    }
 
     private fun layoutRow(
         row: Int,
@@ -698,23 +704,27 @@ class KeyboardCanvasView @JvmOverloads constructor(
         val textColor = if (isDark) 0xFFF2F4F8.toInt() else 0xFF1A1D22.toInt()
         val subColor = if (isDark) 0xFF7E8796.toInt() else 0xFF88909C.toInt()
         val accent = if (isDark) 0xFF4C94FF.toInt() else 0xFF2B7BF4.toInt()
+        val accentSoft = if (isDark) 0x2E4C94FF else 0x1F2B7BF4
         val shadowColor = if (isDark) 0x73000000 else 0x29000000
 
         bgPaint.color = bgColor
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
-        val cornerR = 6f * density
+        val cornerR = 7f * density
         if (showRail) {
             keyPaint.color = railColor
-            canvas.drawRoundRect(railRect, cornerR, cornerR, keyPaint)
+            canvas.drawRoundRect(railRect, 8f * density, 8f * density, keyPaint)
             if (sylHits.isEmpty()) {
                 subPaint.color = subColor
+                subPaint.alpha = 180
                 subPaint.textSize = 10f * density
-                canvas.drawText("音节", railRect.centerX(), railRect.centerY() + 3f * density, subPaint)
+                canvas.drawText("音节", railRect.centerX(), railRect.centerY() - 3f * density, subPaint)
+                canvas.drawText("预留", railRect.centerX(), railRect.centerY() + 10f * density, subPaint)
+                subPaint.alpha = 255
             } else {
                 for (hit in sylHits) {
                     keyPaint.color = if (hit.option.isLocked) accent else keyNormal
-                    canvas.drawRoundRect(hit.rect, 5f * density, 5f * density, keyPaint)
+                    canvas.drawRoundRect(hit.rect, 6f * density, 6f * density, keyPaint)
                     textPaint.color = if (hit.option.isLocked) 0xFFFFFFFF.toInt() else textColor
                     textPaint.textSize = 11.5f * density
                     canvas.drawText(
@@ -739,8 +749,8 @@ class KeyboardCanvasView @JvmOverloads constructor(
             )
 
             keyPaint.color = when {
-                k.kind is KeyKind.Enter && isComposing -> accent
-                k.kind is KeyKind.Shift && shiftController.state != EnShiftState.LOWER -> accent
+                k.kind is KeyKind.Shift && shiftController.state == EnShiftState.CAPS_LOCK -> accent
+                k.kind is KeyKind.Shift && shiftController.state == EnShiftState.SHIFT_ONCE -> accentSoft
                 pressed && k.isFn -> keyFnPress
                 pressed -> keyPress
                 k.isFn -> keyFn
@@ -768,8 +778,12 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
                 is KeyKind.En26Letter -> {
                     subPaint.color = subColor
-                    subPaint.textSize = 9f * density * keyFontScale
-                    canvas.drawText(kind.swipeUp, cx, rect.top + 10.5f * density, subPaint)
+                    subPaint.alpha = 199
+                    subPaint.textSize = 8.5f * density * keyFontScale
+                    subPaint.textAlign = Paint.Align.RIGHT
+                    canvas.drawText(kind.swipeUp, rect.right - 3.5f * density, rect.top + 10f * density, subPaint)
+                    subPaint.textAlign = Paint.Align.CENTER
+                    subPaint.alpha = 255
 
                     val ch = if (isUpper) kind.ch.uppercase() else kind.ch.lowercase()
                     textPaint.color = textColor
@@ -784,14 +798,18 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 }
 
                 is KeyKind.Shift -> {
-                    textPaint.color = if (shiftController.state != EnShiftState.LOWER) 0xFFFFFFFF.toInt() else textColor
-                    textPaint.textSize = 17f * density * keyFontScale
-                    val glyph = if (shiftController.state == EnShiftState.CAPS_LOCK) "⇪" else "⇧"
-                    canvas.drawText(glyph, cx, cy + 6f * density, textPaint)
-                    if (shiftController.state == EnShiftState.CAPS_LOCK) {
+                    val shiftColor = when (shiftController.state) {
+                        EnShiftState.CAPS_LOCK -> 0xFFFFFFFF.toInt()
+                        EnShiftState.SHIFT_ONCE -> accent
+                        EnShiftState.LOWER -> textColor
+                    }
+                    val filled = shiftController.state == EnShiftState.CAPS_LOCK
+                    val shiftOffsetY = if (filled) -2.5f * density else 0f
+                    drawShiftIcon(canvas, cx, cy + shiftOffsetY, 18f * density, shiftColor, filled)
+                    if (filled) {
                         accentPaint.color = 0xFFFFFFFF.toInt()
                         canvas.drawRoundRect(
-                            cx - 7f * density, rect.bottom - 7f * density,
+                            cx - 7f * density, rect.bottom - 7.5f * density,
                             cx + 7f * density, rect.bottom - 5f * density,
                             density, density, accentPaint,
                         )
@@ -799,37 +817,132 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 }
 
                 is KeyKind.Backspace -> {
-                    textPaint.color = textColor
-                    textPaint.textSize = 17f * density * keyFontScale
-                    canvas.drawText("⌫", cx, cy + 6f * density, textPaint)
+                    drawBackspaceIcon(canvas, cx, cy, 20f * density, textColor)
                 }
 
                 is KeyKind.Space -> {
-                    textPaint.color = subColor
-                    textPaint.textSize = 12f * density * keyFontScale
-                    val label = if (mode == KeyboardMode.ZH_14) "空格 · 语音" else "Space"
-                    canvas.drawText(label, cx, cy + 4.5f * density, textPaint)
+                    val spaceColor = (textColor and 0x00FFFFFF) or (166 shl 24)
+                    when {
+                        mode == KeyboardMode.EN_26 -> {
+                            textPaint.color = spaceColor
+                            textPaint.textSize = 10.5f * density * keyFontScale
+                            canvas.drawText("English", cx, cy + 1f * density, textPaint)
+                        }
+
+                        allowVoice -> {
+                            drawMicIcon(canvas, cx, cy - 3.5f * density, 14f * density, spaceColor)
+                        }
+
+                        else -> {
+                            textPaint.color = spaceColor
+                            textPaint.textSize = 10.5f * density * keyFontScale
+                            canvas.drawText("空格", cx, cy + 1f * density, textPaint)
+                        }
+                    }
+                    accentPaint.color = spaceColor
+                    canvas.drawRoundRect(
+                        cx - 12f * density, cy + 5.5f * density,
+                        cx + 12f * density, cy + 7.5f * density,
+                        density, density, accentPaint,
+                    )
                 }
 
                 is KeyKind.LangToggle -> {
-                    textPaint.color = textColor
+                    val primaryPart = if (mode == KeyboardMode.ZH_14) "中" else "中/"
+                    val secondPart = if (mode == KeyboardMode.ZH_14) "/英" else "英"
+                    val isZh = mode == KeyboardMode.ZH_14
                     textPaint.textSize = 13f * density * keyFontScale
-                    canvas.drawText(if (mode == KeyboardMode.ZH_14) "中/英" else "英/中", cx, cy + 4.5f * density, textPaint)
+                    textPaint.textAlign = Paint.Align.LEFT
+                    val w1 = textPaint.measureText(primaryPart)
+                    val w2 = textPaint.measureText(secondPart)
+                    val startX = cx - (w1 + w2) * 0.5f
+                    val baseY = cy + 4.5f * density
+
+                    textPaint.color = if (isZh) textColor else (textColor and 0x00FFFFFF) or (115 shl 24)
+                    canvas.drawText(primaryPart, startX, baseY, textPaint)
+                    textPaint.color = if (isZh) (textColor and 0x00FFFFFF) or (115 shl 24) else textColor
+                    canvas.drawText(secondPart, startX + w1, baseY, textPaint)
+                    textPaint.textAlign = Paint.Align.CENTER
                 }
 
                 is KeyKind.Panel -> {
                     textPaint.color = textColor
-                    textPaint.textSize = 13.5f * density * keyFontScale
-                    canvas.drawText(kind.label, cx, cy + 5f * density, textPaint)
+                    textPaint.textSize = 13f * density * keyFontScale
+                    canvas.drawText(kind.label, cx, cy + 4.5f * density, textPaint)
                 }
 
                 is KeyKind.Enter -> {
-                    textPaint.color = if (isComposing) 0xFFFFFFFF.toInt() else textColor
-                    textPaint.textSize = 14f * density * keyFontScale
-                    canvas.drawText(if (isComposing) "重输" else enterLabel, cx, cy + 5f * density, textPaint)
+                    textPaint.color = textColor
+                    textPaint.textSize = 13f * density * keyFontScale
+                    canvas.drawText(if (isComposing) "重输" else enterLabel, cx, cy + 4.5f * density, textPaint)
                 }
             }
         }
+    }
+
+    private fun drawBackspaceIcon(canvas: Canvas, cx: Float, cy: Float, size: Float, color: Int) {
+        val s = size / 24f
+        iconStrokePaint.color = color
+        iconStrokePaint.strokeWidth = 1.9f
+        canvas.save()
+        canvas.translate(cx - size * 0.5f, cy - size * 0.5f)
+        canvas.scale(s, s)
+        val outline = Path().apply {
+            moveTo(21f, 5f)
+            lineTo(9f, 5f)
+            lineTo(2f, 12f)
+            lineTo(9f, 19f)
+            lineTo(21f, 19f)
+            cubicTo(21.55f, 19f, 22f, 18.55f, 22f, 18f)
+            lineTo(22f, 6f)
+            cubicTo(22f, 5.45f, 21.55f, 5f, 21f, 5f)
+            close()
+        }
+        canvas.drawPath(outline, iconStrokePaint)
+        canvas.drawLine(17f, 9f, 11f, 15f, iconStrokePaint)
+        canvas.drawLine(11f, 9f, 17f, 15f, iconStrokePaint)
+        canvas.restore()
+    }
+
+    private fun drawShiftIcon(canvas: Canvas, cx: Float, cy: Float, size: Float, color: Int, filled: Boolean) {
+        val s = size / 24f
+        canvas.save()
+        canvas.translate(cx - size * 0.5f, cy - size * 0.5f)
+        canvas.scale(s, s)
+        val arrow = Path().apply {
+            moveTo(12f, 4f)
+            lineTo(4f, 13f)
+            lineTo(8.5f, 13f)
+            lineTo(8.5f, 19f)
+            lineTo(15.5f, 19f)
+            lineTo(15.5f, 13f)
+            lineTo(20f, 13f)
+            close()
+        }
+        if (filled) {
+            iconFillPaint.color = color
+            canvas.drawPath(arrow, iconFillPaint)
+        }
+        iconStrokePaint.color = color
+        iconStrokePaint.strokeWidth = 2f
+        canvas.drawPath(arrow, iconStrokePaint)
+        canvas.restore()
+    }
+
+    private fun drawMicIcon(canvas: Canvas, cx: Float, cy: Float, size: Float, color: Int) {
+        val s = size / 24f
+        iconStrokePaint.color = color
+        iconStrokePaint.strokeWidth = 2f
+        canvas.save()
+        canvas.translate(cx - size * 0.5f, cy - size * 0.5f)
+        canvas.scale(s, s)
+        canvas.drawRoundRect(RectF(9f, 2f, 15f, 14f), 3f, 3f, iconStrokePaint)
+        val stand = Path().apply {
+            arcTo(RectF(5f, 3f, 19f, 17f), 0f, 180f, true)
+        }
+        canvas.drawPath(stand, iconStrokePaint)
+        canvas.drawLine(12f, 17f, 12f, 22f, iconStrokePaint)
+        canvas.restore()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {

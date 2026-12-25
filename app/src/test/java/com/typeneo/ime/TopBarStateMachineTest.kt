@@ -471,4 +471,47 @@ class TopBarStateMachineTest {
         assertEquals(listOf("你在发什么"), dispatcher.committedTexts)
         assertEquals(ComposingPhase.IDLE, sm.uiState.value.composingPhase)
     }
+
+    @Test
+    fun candidateExpandedKeepsCandidateModeAndAutoClosesWhenCleared() {
+        val dispatcher = FakeDispatcher(normalPolicy)
+        val session = FakeSession(sessionId = 1L)
+        session.planMap[1L to 1L] = "你在打什么" to RustKeyRange(0u, 10u)
+
+        val sm = TopBarStateMachine(dispatcher, editorGuard = null)
+        sm.attachSession(InputTarget.HOST_EDITOR, 1L, session, normalPolicy)
+        sm.onFirstPassBatchArrived(
+            CandidateBatch(
+                target = RustInputTarget.HOST_EDITOR,
+                sessionId = 1UL,
+                inputRev = 1UL,
+                batchId = 1UL,
+                isReranked = false,
+                defaultCandidateId = 1UL,
+                items = listOf(cand(1L, "你在打什么", 10)),
+                activeDisplayPath = listOf("ni", "zd", "da", "uf", "me"),
+                hasOddTailKey = false,
+                oddTailDisplay = null,
+            ),
+        )
+
+        sm.openSubPanelHeader(com.typeneo.contracts.SubPanelId.CANDIDATE_EXPANDED, "全部候选")
+        assertEquals(com.typeneo.ime.topbar.TopBarMode.CANDIDATE, sm.uiState.value.mode)
+        assertEquals(com.typeneo.contracts.SubPanelId.CANDIDATE_EXPANDED, sm.uiState.value.activePanel)
+
+        // Spot edit inside expanded panel keeps temp syllable bar hidden (rail is shown instead)
+        sm.openSpotEdit(2)
+        assertEquals(ComposingPhase.SPOT_EDIT, sm.uiState.value.composingPhase)
+        assertFalse(sm.uiState.value.showTempSyllableBar)
+
+        // Second tap on same slot toggles spot edit off
+        sm.openSpotEdit(2)
+        assertEquals(ComposingPhase.COMPOSING, sm.uiState.value.composingPhase)
+
+        // Clearing composing auto-closes expanded candidate panel back to KEYBOARD / IDLE
+        sm.onClearComposingWithSnapshot()
+        assertEquals(com.typeneo.contracts.SubPanelId.KEYBOARD, sm.uiState.value.activePanel)
+        assertEquals(com.typeneo.ime.topbar.TopBarMode.IDLE, sm.uiState.value.mode)
+        assertTrue(sm.uiState.value.showUndoChip)
+    }
 }

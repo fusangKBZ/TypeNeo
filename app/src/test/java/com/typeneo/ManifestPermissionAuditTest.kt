@@ -32,6 +32,7 @@ class ManifestPermissionAuditTest {
         assertEqualsSet(
             setOf(
                 "android.permission.INTERNET",
+                "android.permission.VIBRATE",
                 "android.permission.RECORD_AUDIO",
                 "android.permission.READ_CONTACTS",
                 "android.permission.SYSTEM_ALERT_WINDOW",

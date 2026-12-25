@@ -631,6 +631,10 @@ class SymbolsPanelView(
                 text = cat
                 isAllCaps = false
                 textSize = 12f
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = 0
+                minimumHeight = 0
                 setTextColor(if (active) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens))
                 background = PanelTheme.roundedBg(
                     if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
@@ -649,6 +653,11 @@ class SymbolsPanelView(
         }
 
         lockBtn.text = if (controller.continuousLock) "连输:开" else "连输:关"
+        lockBtn.minWidth = 0
+        lockBtn.minimumWidth = 0
+        lockBtn.minHeight = 0
+        lockBtn.minimumHeight = 0
+        lockBtn.setPadding(PanelTheme.dp(8, d), PanelTheme.dp(4, d), PanelTheme.dp(8, d), PanelTheme.dp(4, d))
         lockBtn.setTextColor(if (controller.continuousLock) PanelTheme.accent(tokens) else PanelTheme.sub(tokens))
         lockBtn.background = PanelTheme.roundedBg(
             if (controller.continuousLock) PanelTheme.accentSoft(tokens) else PanelTheme.surface(tokens),
@@ -663,6 +672,10 @@ class SymbolsPanelView(
                 text = sym
                 isAllCaps = false
                 textSize = 15f
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = 0
+                minimumHeight = 0
                 setTextColor(PanelTheme.text(tokens))
                 background = PanelTheme.roundedBg(PanelTheme.surface(tokens), 7f, d)
                 setPadding(0, 0, 0, 0)
@@ -744,6 +757,10 @@ class EmojiPanelView(
                 text = item
                 isAllCaps = false
                 textSize = if (isKaomoji) 12f else 20f
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = 0
+                minimumHeight = 0
                 setTextColor(PanelTheme.text(tokens))
                 setBackgroundColor(0x00000000)
                 setPadding(0, 0, 0, 0)
@@ -766,6 +783,10 @@ class EmojiPanelView(
                 text = cat
                 isAllCaps = false
                 textSize = 12f
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = 0
+                minimumHeight = 0
                 setTextColor(if (active) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens))
                 background = PanelTheme.roundedBg(
                     if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),

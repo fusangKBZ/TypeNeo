@@ -2,6 +2,7 @@ package com.typeneo.ime.host
 
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.SystemClock
@@ -14,6 +15,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -30,6 +32,7 @@ import com.typeneo.contracts.InputTarget
 import com.typeneo.contracts.PendingIntentKind
 import com.typeneo.contracts.SubPanelHost
 import com.typeneo.contracts.SubPanelId
+import com.typeneo.contracts.SylRailPolicy
 import com.typeneo.contracts.ThemeTokens
 import com.typeneo.contracts.TypeNeoPrefs
 import com.typeneo.di.InMemoryPrefStore
@@ -47,6 +50,7 @@ import com.typeneo.ime.panels.AskAiPanelController
 import com.typeneo.ime.panels.AskAiPanelView
 import com.typeneo.ime.panels.BigBangPanelView
 import com.typeneo.ime.panels.BigBangSelectionController
+import com.typeneo.ime.panels.CandidateExpandedPanelView
 import com.typeneo.ime.panels.ClipboardPanelController
 import com.typeneo.ime.panels.ClipboardPanelView
 import com.typeneo.ime.panels.CursorPanelController
@@ -66,6 +70,7 @@ import com.typeneo.ime.panels.SymbolsPanelController
 import com.typeneo.ime.panels.SymbolsPanelView
 import com.typeneo.ime.topbar.SuffixSuggester
 import com.typeneo.ime.topbar.TopBarActionCallbacks
+import com.typeneo.ime.topbar.TopBarIconDrawable
 import com.typeneo.ime.topbar.TopBarMode
 import com.typeneo.ime.topbar.TopBarStateMachine
 import com.typeneo.ime.topbar.TopBarUiState
@@ -178,6 +183,7 @@ class TypeNeoImeServiceDelegate(
         }
 
         override fun closeToActiveKeyboard() {
+            candidateExpandedView = null
             subPanelContainer?.removeAllViews()
             subPanelContainer?.visibility = View.GONE
             keyboardView?.visibility = View.VISIBLE
@@ -243,14 +249,21 @@ class TypeNeoImeServiceDelegate(
     )
 
     private var rootFrame: FrameLayout? = null
+    private var columnView: LinearLayout? = null
+    private var hairlineView: View? = null
     private var topBarRow: LinearLayout? = null
     private var candidateRow: LinearLayout? = null
+    private var candExpandBtnView: FrameLayout? = null
+    private var candExpandIconView: ImageView? = null
     private var badgeView: TextView? = null
+    private var pyFloatRowView: LinearLayout? = null
     private var pinyinStripView: LinearLayout? = null
     private var tempSylBarView: LinearLayout? = null
+    private var undoFloatView: LinearLayout? = null
     private var swipeBubbleView: TextView? = null
     private var keyboardView: KeyboardCanvasView? = null
     private var subPanelContainer: FrameLayout? = null
+    private var candidateExpandedView: CandidateExpandedPanelView? = null
     private var voiceOverlayView: VoiceOverlayView? = null
     private var activeSubPanel: SubPanelId = SubPanelId.KEYBOARD
     private var askController: AskAiPanelController? = null
@@ -303,20 +316,101 @@ class TypeNeoImeServiceDelegate(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8, density), dp(4, density), dp(8, density), dp(4, density))
-            setBackgroundColor(if (prefs.darkMode) 0xEE1B1F27.toInt() else 0xEEFFFFFF.toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                setMargins(dp(6, density), dp(2, density), dp(6, density), dp(3, density))
+            }
             visibility = View.GONE
         }
         column.addView(tempSylBar)
 
-        // Floating pinyin strip positioned cleanly right above the 42dp TopBar
+        // Float row holding rounded pinyin strip on the left and partitioned incognito/password pill on the right
+        val pyFloatRow = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            setPadding(0, 0, dp(6, density), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            visibility = View.GONE
+        }
+
         val pyStrip = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8, density), dp(2, density), dp(8, density), dp(2, density))
-            setBackgroundColor(if (prefs.darkMode) 0xEE1D212A.toInt() else 0xEEF4F6F8.toInt())
+            setPadding(dp(8, density), dp(3, density), dp(8, density), dp(3, density))
             visibility = View.GONE
         }
-        column.addView(pyStrip)
+        val pyStripScroll = HorizontalScrollView(service).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            addView(pyStrip)
+        }
+        pyFloatRow.addView(pyStripScroll)
+
+        // Strictly partitioned incognito / password badge on the right side of the float row
+        val badge = TextView(service).apply {
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(0xFF1F1300.toInt())
+            setPadding(dp(9, density), dp(3, density), dp(9, density), dp(3, density))
+            background = GradientDrawable().apply {
+                cornerRadius = 999f * density
+                setColor(0xF0F59E0B.toInt())
+            }
+            elevation = 3f * density
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = dp(6, density)
+                bottomMargin = dp(3, density)
+            }
+            visibility = View.GONE
+        }
+        pyFloatRow.addView(badge)
+        column.addView(pyFloatRow)
+
+        // Dark pill undo bar shown above TopBar after Reset ("重输")
+        val undoFloat = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12, density), dp(5, density), dp(12, density), dp(5, density))
+            background = GradientDrawable().apply {
+                cornerRadius = 999f * density
+                setColor(0xEB181B20.toInt())
+            }
+            elevation = 6f * density
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.END
+                setMargins(0, dp(2, density), dp(10, density), dp(4, density))
+            }
+            val undoMsg = TextView(service).apply {
+                text = "已清空待定编码"
+                textSize = 12f
+                setTextColor(Color.WHITE)
+            }
+            val undoBtn = TextView(service).apply {
+                text = "撤销"
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(0xFF60A5FA.toInt())
+                setPadding(dp(10, density), 0, 0, 0)
+                setOnClickListener {
+                    topBarMachine.onUndoClear()
+                }
+            }
+            addView(undoMsg)
+            addView(undoBtn)
+            visibility = View.GONE
+        }
+        column.addView(undoFloat)
 
         // 1dp top hairline
         val hairline = View(service).apply {
@@ -352,18 +446,17 @@ class TypeNeoImeServiceDelegate(
         candScroll.addView(candRow)
         topBar.addView(candScroll)
 
-        // Strictly partitioned incognito / password badge on the right side
-        val badge = TextView(service).apply {
-            textSize = 11f
-            setTextColor(0xFF1F1300.toInt())
-            setPadding(dp(8, density), dp(2, density), dp(8, density), dp(2, density))
-            background = GradientDrawable().apply {
-                cornerRadius = 999f * density
-                setColor(0xFFF59E0B.toInt())
-            }
+        // Right-side 34dp candidate expand / collapse / suffix-close button
+        val expandIcon = ImageView(service).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = FrameLayout.LayoutParams(dp(18, density), dp(18, density), Gravity.CENTER)
+        }
+        val expandBtn = FrameLayout(service).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(34, density), dp(34, density))
+            addView(expandIcon)
             visibility = View.GONE
         }
-        topBar.addView(badge)
+        topBar.addView(expandBtn)
 
         column.addView(topBar)
 
@@ -383,10 +476,10 @@ class TypeNeoImeServiceDelegate(
             swipeBubbleOverlay = object : SwipeBubbleOverlay {
                 override fun showSwipeBubble(text: String, anchorCenterX: Float, anchorTopY: Float) {
                     val bubble = swipeBubbleView ?: return
+                    val kbdTop = keyboardView?.top ?: dp(KeyboardCanvasView.HAIRLINE_HEIGHT_DP + KeyboardCanvasView.TOP_BAR_HEIGHT_DP, density)
                     bubble.text = text
-                    val topOffset = dp(KeyboardCanvasView.HAIRLINE_HEIGHT_DP + KeyboardCanvasView.TOP_BAR_HEIGHT_DP, density)
                     bubble.translationX = (anchorCenterX - dp(17, density)).coerceAtLeast(dp(4, density).toFloat())
-                    bubble.translationY = (topOffset + anchorTopY - dp(40, density)).coerceAtLeast(0f)
+                    bubble.translationY = (kbdTop + anchorTopY - dp(40, density)).coerceAtLeast(0f)
                     bubble.visibility = View.VISIBLE
                 }
 
@@ -458,11 +551,17 @@ class TypeNeoImeServiceDelegate(
         )
 
         rootFrame = root
+        columnView = column
+        hairlineView = hairline
         topBarRow = topBar
         candidateRow = candRow
+        candExpandBtnView = expandBtn
+        candExpandIconView = expandIcon
         badgeView = badge
+        pyFloatRowView = pyFloatRow
         pinyinStripView = pyStrip
         tempSylBarView = tempSylBar
+        undoFloatView = undoFloat
         swipeBubbleView = bubble
         keyboardView = kbd
         subPanelContainer = panelHost
@@ -518,6 +617,7 @@ class TypeNeoImeServiceDelegate(
         if (kbd != null) {
             kbd.shiftController.onBoxSwitched()
             kbd.allowVoice = policy.allowVoice
+            kbd.enterLabel = resolveEnterLabel(info)
             kbd.isComposing = false
             kbd.mode = when (policy.defaultKeyboard) {
                 DefaultKeyboardKind.EN_26 -> KeyboardMode.EN_26
@@ -822,7 +922,12 @@ class TypeNeoImeServiceDelegate(
                     ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, targetH)
             }
         }
+        val isDark = prefs.darkMode
+        columnView?.setBackgroundColor(if (isDark) 0xFF161920.toInt() else 0xFFEBEEF2.toInt())
+        hairlineView?.setBackgroundColor(if (isDark) 0xFF2A303B.toInt() else 0xFFE5E7EB.toInt())
+        topBarRow?.setBackgroundColor(if (isDark) 0xFF1D212A.toInt() else 0xFFF4F6F8.toInt())
         voiceOverlayView?.syncLanguages(prefs)
+        renderTopBarState(topBarMachine.uiState.value)
     }
 
     private fun currentThemeTokens(): ThemeTokens {
@@ -840,6 +945,31 @@ class TypeNeoImeServiceDelegate(
         val host = subPanelContainer ?: return
         val tokens = currentThemeTokens()
         val view: View = when (panelId) {
+            SubPanelId.CANDIDATE_EXPANDED -> {
+                val showRail = prefStore.prefs.value.sylRailPolicy != SylRailPolicy.HIDDEN
+                val exp = CandidateExpandedPanelView(
+                    context = service,
+                    tokens = tokens,
+                    showSyllableRail = showRail,
+                    onSyllableClick = { slot, code, wasLocked ->
+                        if (wasLocked) {
+                            topBarMachine.onUnlockSlot(slot)
+                        } else {
+                            topBarMachine.onLockSyllable(slot, code)
+                        }
+                    },
+                    onUnlockClick = { slot ->
+                        topBarMachine.onUnlockSlot(slot)
+                    },
+                    onCandidateClick = { candId ->
+                        topBarMachine.onCandidateClicked(candId)
+                    },
+                )
+                exp.update(topBarMachine.uiState.value, tokens, showRail)
+                candidateExpandedView = exp
+                exp
+            }
+
             SubPanelId.NUMPAD_123 -> Numpad123PanelView(
                 service,
                 Numpad123Controller(originatingTarget, editorGuard, subPanelHost),
@@ -989,11 +1119,45 @@ class TypeNeoImeServiceDelegate(
     private fun renderTopBarState(state: TopBarUiState) {
         val candRow = candidateRow ?: return
         val badge = badgeView ?: return
+        val pyFloatRow = pyFloatRowView ?: return
         val pyStrip = pinyinStripView ?: return
         val tempBar = tempSylBarView ?: return
+        val undoFloat = undoFloatView ?: return
+        val expandBtn = candExpandBtnView
+        val expandIcon = candExpandIconView
         val density = service.resources.displayMetrics.density
+        val prefs = prefStore.prefs.value
+        val isDark = prefs.darkMode
+
+        val textColor = if (isDark) 0xFFF2F4F8.toInt() else 0xFF1A1D22.toInt()
+        val subColor = if (isDark) 0xFF7E8796.toInt() else 0xFF88909C.toInt()
+        val accentColor = if (isDark) 0xFF4C94FF.toInt() else 0xFF2B7BF4.toInt()
+        val accentSoftColor = if (isDark) 0x2E4C94FF else 0x1F2B7BF4
+        val barBgColor = if (isDark) 0xFF1D212A.toInt() else 0xFFF4F6F8.toInt()
+        val borderColor = if (isDark) 0xFF2A303B.toInt() else 0xFFE5E7EB.toInt()
+        val surfaceColor = if (isDark) 0xFF2B303C.toInt() else 0xFFFFFFFF.toInt()
+        val chipBgColor = if (isDark) 0xFF161920.toInt() else 0xFFEBEEF2.toInt()
+
+        columnView?.setBackgroundColor(chipBgColor)
+        hairlineView?.setBackgroundColor(borderColor)
+        topBarRow?.setBackgroundColor(barBgColor)
 
         keyboardView?.isComposing = state.composingPhase != com.typeneo.ime.topbar.ComposingPhase.IDLE
+        keyboardView?.syllableOptions = state.activeSyllableOptions
+
+        // Sync expanded candidate panel state in-place or auto-close when composing empties
+        if (activeSubPanel == SubPanelId.CANDIDATE_EXPANDED) {
+            if (state.activePanel != SubPanelId.CANDIDATE_EXPANDED) {
+                subPanelHost.closeToActiveKeyboard()
+                return
+            } else {
+                candidateExpandedView?.update(
+                    state,
+                    currentThemeTokens(),
+                    prefs.sylRailPolicy != SylRailPolicy.HIDDEN,
+                )
+            }
+        }
 
         // Partitioned incognito / password badge
         if (state.badgeText != null) {
@@ -1003,16 +1167,53 @@ class TypeNeoImeServiceDelegate(
             badge.visibility = View.GONE
         }
 
+        // Right-side candidate expand / collapse / suffix-close button
+        if (expandBtn != null && expandIcon != null) {
+            when (state.mode) {
+                TopBarMode.CANDIDATE -> {
+                    val isExp = state.activePanel == SubPanelId.CANDIDATE_EXPANDED
+                    expandBtn.visibility = View.VISIBLE
+                    expandBtn.contentDescription = if (isExp) "收起候选" else "展开候选"
+                    expandIcon.setImageDrawable(
+                        TopBarIconDrawable(if (isExp) "expand_down" else "expand_right", subColor, density),
+                    )
+                    expandBtn.setOnClickListener {
+                        if (activeSubPanel == SubPanelId.CANDIDATE_EXPANDED) {
+                            subPanelHost.closeToActiveKeyboard()
+                        } else {
+                            topBarMachine.openSubPanelHeader(SubPanelId.CANDIDATE_EXPANDED, "全部候选")
+                            subPanelHost.openPanel(SubPanelId.CANDIDATE_EXPANDED, preserveTarget = true)
+                        }
+                    }
+                }
+
+                TopBarMode.SUFFIX_SUGGEST -> {
+                    expandBtn.visibility = View.VISIBLE
+                    expandBtn.contentDescription = "关闭联想"
+                    expandIcon.setImageDrawable(TopBarIconDrawable("close_x", subColor, density))
+                    expandBtn.setOnClickListener {
+                        topBarMachine.dismissSuffixSuggestion()
+                    }
+                }
+
+                else -> {
+                    expandBtn.visibility = View.GONE
+                    expandBtn.setOnClickListener(null)
+                }
+            }
+        }
+
         // TopBar single-row content
         candRow.removeAllViews()
         when (state.mode) {
             TopBarMode.CANDIDATE -> {
-                for (cand in state.candidates) {
+                for (cand in state.candidates.take(12)) {
                     val isDefault = cand.candidateId.toLong() == state.defaultCandidateId
                     val btn = TextView(service).apply {
                         text = cand.text
                         textSize = if (isDefault) 17f else 16f
-                        setTextColor(if (isDefault) 0xFF2B7BF4.toInt() else 0xFF1A1D22.toInt())
+                        typeface = if (isDefault) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                        setTextColor(if (isDefault) accentColor else textColor)
                         setPadding(dp(10, density), dp(4, density), dp(10, density), dp(4, density))
                         setOnClickListener {
                             topBarMachine.onCandidateClicked(cand.candidateId.toLong())
@@ -1025,12 +1226,42 @@ class TypeNeoImeServiceDelegate(
             TopBarMode.SUFFIX_SUGGEST -> {
                 val sg = state.suffixSuggestion
                 if (sg != null) {
-                    for (item in sg.items) {
+                    val kindTag = TextView(service).apply {
+                        text = if (sg.kind == com.typeneo.ime.topbar.SuffixKind.EMAIL) "邮箱" else "域名"
+                        textSize = 10.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(accentColor)
+                        setPadding(dp(7, density), dp(2, density), dp(7, density), dp(2, density))
+                        background = GradientDrawable().apply {
+                            cornerRadius = 999f * density
+                            setColor(accentSoftColor)
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginEnd = dp(4, density) }
+                    }
+                    candRow.addView(kindTag)
+                    sg.items.forEachIndexed { idx, item ->
+                        val isFirst = idx == 0
                         val chip = TextView(service).apply {
                             text = item
                             textSize = 14f
-                            setTextColor(0xFF1A1D22.toInt())
-                            setPadding(dp(10, density), dp(4, density), dp(10, density), dp(4, density))
+                            typeface = if (isFirst) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                            setTextColor(if (isFirst) Color.WHITE else textColor)
+                            setPadding(dp(11, density), dp(5, density), dp(11, density), dp(5, density))
+                            background = GradientDrawable().apply {
+                                cornerRadius = 999f * density
+                                setColor(if (isFirst) accentColor else surfaceColor)
+                            }
+                            elevation = density
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ).apply {
+                                marginStart = dp(2, density)
+                                marginEnd = dp(2, density)
+                            }
                             setOnClickListener {
                                 topBarMachine.onSuffixAccepted(item)
                             }
@@ -1044,14 +1275,15 @@ class TypeNeoImeServiceDelegate(
                 val title = TextView(service).apply {
                     text = state.subPanelTitle ?: ""
                     textSize = 13.5f
-                    setTextColor(if (prefStore.prefs.value.darkMode) 0xFFECEFF4.toInt() else 0xFF1A1D22.toInt())
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(textColor)
                     setPadding(dp(8, density), 0, dp(8, density), 0)
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
                 val backBtn = TextView(service).apply {
                     text = "返回"
                     textSize = 12.5f
-                    setTextColor(0xFF2B7BF4.toInt())
+                    setTextColor(subColor)
                     gravity = Gravity.CENTER
                     setPadding(dp(12, density), dp(4, density), dp(12, density), dp(4, density))
                     setOnClickListener { subPanelHost.closeToActiveKeyboard() }
@@ -1061,42 +1293,128 @@ class TypeNeoImeServiceDelegate(
             }
 
             TopBarMode.IDLE -> {
-                val isDark = prefStore.prefs.value.darkMode
-                val iconColor = if (isDark) 0xFFECEFF4.toInt() else 0xFF1A1D22.toInt()
-                val toolbarIds = prefStore.prefs.value.toolbarItemIds
+                val hasSelection = currentPolicy.allowRewrite && hasHostSelection()
+                val hasDraft = currentPolicy.allowAskAi && hasHostDraftText()
+                val toolbarIds = prefs.toolbarItemIds
                 for (id in toolbarIds) {
-                    val (label, action) = idleToolbarItemSpec(id)
-                    val btn = TextView(service).apply {
-                        text = label
-                        textSize = 16f
-                        gravity = Gravity.CENTER
-                        setTextColor(iconColor)
-                        contentDescription = id
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-                        isEnabled = when (id) {
-                            "rewrite" -> currentPolicy.allowRewrite
-                            "ask" -> currentPolicy.allowAskAi
-                            "clip" -> currentPolicy.allowClipAutoPresent
-                            else -> true
-                        }
-                        alpha = if (isEnabled) 0.9f else 0.25f
-                        setOnClickListener { action() }
+                    val action = idleToolbarItemAction(id)
+                    val enabled = when (id) {
+                        "rewrite" -> currentPolicy.allowRewrite
+                        "ask" -> currentPolicy.allowAskAi
+                        "clip" -> currentPolicy.allowClipAutoPresent
+                        else -> true
                     }
-                    candRow.addView(btn)
+                    val showDot = (id == "rewrite" && hasSelection) || (id == "ask" && hasDraft)
+                    val tintedColor = if (id == "rewrite" && hasSelection) accentColor else textColor
+                    val frame = FrameLayout(service).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(36, density), 1f)
+                        contentDescription = id
+                        alpha = when {
+                            !enabled -> 0.24f
+                            id == "rewrite" && hasSelection -> 1f
+                            else -> 0.84f
+                        }
+                        val icon = ImageView(service).apply {
+                            setImageDrawable(TopBarIconDrawable(id, tintedColor, density))
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                            layoutParams = FrameLayout.LayoutParams(
+                                dp(20, density),
+                                dp(20, density),
+                                Gravity.CENTER,
+                            )
+                        }
+                        addView(icon)
+                        if (showDot) {
+                            val dot = View(service).apply {
+                                background = GradientDrawable().apply {
+                                    shape = GradientDrawable.OVAL
+                                    setColor(accentColor)
+                                }
+                                layoutParams = FrameLayout.LayoutParams(
+                                    dp(6, density),
+                                    dp(6, density),
+                                    Gravity.CENTER,
+                                ).apply {
+                                    leftMargin = dp(10, density)
+                                    bottomMargin = dp(9, density)
+                                }
+                            }
+                            addView(dot)
+                        }
+                        setOnClickListener {
+                            if (!enabled) {
+                                Toast.makeText(
+                                    service,
+                                    "🔒 当前输入框类型已按隐私策略禁用此功能",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                action()
+                            }
+                        }
+                    }
+                    candRow.addView(frame)
                 }
             }
         }
 
-        // Floating pinyin strip
+        // Floating pinyin strip (rounded top tab) + partitioned incognito/password badge
         pyStrip.removeAllViews()
-        if (state.pinyinSegments.isNotEmpty()) {
+        val hasPinyin = state.pinyinSegments.isNotEmpty()
+        if (hasPinyin) {
             pyStrip.visibility = View.VISIBLE
+            pyStrip.background = GradientDrawable().apply {
+                setColor(barBgColor)
+                setStroke(dp(1, density).coerceAtLeast(1), borderColor)
+                cornerRadii = floatArrayOf(
+                    8f * density, 8f * density,
+                    8f * density, 8f * density,
+                    0f, 0f,
+                    0f, 0f,
+                )
+            }
             for (seg in state.pinyinSegments) {
                 val tv = TextView(service).apply {
                     text = seg.display
                     textSize = 13f
-                    setTextColor(if (seg.isLocked || seg.isPinned || seg.isEditing) 0xFF2B7BF4.toInt() else 0xFF1A1D22.toInt())
-                    setPadding(dp(6, density), dp(2, density), dp(6, density), dp(2, density))
+                    val bg = when {
+                        seg.isEditing -> GradientDrawable().apply {
+                            cornerRadius = 5f * density
+                            setColor(accentColor)
+                        }
+
+                        seg.isPinned -> GradientDrawable().apply {
+                            cornerRadius = 5f * density
+                            setColor(Color.TRANSPARENT)
+                            setStroke(dp(1, density).coerceAtLeast(1), accentColor)
+                        }
+
+                        seg.isLocked -> GradientDrawable().apply {
+                            cornerRadius = 5f * density
+                            setColor(accentSoftColor)
+                        }
+
+                        else -> null
+                    }
+                    background = bg
+                    typeface = when {
+                        seg.isPinned -> Typeface.DEFAULT_BOLD
+                        seg.isOddTail -> Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
+                        else -> Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                    }
+                    setTextColor(
+                        when {
+                            seg.isEditing -> Color.WHITE
+                            seg.isPinned || seg.isLocked -> accentColor
+                            seg.isOddTail -> subColor
+                            else -> textColor
+                        },
+                    )
+                    setPadding(dp(5, density), dp(1, density), dp(5, density), dp(1, density))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginEnd = dp(3, density) }
                     if (!seg.isOddTail) {
                         setOnClickListener { topBarMachine.openSpotEdit(seg.slot) }
                     }
@@ -1106,26 +1424,111 @@ class TypeNeoImeServiceDelegate(
         } else {
             pyStrip.visibility = View.GONE
         }
+        pyFloatRow.visibility = if (hasPinyin || state.badgeText != null) View.VISIBLE else View.GONE
 
         // Non-shrinking floating temporary syllable bar
         tempBar.removeAllViews()
-        if (state.showTempSyllableBar && state.tempSyllableSlot != null) {
+        val tempSlot = state.tempSyllableSlot
+        if (state.showTempSyllableBar && tempSlot != null) {
             tempBar.visibility = View.VISIBLE
-            for (opt in state.tempSyllableOptions) {
-                val tv = TextView(service).apply {
-                    text = opt.displayPinyin
+            tempBar.background = GradientDrawable().apply {
+                cornerRadius = 10f * density
+                setColor(surfaceColor)
+                setStroke(dp(1, density).coerceAtLeast(1), borderColor)
+            }
+            tempBar.elevation = 4f * density
+
+            val row = LinearLayout(service).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val label = TextView(service).apply {
+                text = "第${tempSlot + 1}段:"
+                textSize = 10.5f
+                setTextColor(subColor)
+                setPadding(0, 0, dp(5, density), 0)
+            }
+            row.addView(label)
+
+            if (state.tempSyllableOptions.any { it.isLocked }) {
+                val unlockChip = TextView(service).apply {
+                    text = "解锁"
                     textSize = 12f
-                    setTextColor(if (opt.isLocked) Color.WHITE else 0xFF1A1D22.toInt())
-                    setPadding(dp(8, density), dp(4, density), dp(8, density), dp(4, density))
+                    setTextColor(0xFFE5484D.toInt())
+                    setPadding(dp(9, density), dp(4, density), dp(9, density), dp(4, density))
+                    background = GradientDrawable().apply {
+                        cornerRadius = 999f * density
+                        setColor(0x1AE5484D)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginEnd = dp(4, density) }
                     setOnClickListener {
-                        topBarMachine.onLockSyllable(state.tempSyllableSlot, opt.code)
+                        topBarMachine.onUnlockSlot(tempSlot)
                         topBarMachine.closeSpotEdit()
                     }
                 }
-                tempBar.addView(tv)
+                row.addView(unlockChip)
             }
+
+            for (opt in state.tempSyllableOptions) {
+                val chip = TextView(service).apply {
+                    text = opt.displayPinyin
+                    textSize = 12f
+                    typeface = if (opt.isLocked) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    setTextColor(if (opt.isLocked) Color.WHITE else textColor)
+                    setPadding(dp(9, density), dp(4, density), dp(9, density), dp(4, density))
+                    background = GradientDrawable().apply {
+                        cornerRadius = 999f * density
+                        setColor(if (opt.isLocked) accentColor else chipBgColor)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginEnd = dp(4, density) }
+                    setOnClickListener {
+                        if (opt.isLocked) {
+                            topBarMachine.onUnlockSlot(tempSlot)
+                        } else {
+                            topBarMachine.onLockSyllable(tempSlot, opt.code)
+                        }
+                        topBarMachine.closeSpotEdit()
+                    }
+                }
+                row.addView(chip)
+            }
+            val scroller = HorizontalScrollView(service).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(row)
+            }
+            tempBar.addView(scroller)
         } else {
             tempBar.visibility = View.GONE
+        }
+
+        // Undo chip shown above TopBar after Reset ("重输")
+        undoFloat.visibility = if (state.showUndoChip) View.VISIBLE else View.GONE
+    }
+
+    private fun hasHostSelection(): Boolean = runCatching {
+        val ic = service.currentInputConnection ?: return false
+        !ic.getSelectedText(0).isNullOrEmpty()
+    }.getOrDefault(false)
+
+    private fun hasHostDraftText(): Boolean = runCatching {
+        val ic = service.currentInputConnection ?: return false
+        !ic.getTextBeforeCursor(1, 0).isNullOrEmpty() || !ic.getTextAfterCursor(1, 0).isNullOrEmpty()
+    }.getOrDefault(false)
+
+    private fun resolveEnterLabel(info: EditorInfo?): String {
+        val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_UNSPECIFIED
+        return when {
+            action == EditorInfo.IME_ACTION_GO || isUriBox(info) -> "前往"
+            action == EditorInfo.IME_ACTION_NEXT || isEmailBox(info) -> "下一项"
+            action == EditorInfo.IME_ACTION_SEARCH -> "搜索"
+            action == EditorInfo.IME_ACTION_SEND -> "发送"
+            else -> "↵"
         }
     }
 
@@ -1166,15 +1569,17 @@ class TypeNeoImeServiceDelegate(
         subPanelHost.openPanel(panelId, preserveTarget = true)
     }
 
-    private fun idleToolbarItemSpec(id: String): Pair<String, () -> Unit> = when (id) {
-        "menu" -> "⊞" to { openToolPanel(SubPanelId.QUICK_MENU) }
-        "emoji" -> "☺" to { openToolPanel(SubPanelId.EMOJI) }
-        "cursor" -> "✛" to { openToolPanel(SubPanelId.CURSOR_EDIT) }
-        "clip" -> "剪" to { openToolPanel(SubPanelId.CLIPBOARD) }
-        "rewrite" -> "✨" to { openToolPanel(SubPanelId.REWRITE) }
-        "ask" -> "✦" to { openToolPanel(SubPanelId.ASK_AI) }
-        "hide" -> "⌄" to { service.requestHideSelf(0) }
-        else -> id.take(1) to { Unit }
+    private fun idleToolbarItemAction(id: String): () -> Unit = when (id) {
+        "menu" -> { { openToolPanel(SubPanelId.QUICK_MENU) } }
+        "emoji" -> { { openToolPanel(SubPanelId.EMOJI) } }
+        "cursor" -> { { openToolPanel(SubPanelId.CURSOR_EDIT) } }
+        "clip" -> { { openToolPanel(SubPanelId.CLIPBOARD) } }
+        "rewrite" -> { { openToolPanel(SubPanelId.REWRITE) } }
+        "ask" -> { { openToolPanel(SubPanelId.ASK_AI) } }
+        "num" -> { { openToolPanel(SubPanelId.NUMPAD_123) } }
+        "sym" -> { { openToolPanel(SubPanelId.SYMBOLS) } }
+        "hide" -> { { service.requestHideSelf(0) } }
+        else -> { {} }
     }
 
     private fun dp(value: Int, density: Float): Int = (value * density).roundToInt()
