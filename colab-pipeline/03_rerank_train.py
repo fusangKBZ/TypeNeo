@@ -634,15 +634,1008 @@ def run_training_pipeline(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Train & export TypeNeo lightweight reranker skeleton")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description="Train & export TypeNeo reranker")
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--prod-dir", type=Path, default=None, help="If set, train neural Transformer reranker & export ONNX FP32/FP16/INT8")
     parser.add_argument("--runtime", choices=("onnxruntime", "mnn", "llama_cpp"), default="onnxruntime")
     parser.add_argument("--dtype", choices=("int4", "int8", "fp16", "fp32"), default="fp32")
     parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--layers", type=int, default=2)
+    parser.add_argument("--hidden-dim", type=int, default=128)
+    parser.add_argument("--num-heads", type=int, default=4)
+    parser.add_argument("--max-context-tokens", type=int, default=64)
+    parser.add_argument("--epochs", type=int, default=6)
+    parser.add_argument("--pretrain-corpus-samples", type=int, default=0, help="Open-source ZH Wikipedia sentences for causal LM pre-training (0=skip)")
+    parser.add_argument("--pretrain-epochs", type=int, default=2)
+    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--model-id", default="typeneo_char_causal_lm_v1")
     args = parser.parse_args()
+
+    if args.prod_dir is not None:
+        summary = train_and_export_neural_reranker(
+            args.prod_dir,
+            args.out_dir,
+            model_id=args.model_id,
+            layers=args.layers,
+            hidden_dim=args.hidden_dim,
+            num_heads=args.num_heads,
+            max_context_tokens=args.max_context_tokens,
+            epochs=args.epochs,
+            pretrain_corpus_samples=args.pretrain_corpus_samples,
+            pretrain_epochs=args.pretrain_epochs,
+            lr=args.lr,
+            device=args.device,
+            seed=args.seed,
+        )
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
     summary = run_training_pipeline(args.out_dir, runtime=args.runtime, dtype=args.dtype, seed=args.seed)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
+
+
+# ==================== Neural Causal LM Reranker & ONNX Export (A1-04) ====================
+
+
+def _load_prod_assets_module():
+    name = "typeneo_build_prod_assets"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, PIPELINE_DIR / "build_prod_assets.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("Cannot load build_prod_assets.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class CharVocab:
+    """Character-level vocabulary (`<pad>=0, <unk>=1, <bos>=2, <eos>=3`)."""
+
+    PAD = "<pad>"
+    UNK = "<unk>"
+    BOS = "<bos>"
+    EOS = "<eos>"
+
+    def __init__(self, tokens: Sequence[str], max_context_tokens: int = 64) -> None:
+        specials = [self.PAD, self.UNK, self.BOS, self.EOS]
+        dedup: list[str] = list(specials)
+        seen = set(specials)
+        for tok in tokens:
+            if tok not in seen:
+                dedup.append(tok)
+                seen.add(tok)
+        self.id_to_token: list[str] = dedup
+        self.token_to_id: dict[str, int] = {t: i for i, t in enumerate(dedup)}
+        self.pad_id = 0
+        self.unk_id = 1
+        self.bos_id = 2
+        self.eos_id = 3
+        self.max_context_tokens = int(max_context_tokens)
+
+    def __len__(self) -> int:
+        return len(self.id_to_token)
+
+    def encode_candidate(self, text: str, context_prev: str = "") -> tuple[list[int], list[int]]:
+        """Encode `[<bos>, ctx..., cand..., <eos>]` padded/truncated to >= 2 tokens."""
+        max_body = max(1, self.max_context_tokens - 2)
+        ctx_chars = list(context_prev)[-min(8, max_body // 3) :] if context_prev else []
+        cand_chars = list(text)
+        body = (ctx_chars + cand_chars)[-max_body:]
+        ids = [self.bos_id] + [self.token_to_id.get(ch, self.unk_id) for ch in body] + [self.eos_id]
+        mask = [1] * len(ids)
+        return ids, mask
+
+    def pad_batch(self, encoded: Sequence[tuple[list[int], list[int]]]) -> tuple[list[list[int]], list[list[int]]]:
+        max_len = max(2, max(len(ids) for ids, _ in encoded))
+        batch_ids: list[list[int]] = []
+        batch_mask: list[list[int]] = []
+        for ids, m in encoded:
+            pad_n = max_len - len(ids)
+            batch_ids.append(ids + [self.pad_id] * pad_n)
+            batch_mask.append(m + [0] * pad_n)
+        return batch_ids, batch_mask
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "pad_id": self.pad_id,
+            "unk_id": self.unk_id,
+            "bos_id": self.bos_id,
+            "eos_id": self.eos_id,
+            "max_context_tokens": self.max_context_tokens,
+            "vocab_size": len(self.id_to_token),
+            "tokens": self.id_to_token,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> "CharVocab":
+        tokens = [str(t) for t in data["tokens"]]
+        return cls(tokens[4:], max_context_tokens=int(data.get("max_context_tokens", 64)))
+
+
+def build_char_causal_lm_reranker(
+    *,
+    vocab_size: int,
+    layers: int = 6,
+    hidden_dim: int = 384,
+    num_heads: int = 6,
+    max_context_tokens: int = 64,
+    dropout: float = 0.0,
+):
+    """Build real PyTorch `CharCausalLMReranker` outputting `seq_logprob_ln: float32[B]`."""
+    import torch
+    import torch.nn as nn
+
+    class CharCausalLMReranker(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vocab_size = vocab_size
+            self.layers = layers
+            self.hidden_dim = hidden_dim
+            self.num_heads = num_heads
+            self.max_context_tokens = max_context_tokens
+
+            self.tok_emb = nn.Embedding(vocab_size, hidden_dim, padding_idx=0)
+            self.pos_emb = nn.Embedding(max_context_tokens, hidden_dim)
+            enc_layer = nn.TransformerEncoderLayer(
+                d_model=hidden_dim,
+                nhead=num_heads,
+                dim_feedforward=hidden_dim * 4,
+                dropout=dropout,
+                batch_first=True,
+                norm_first=True,
+            )
+            self.encoder = nn.TransformerEncoder(
+                enc_layer, num_layers=layers, enable_nested_tensor=False
+            )
+            self.ln_f = nn.LayerNorm(hidden_dim)
+            self.head = nn.Linear(hidden_dim, vocab_size, bias=False)
+
+        def forward(
+            self, input_ids: "torch.Tensor", attention_mask: "torch.Tensor"
+        ) -> "torch.Tensor":
+            import math
+            import torch.nn.functional as F
+
+            bsz = input_ids.shape[0]
+            seqlen = input_ids.shape[1]
+            pos = torch.arange(seqlen, device=input_ids.device, dtype=torch.long).unsqueeze(0)
+            h = self.tok_emb(input_ids) + self.pos_emb(pos)
+            # FP16-safe causal mask (-1e4 avoids FP16 overflow while exp(-1e4) == 0.0)
+            tri = torch.triu(
+                torch.ones((seqlen, seqlen), device=input_ids.device, dtype=torch.bool),
+                diagonal=1,
+            )
+            causal_mask = torch.zeros((1, 1, seqlen, seqlen), device=input_ids.device, dtype=h.dtype)
+            causal_mask = causal_mask.masked_fill(tri.unsqueeze(0).unsqueeze(0), -1e4)
+            head_dim = self.hidden_dim // self.num_heads
+            inv_sqrt_d = 1.0 / math.sqrt(head_dim)
+
+            # Explicit pre-norm Transformer block loop over `self.encoder.layers` parameters
+            # so ONNX opset 17 preserves fully dynamic (batch, seq) axes in FP32/FP16/INT8.
+            for layer in self.encoder.layers:
+                x = layer.norm1(h)
+                qkv = F.linear(x, layer.self_attn.in_proj_weight, layer.self_attn.in_proj_bias)
+                q, k, v = qkv.chunk(3, dim=-1)
+                q = q.reshape(bsz, seqlen, self.num_heads, head_dim).transpose(1, 2)
+                k = k.reshape(bsz, seqlen, self.num_heads, head_dim).transpose(1, 2)
+                v = v.reshape(bsz, seqlen, self.num_heads, head_dim).transpose(1, 2)
+                attn_scores = torch.matmul(q, k.transpose(-2, -1)) * inv_sqrt_d + causal_mask
+                attn_probs = torch.softmax(attn_scores, dim=-1)
+                ctx = torch.matmul(attn_probs, v).transpose(1, 2).reshape(bsz, seqlen, self.hidden_dim)
+                h = h + layer.self_attn.out_proj(ctx)
+                y = layer.norm2(h)
+                h = h + layer.linear2(F.relu(layer.linear1(y)))
+
+            logits = self.head(self.ln_f(h[:, :-1, :]))
+            log_probs = torch.log_softmax(logits.float(), dim=-1)
+            target_ids = input_ids[:, 1:].unsqueeze(-1)
+            token_lp = log_probs.gather(dim=-1, index=target_ids).squeeze(-1)
+            valid = attention_mask[:, 1:].to(dtype=token_lp.dtype)
+            return (token_lp * valid).sum(dim=-1)
+
+    return CharCausalLMReranker()
+
+
+def mine_rerank_groups_from_prod(
+    prod_dir: Path,
+    *,
+    seed: int = 2026,
+    layout_id: str = "Standard14",
+    noise_mode: str = "gaussian_2d",
+) -> tuple[dict[str, list[RerankTrainingGroup]], list[str]]:
+    """Mine real Top-K candidate pools from `ProdBeamDecoder` over strictly isolated splits.
+
+    Returns `(splits_dict, vocab_seed_chars)` where `vocab_seed_chars` are single CJK chars
+    from `core.tndat1` (public dictionary only, zero eval label leakage).
+    """
+    funnel = _load_funnel_module()
+    prod_mod = _load_prod_assets_module()
+    from xiaohe_encoder import DEFAULT_XIAOHE_TABLE_PATH, XiaoheTable
+
+    table = XiaoheTable.load(DEFAULT_XIAOHE_TABLE_PATH)
+    decoder = prod_mod.ProdBeamDecoder.from_dir(prod_dir, table=table)
+    raw_splits = funnel.build_isolated_prod_eval_dataset(table, seed=seed)
+
+    # Seed character vocab from public dictionary single-char entries (top frequent CJK chars)
+    single_chars = sorted(
+        (
+            (float(we["base_log_prob_ln"]), str(we["text"]))
+            for we in decoder.word_entries[3:]
+            if len(str(we["text"])) == 1
+        ),
+        key=lambda x: (-x[0], x[1]),
+    )
+    vocab_seed_chars = [ch for _lp, ch in single_chars[:4500]]
+
+    rust_sx = float(prod_mod.RUST_SIGMA_X)
+    rust_sy = float(prod_mod.RUST_SIGMA_Y)
+    rng = random.Random(seed + 77)
+    cfg = funnel.TouchNoiseConfig(mode=noise_mode, sigma_x=rust_sx, sigma_y=rust_sy)
+
+    groups_by_split: dict[str, list[RerankTrainingGroup]] = {s: [] for s in ALL_SPLITS}
+    for sname in ALL_SPLITS:
+        for item in raw_splits[sname]:
+            target = str(item["text"])
+            code = str(item["code"])
+            keys = funnel.simulate_touch_sequence(layout_id, code, rng, cfg)
+            dec_out = decoder.decode(
+                layout_id,
+                keys,
+                prev_word=item.get("prev_word"),
+                user_state=item.get("user_state"),
+                allow_en_whitelist=False,
+            )
+            cands: list[dict[str, object]] = []
+            for c in dec_out["candidates"]:
+                if c.get("is_en_whitelist"):
+                    continue
+                txt = str(c["text"])
+                cands.append(
+                    {
+                        "text": txt,
+                        "is_full_coverage": bool(c["is_full_coverage"]),
+                        "first_pass_score": _f32(float(c["total_score"])),
+                        "ngram_ln": _f32(float(c["ngram_ln"])),
+                        "touch_ln": _f32(float(c["touch_ln"])),
+                        "user_bonus_ln": _f32(float(c["user_bonus_ln"])),
+                        "label": 1 if (txt == target and bool(c["is_full_coverage"])) else 0,
+                    }
+                )
+            groups_by_split[sname].append(
+                RerankTrainingGroup(
+                    sample_id=str(item["sample_id"]),
+                    query_key=code,
+                    target_text=target,
+                    bucket=str(item["bucket"]),
+                    candidates=tuple(cands),
+                    context_prev=str(item.get("prev_word") or ""),
+                    is_hard_negative=bool(item.get("is_hard_neg", False)),
+                )
+            )
+
+    assert_split_isolation(groups_by_split)
+    return groups_by_split, vocab_seed_chars
+
+
+def _score_texts_ort(
+    session,
+    vocab: CharVocab,
+    items: Sequence[tuple[str, str]],
+    *,
+    batch_size: int = 32,
+) -> list[float]:
+    import numpy as np
+
+    if not items:
+        return []
+    out: list[float] = []
+    for i in range(0, len(items), batch_size):
+        chunk = items[i : i + batch_size]
+        enc = [vocab.encode_candidate(txt, ctx) for txt, ctx in chunk]
+        b_ids, b_mask = vocab.pad_batch(enc)
+        res = session.run(
+            ["seq_logprob_ln"],
+            {
+                "input_ids": np.asarray(b_ids, dtype=np.int64),
+                "attention_mask": np.asarray(b_mask, dtype=np.int64),
+            },
+        )[0]
+        if res.dtype != np.float32:
+            raise AssertionError(f"Expected float32 ONNX output 'seq_logprob_ln', got {res.dtype}")
+        out.extend(float(v) for v in res.tolist())
+    return out
+
+
+def _eval_groups_with_neural_scores(
+    groups: Sequence[RerankTrainingGroup],
+    scores_by_idx: Sequence[dict[int, float]],
+    gamma_neural: float,
+) -> dict[str, object]:
+    """Strict Top-8 full-coverage pool rerank + unified-denominator L3 evaluation."""
+    funnel = _load_funnel_module()
+    base_hits: list[bool] = []
+    rerank_hits: list[bool] = []
+    buckets: list[str] = []
+
+    for grp, sc_map in zip(groups, scores_by_idx):
+        ordered = sorted(
+            [dict(c) for c in grp.candidates],
+            key=lambda c: -float(c.get("first_pass_score", 0.0)),
+        )
+        pool_indices: list[int] = []
+        for idx, c in enumerate(ordered):
+            if bool(c.get("is_full_coverage", False)):
+                pool_indices.append(idx)
+                if len(pool_indices) == POOL_TOP_K_FULL_ONLY:
+                    break
+        base_full = [c for c in ordered if bool(c.get("is_full_coverage", False))]
+        pool_items = [
+            (idx, ordered[idx], float(ordered[idx]["first_pass_score"]) + gamma_neural * sc_map[idx])
+            for idx in pool_indices
+        ]
+        pool_items.sort(key=lambda t: (-t[2], -float(t[1]["first_pass_score"])))
+        reranked = list(ordered)
+        for slot_pos, orig_idx in enumerate(pool_indices):
+            reranked[orig_idx] = pool_items[slot_pos][1]
+        rerank_full = [c for c in reranked if bool(c.get("is_full_coverage", False))]
+
+        base_hits.append(bool(base_full and str(base_full[0]["text"]) == grp.target_text))
+        rerank_hits.append(bool(rerank_full and str(rerank_full[0]["text"]) == grp.target_text))
+        buckets.append(grp.bucket)
+
+    return funnel.compute_l3_metrics(base_hits, rerank_hits, buckets=buckets, seed=2026)
+
+
+def _collect_open_zh_pretrain_sentences(
+    max_samples: int,
+    *,
+    forbidden_texts: set[str],
+    min_len: int = 4,
+    max_len: int = 48,
+) -> tuple[list[str], str]:
+    """Stream clean pure-CJK Chinese sentences from open Wikipedia datasets (zero PII),
+    strictly excluding any sentence matching or containing dev/final_eval targets."""
+    import re
+    from datasets import load_dataset
+
+    cjk_clause_re = re.compile(r"[\u4e00-\u9fff]{4,48}")
+    sources = (
+        ("wikimedia/wikipedia", "20231101.zh", "text"),
+        ("pleisto/wikipedia-cn-20230720-filtered", None, "completion"),
+    )
+    last_err: Exception | None = None
+    for repo_id, cfg, field_name in sources:
+        try:
+            ds = (
+                load_dataset(repo_id, cfg, split="train", streaming=True)
+                if cfg
+                else load_dataset(repo_id, split="train", streaming=True)
+            )
+            sentences: list[str] = []
+            seen: set[str] = set()
+            for row in ds:
+                raw_text = str(row.get(field_name, "") or "")
+                for m in cjk_clause_re.finditer(raw_text):
+                    s = m.group(0)
+                    if not (min_len <= len(s) <= max_len) or s in seen:
+                        continue
+                    # Strict split isolation: never include dev/final_eval target strings
+                    if any(ft and ft in s for ft in forbidden_texts):
+                        continue
+                    seen.add(s)
+                    sentences.append(s)
+                    if len(sentences) >= max_samples:
+                        return sentences, f"{repo_id}" + (f":{cfg}" if cfg else "")
+            if sentences:
+                return sentences, f"{repo_id}" + (f":{cfg}" if cfg else "")
+        except Exception as exc:
+            last_err = exc
+            continue
+    raise RuntimeError(f"Failed to stream open Chinese pre-training corpus: {last_err}")
+
+
+def train_and_export_neural_reranker(
+    prod_dir: Path,
+    out_dir: Path,
+    *,
+    model_id: str = "typeneo_char_causal_lm_v1",
+    layers: int = 2,
+    hidden_dim: int = 128,
+    num_heads: int = 4,
+    max_context_tokens: int = 64,
+    epochs: int = 6,
+    pretrain_corpus_samples: int = 0,
+    pretrain_epochs: int = 2,
+    lr: float = 2e-3,
+    margin: float = 0.5,
+    device: str = "auto",
+    seed: int = 2026,
+) -> dict[str, object]:
+    """Train `CharCausalLMReranker` on isolated `train + hard_neg` splits, export
+    FP32/FP16/INT8 ONNX, run parity & dev-set unified-denominator acceptance."""
+    import numpy as np
+    import onnx
+    import onnxruntime as ort
+    import torch
+    import torch.nn.functional as F
+    from onnxconverter_common import float16
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    torch.manual_seed(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+
+    if device == "auto":
+        dev_obj = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        dev_obj = torch.device(device)
+    use_cuda_amp = dev_obj.type == "cuda"
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    splits, vocab_seed_chars = mine_rerank_groups_from_prod(prod_dir, seed=seed)
+    assert_split_isolation(splits)
+
+    # Optional open-source Chinese causal LM pre-training (strictly isolated from dev/final_eval)
+    pretrain_sentences: list[str] = []
+    pretrain_source: str | None = None
+    pretrain_epoch_losses: list[float] = []
+    if pretrain_corpus_samples > 0:
+        forbidden_eval_texts = {
+            g.target_text.strip()
+            for sp_name in (SPLIT_DEV, SPLIT_FINAL_EVAL)
+            for g in splits[sp_name]
+            if len(g.target_text.strip()) >= 2
+        }
+        pretrain_sentences, pretrain_source = _collect_open_zh_pretrain_sentences(
+            pretrain_corpus_samples,
+            forbidden_texts=forbidden_eval_texts,
+        )
+        print(
+            f"[pretrain] collected {len(pretrain_sentences)} clean ZH sentences from {pretrain_source}",
+            flush=True,
+        )
+
+    # Vocab from public core dict single chars + strictly train/hard_neg texts only
+    train_combined = list(splits[SPLIT_TRAIN]) + list(splits[SPLIT_HARD_NEG])
+    train_extra_chars: list[str] = []
+    for g in train_combined:
+        train_extra_chars.extend(list(g.target_text))
+        train_extra_chars.extend(list(g.context_prev))
+    vocab = CharVocab(list(vocab_seed_chars) + train_extra_chars, max_context_tokens=max_context_tokens)
+
+    model = build_char_causal_lm_reranker(
+        vocab_size=len(vocab),
+        layers=layers,
+        hidden_dim=hidden_dim,
+        num_heads=num_heads,
+        max_context_tokens=max_context_tokens,
+        dropout=0.0,
+    ).to(dev_obj)
+
+    # Stage A: Causal LM pre-training on open-source Chinese sentences (CUDA AMP when available)
+    if pretrain_sentences and pretrain_epochs > 0:
+        pt_enc = [vocab.encode_candidate(s, "") for s in pretrain_sentences]
+        pt_batch_sz = 128 if use_cuda_amp else 32
+        pt_opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+        total_pt_steps = max(1, pretrain_epochs * ((len(pt_enc) + pt_batch_sz - 1) // pt_batch_sz))
+        pt_sched = torch.optim.lr_scheduler.CosineAnnealingLR(pt_opt, T_max=total_pt_steps)
+        scaler = torch.amp.GradScaler("cuda") if use_cuda_amp else None
+
+        model.train()
+        for ep in range(pretrain_epochs):
+            random.shuffle(pt_enc)
+            ep_loss = 0.0
+            steps = 0
+            for i in range(0, len(pt_enc), pt_batch_sz):
+                chunk = pt_enc[i : i + pt_batch_sz]
+                b_ids, b_mask = vocab.pad_batch(chunk)
+                ids_t = torch.tensor(b_ids, dtype=torch.long, device=dev_obj)
+                mask_t = torch.tensor(b_mask, dtype=torch.long, device=dev_obj)
+                tok_cnt = mask_t[:, 1:].sum(dim=-1).clamp(min=1).float()
+                pt_opt.zero_grad(set_to_none=True)
+                if use_cuda_amp and scaler is not None:
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        seq_lp = model(ids_t, mask_t)
+                        nll = (-seq_lp / tok_cnt).mean()
+                    scaler.scale(nll).backward()
+                    scaler.unscale_(pt_opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    scaler.step(pt_opt)
+                    scaler.update()
+                else:
+                    seq_lp = model(ids_t, mask_t)
+                    nll = (-seq_lp / tok_cnt).mean()
+                    nll.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    pt_opt.step()
+                pt_sched.step()
+                ep_loss += float(nll.item())
+                steps += 1
+            avg_pt = round(ep_loss / max(1, steps), 6)
+            pretrain_epoch_losses.append(avg_pt)
+            print(f"[pretrain] epoch {ep + 1}/{pretrain_epochs} nll={avg_pt:.6f}", flush=True)
+
+    # Stage B: Fine-tuning strictly on train + hard_neg (causal LM NLL + pairwise margin loss)
+    ft_lr = lr * 0.3 if pretrain_sentences else lr
+    optimizer = torch.optim.AdamW(model.parameters(), lr=ft_lr, weight_decay=0.01)
+
+    # Pre-encode train + hard_neg LM positives and pairwise ranking tuples
+    lm_samples: list[tuple[list[int], list[int]]] = [
+        vocab.encode_candidate(g.target_text, g.context_prev) for g in train_combined
+    ]
+    pair_samples: list[tuple[tuple[list[int], list[int]], tuple[list[int], list[int]]]] = []
+    for g in train_combined:
+        full_cands = sorted(
+            (c for c in g.candidates if bool(c.get("is_full_coverage", False))),
+            key=lambda c: -float(c["first_pass_score"]),
+        )[:POOL_TOP_K_FULL_ONLY]
+        pos_cands = [c for c in full_cands if int(c["label"]) == 1]
+        neg_cands = [c for c in full_cands if int(c["label"]) == 0]
+        if not pos_cands:
+            pos_enc = vocab.encode_candidate(g.target_text, g.context_prev)
+        else:
+            pos_enc = vocab.encode_candidate(str(pos_cands[0]["text"]), g.context_prev)
+        for nc in neg_cands[:3]:
+            pair_samples.append((pos_enc, vocab.encode_candidate(str(nc["text"]), g.context_prev)))
+
+    # Training loop strictly on train + hard_neg
+    train_losses: list[float] = []
+    model.train()
+    batch_sz = 32
+    for ep in range(epochs):
+        random.shuffle(lm_samples)
+        random.shuffle(pair_samples)
+        ep_loss = 0.0
+        steps = 0
+
+        # 1. Causal LM NLL updates
+        for i in range(0, len(lm_samples), batch_sz):
+            chunk = lm_samples[i : i + batch_sz]
+            b_ids, b_mask = vocab.pad_batch(chunk)
+            ids_t = torch.tensor(b_ids, dtype=torch.long, device=dev_obj)
+            mask_t = torch.tensor(b_mask, dtype=torch.long, device=dev_obj)
+            seq_lp = model(ids_t, mask_t)
+            tok_cnt = mask_t[:, 1:].sum(dim=-1).clamp(min=1).float()
+            nll = (-seq_lp / tok_cnt).mean()
+            optimizer.zero_grad()
+            nll.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            ep_loss += float(nll.item())
+            steps += 1
+
+        # 2. Pairwise smooth margin ranking updates
+        for i in range(0, len(pair_samples), batch_sz):
+            chunk = pair_samples[i : i + batch_sz]
+            p_ids, p_mask = vocab.pad_batch([p for p, _ in chunk])
+            n_ids, n_mask = vocab.pad_batch([n for _, n in chunk])
+            pos_lp = model(
+                torch.tensor(p_ids, dtype=torch.long, device=dev_obj),
+                torch.tensor(p_mask, dtype=torch.long, device=dev_obj),
+            )
+            neg_lp = model(
+                torch.tensor(n_ids, dtype=torch.long, device=dev_obj),
+                torch.tensor(n_mask, dtype=torch.long, device=dev_obj),
+            )
+            rank_loss = F.softplus(margin - (pos_lp - neg_lp)).mean()
+            optimizer.zero_grad()
+            rank_loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            ep_loss += float(rank_loss.item())
+            steps += 1
+
+        train_losses.append(round(ep_loss / max(1, steps), 6))
+
+    model.eval()
+    model_cpu = model.to("cpu")
+
+    # Export ONNX FP32
+    fp32_path = out_dir / "rerank_fp32.onnx"
+    fp16_path = out_dir / "rerank_fp16.onnx"
+    int8_path = out_dir / "rerank_int8.onnx"
+    inferred_tmp = out_dir / "_rerank_fp32_inferred.onnx"
+
+    dummy_ids = torch.tensor(
+        [[vocab.bos_id, 5, 6, 7, vocab.eos_id], [vocab.bos_id, 8, 9, vocab.eos_id, vocab.pad_id]],
+        dtype=torch.long,
+    )
+    dummy_mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 1, 0]], dtype=torch.long)
+    # Disable MHA fastpath during legacy ONNX opset 17 export to avoid fused
+    # aten::_transformer_encoder_layer_fwd which opset 17 cannot lower.
+    prev_fastpath = torch.backends.mha.get_fastpath_enabled()
+    torch.backends.mha.set_fastpath_enabled(False)
+    try:
+        with torch.no_grad():
+            torch.onnx.export(
+                model_cpu,
+                (dummy_ids, dummy_mask),
+                str(fp32_path),
+                dynamo=False,
+                opset_version=17,
+                input_names=["input_ids", "attention_mask"],
+                output_names=["seq_logprob_ln"],
+                dynamic_axes={
+                    "input_ids": {0: "batch", 1: "seq"},
+                    "attention_mask": {0: "batch", 1: "seq"},
+                    "seq_logprob_ln": {0: "batch"},
+                },
+            )
+    finally:
+        torch.backends.mha.set_fastpath_enabled(prev_fastpath)
+
+    # Export ONNX FP16 (keep_io_types=True so IO stays int64/float32; dynamically keep the
+    # post-head Cast->LogSoftmax->GatherElements->Mul->ReduceSum tail in FP32 to avoid
+    # Cast/Mul dtype mismatch and log_softmax overflow while keeping all embeddings &
+    # Transformer blocks in FP16 (~50% size reduction)).
+    fp32_model = onnx.load(str(fp32_path))
+    onnx.checker.check_model(fp32_model)
+    tail_block_nodes: list[str] = []
+    ls_indices = [i for i, n in enumerate(fp32_model.graph.node) if n.op_type == "LogSoftmax"]
+    if ls_indices:
+        start_idx = ls_indices[0]
+        ls_inputs = set(fp32_model.graph.node[start_idx].input)
+        for j in range(start_idx - 1, -1, -1):
+            prev_node = fp32_model.graph.node[j]
+            if prev_node.op_type == "Cast" and any(o in ls_inputs for o in prev_node.output):
+                start_idx = j
+                break
+        tail_block_nodes = [
+            n.name for n in fp32_model.graph.node[start_idx:] if n.op_type != "Constant" and n.name
+        ]
+    fp16_model = float16.convert_float_to_float16(
+        fp32_model,
+        keep_io_types=True,
+        node_block_list=tail_block_nodes or None,
+    )
+    # Restore graph outputs that were FLOAT in fp32_model: onnxconverter_common runs
+    # process_node_in_block_list before process_graph_output, so blocking /ReduceSum
+    # leaves a trailing Cast(to=FLOAT16) on seq_logprob_ln.
+    fp32_float_outputs = {
+        o.name
+        for o in fp32_model.graph.output
+        if o.type.tensor_type.elem_type == onnx.TensorProto.FLOAT
+    }
+    graph = fp16_model.graph
+    for out_vi in graph.output:
+        if out_vi.name not in fp32_float_outputs:
+            continue
+        out_vi.type.tensor_type.elem_type = onnx.TensorProto.FLOAT
+        cast_idx = None
+        for idx_n, node in enumerate(graph.node):
+            if (
+                node.op_type == "Cast"
+                and list(node.output) == [out_vi.name]
+                and any(
+                    a.name == "to" and a.i == onnx.TensorProto.FLOAT16
+                    for a in node.attribute
+                )
+            ):
+                cast_idx = idx_n
+                break
+        if cast_idx is not None:
+            cast_node = graph.node[cast_idx]
+            src_name = cast_node.input[0]
+            other_readers = sum(
+                1 for idx_n, n in enumerate(graph.node) if idx_n != cast_idx and src_name in n.input
+            )
+            if other_readers == 0:
+                for prod in graph.node:
+                    for oi, o_name in enumerate(prod.output):
+                        if o_name == src_name:
+                            prod.output[oi] = out_vi.name
+                del graph.node[cast_idx]
+                for vi_i in range(len(graph.value_info) - 1, -1, -1):
+                    if graph.value_info[vi_i].name == src_name:
+                        del graph.value_info[vi_i]
+    onnx.checker.check_model(fp16_model)
+    for out_vi in fp16_model.graph.output:
+        if out_vi.name in fp32_float_outputs:
+            assert out_vi.type.tensor_type.elem_type == onnx.TensorProto.FLOAT, (
+                f"FP16 graph output {out_vi.name!r} must remain FLOAT"
+            )
+    onnx.save(fp16_model, str(fp16_path))
+
+    # Export ONNX INT8 dynamic quantization (MatMul/Gemm)
+    onnx.shape_inference.infer_shapes_path(str(fp32_path), str(inferred_tmp))
+    quantize_dynamic(
+        model_input=str(inferred_tmp),
+        model_output=str(int8_path),
+        op_types_to_quantize=["MatMul", "Gemm"],
+        weight_type=QuantType.QInt8,
+    )
+    if inferred_tmp.exists():
+        inferred_tmp.unlink()
+
+    # Save char vocab
+    vocab_path = out_dir / "char_vocab.json"
+    vocab_path.write_text(json.dumps(vocab.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Collect dev Top-8 full-coverage candidate texts for parity & acceptance
+    dev_groups = splits[SPLIT_DEV]
+    flat_items: list[tuple[str, str]] = []
+    group_slices: list[tuple[list[int], int, int]] = []
+    for grp in dev_groups:
+        ordered = sorted(
+            [dict(c) for c in grp.candidates],
+            key=lambda c: -float(c.get("first_pass_score", 0.0)),
+        )
+        pool_indices: list[int] = []
+        start_i = len(flat_items)
+        for idx, c in enumerate(ordered):
+            if bool(c.get("is_full_coverage", False)):
+                pool_indices.append(idx)
+                flat_items.append((str(c["text"]), grp.context_prev))
+                if len(pool_indices) == POOL_TOP_K_FULL_ONLY:
+                    break
+        group_slices.append((pool_indices, start_i, len(flat_items)))
+
+    # PyTorch FP32 reference scores
+    pt_scores: list[float] = []
+    with torch.no_grad():
+        for i in range(0, len(flat_items), 32):
+            chunk = flat_items[i : i + 32]
+            enc = [vocab.encode_candidate(txt, ctx) for txt, ctx in chunk]
+            b_ids, b_mask = vocab.pad_batch(enc)
+            out_t = model_cpu(
+                torch.tensor(b_ids, dtype=torch.long),
+                torch.tensor(b_mask, dtype=torch.long),
+            )
+            pt_scores.extend(float(v) for v in out_t.tolist())
+
+    # ORT inference for FP32, FP16, INT8
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = 1
+    ort_scores: dict[str, list[float]] = {}
+    for label, mpath in (("fp32", fp32_path), ("fp16", fp16_path), ("int8", int8_path)):
+        sess = ort.InferenceSession(str(mpath), sess_options=so, providers=["CPUExecutionProvider"])
+        ort_scores[label] = _score_texts_ort(sess, vocab, flat_items, batch_size=32)
+
+    pt_vs_ort_fp32_max = max(abs(a - b) for a, b in zip(pt_scores, ort_scores["fp32"])) if pt_scores else 0.0
+    assert pt_vs_ort_fp32_max < 1e-4, f"PyTorch vs ORT FP32 mismatch too large: {pt_vs_ort_fp32_max}"
+
+    def unpack_scores(flat_sc: Sequence[float]) -> list[dict[int, float]]:
+        out_maps: list[dict[int, float]] = []
+        for pool_indices, s_i, e_i in group_slices:
+            mp = {orig_idx: float(flat_sc[s_i + k]) for k, orig_idx in enumerate(pool_indices)}
+            out_maps.append(mp)
+        return out_maps
+
+    def top1_agreement_vs_fp32(variant_scores: Sequence[float]) -> float:
+        agree = 0
+        total = 0
+        for pool_indices, s_i, e_i in group_slices:
+            if not pool_indices:
+                continue
+            f_slice = ort_scores["fp32"][s_i:e_i]
+            v_slice = variant_scores[s_i:e_i]
+            if int(np.argmax(f_slice)) == int(np.argmax(v_slice)):
+                agree += 1
+            total += 1
+        return agree / max(1, total)
+
+    def quant_loss_vs_fp32(label: str) -> dict[str, object]:
+        vs = ort_scores[label]
+        diffs = [abs(a - b) for a, b in zip(ort_scores["fp32"], vs)]
+        return {
+            "float_to_quant_max_abs_err_ln": float(max(diffs)) if diffs else 0.0,
+            "float_to_quant_mean_abs_err_ln": float(sum(diffs) / max(1, len(diffs))),
+            "top1_agreement_vs_fp32": float(top1_agreement_vs_fp32(vs)),
+        }
+
+    # Calibrate gamma_neural on dev set strictly using FP32 ORT scores
+    gamma_grid = [0.0, 0.02, 0.05, 0.1, 0.15, 0.25, 0.4, 0.6, 0.8, 1.0]
+    fp32_maps = unpack_scores(ort_scores["fp32"])
+    best_gamma = 0.0
+    best_delta = -1e9
+    best_dev_metrics: dict[str, object] = {}
+    gamma_sweep: list[dict[str, object]] = []
+    for g_val in gamma_grid:
+        m = _eval_groups_with_neural_scores(dev_groups, fp32_maps, g_val)
+        gamma_sweep.append(
+            {
+                "gamma_neural": g_val,
+                "base_top1": m["base_top1"],
+                "rerank_top1": m["rerank_top1"],
+                "delta_top1": m["delta_top1"],
+                "n_rescued": m["n_rescued"],
+                "n_regressed": m["n_regressed"],
+            }
+        )
+        if float(m["delta_top1"]) > best_delta or (
+            float(m["delta_top1"]) == best_delta and g_val < best_gamma
+        ):
+            best_delta = float(m["delta_top1"])
+            best_gamma = g_val
+            best_dev_metrics = m
+
+    # Evaluate FP16 & INT8 on dev at calibrated gamma_neural
+    variant_dev_metrics: dict[str, dict[str, object]] = {}
+    for label in ("fp32", "fp16", "int8"):
+        variant_dev_metrics[label] = _eval_groups_with_neural_scores(
+            dev_groups, unpack_scores(ort_scores[label]), best_gamma
+        )
+
+    # Build variants dict & select canonical mobile artifact (INT8 if agreement >= 0.90, else FP16)
+    variants: dict[str, dict[str, object]] = {}
+    for label, mpath in (("fp32", fp32_path), ("fp16", fp16_path), ("int8", int8_path)):
+        raw_b = mpath.read_bytes()
+        ql = quant_loss_vs_fp32(label)
+        variants[label] = {
+            "file": mpath.name,
+            "sha256": sha256_hex(raw_b),
+            "size_bytes": len(raw_b),
+            "dtype": label,
+            **ql,
+            "dev_delta_top1": variant_dev_metrics[label]["delta_top1"],
+            "dev_base_top1": variant_dev_metrics[label]["base_top1"],
+            "dev_rerank_top1": variant_dev_metrics[label]["rerank_top1"],
+        }
+
+    canonical_dtype = (
+        "int8" if float(variants["int8"]["top1_agreement_vs_fp32"]) >= 0.90 else "fp16"
+    )
+    canonical_var = variants[canonical_dtype]
+
+    # Self-describing rerank_manifest.json containing BOTH Rust RerankModelManifest AND schema neural_rerank fields
+    rerank_manifest = {
+        # Rust RerankModelManifest fields
+        "schema_version": 1,
+        "model_id": model_id,
+        "gamma_neural": float(best_gamma),
+        "max_pool_size": POOL_TOP_K_FULL_ONLY,
+        "latency_guard_ms": 50.0,
+        "candidate_biases": {},
+        # asset_manifest.schema.json neural_rerank fields
+        "runtime": "onnxruntime",
+        "file": canonical_var["file"],
+        "sha256": canonical_var["sha256"],
+        "dtype": canonical_dtype,
+        "layers": int(layers),
+        "hidden_dim": int(hidden_dim),
+        "num_heads": int(num_heads),
+        "max_context_tokens": int(max_context_tokens),
+        "pool_top_k_full_only": POOL_TOP_K_FULL_ONLY,
+        "pool_boundary_strict": POOL_BOUNDARY_STRICT,
+        "size_bytes_trend_only": int(canonical_var["size_bytes"]),
+        "tokenizer": {
+            "type": "char_level",
+            "file": vocab_path.name,
+            "sha256": sha256_hex(vocab_path.read_bytes()),
+            "vocab_size": len(vocab),
+            "pad_id": vocab.pad_id,
+            "unk_id": vocab.unk_id,
+            "bos_id": vocab.bos_id,
+            "eos_id": vocab.eos_id,
+        },
+        "variants": variants,
+    }
+    manifest_path = out_dir / "rerank_manifest.json"
+    manifest_path.write_text(json.dumps(rerank_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Validate merged neural_rerank block against prod_v1/asset_manifest.json
+    prod_manifest_path = prod_dir / "asset_manifest.json"
+    if prod_manifest_path.is_file():
+        prod_manifest = json.loads(prod_manifest_path.read_text(encoding="utf-8"))
+        merged = dict(prod_manifest)
+        merged["neural_rerank"] = {
+            "model_id": rerank_manifest["model_id"],
+            "runtime": rerank_manifest["runtime"],
+            "file": rerank_manifest["file"],
+            "sha256": rerank_manifest["sha256"],
+            "dtype": rerank_manifest["dtype"],
+            "layers": rerank_manifest["layers"],
+            "hidden_dim": rerank_manifest["hidden_dim"],
+            "max_context_tokens": rerank_manifest["max_context_tokens"],
+            "pool_top_k_full_only": POOL_TOP_K_FULL_ONLY,
+            "pool_boundary_strict": POOL_BOUNDARY_STRICT,
+            "size_bytes_trend_only": rerank_manifest["size_bytes_trend_only"],
+        }
+        validate_manifest(merged, DEFAULT_MANIFEST_SCHEMA_PATH)
+
+    # Export float_reference.json (ORT FP32 deterministic ln reference scores)
+    ref_cases: list[dict[str, object]] = []
+    for grp, (pool_indices, s_i, e_i) in zip(dev_groups, group_slices):
+        ordered = sorted(
+            [dict(c) for c in grp.candidates],
+            key=lambda c: -float(c.get("first_pass_score", 0.0)),
+        )
+        pool_set = set(pool_indices)
+        sc_lookup = {orig_idx: float(ort_scores["fp32"][s_i + k]) for k, orig_idx in enumerate(pool_indices)}
+        c_entries: list[dict[str, object]] = []
+        for idx, c in enumerate(ordered):
+            in_pool = idx in pool_set
+            c_entries.append(
+                {
+                    "text": str(c["text"]),
+                    "is_full_coverage": bool(c.get("is_full_coverage", False)),
+                    "in_rerank_pool": in_pool,
+                    "first_pass_score": _f32(float(c.get("first_pass_score", 0.0))),
+                    "neural_ln": _f32(sc_lookup[idx]) if in_pool else None,
+                }
+            )
+        ref_cases.append(
+            {
+                "sample_id": grp.sample_id,
+                "context_prev": grp.context_prev,
+                "target_text": grp.target_text,
+                "pool_top_k_full_only": POOL_TOP_K_FULL_ONLY,
+                "pool_boundary_strict": POOL_BOUNDARY_STRICT,
+                "candidates": c_entries,
+            }
+        )
+
+    float_ref = {
+        "model_id": model_id,
+        "fp32_onnx_sha256": variants["fp32"]["sha256"],
+        "log_base": "ln",
+        "pool_top_k_full_only": POOL_TOP_K_FULL_ONLY,
+        "pool_boundary_strict": POOL_BOUNDARY_STRICT,
+        "pytorch_vs_ort_fp32_max_abs_err_ln": float(pt_vs_ort_fp32_max),
+        "same_quantized_cross_end_max_abs_err": 1e-5,
+        "report_float_to_quant_loss_separately": True,
+        "cases": ref_cases,
+    }
+    (out_dir / "float_reference.json").write_text(
+        json.dumps(float_ref, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    dev_eval_report = {
+        "schema_version": 1,
+        "model_id": model_id,
+        "device_used": str(dev_obj),
+        "architecture": {
+            "layers": int(layers),
+            "hidden_dim": int(hidden_dim),
+            "num_heads": int(num_heads),
+            "max_context_tokens": int(max_context_tokens),
+            "vocab_size": len(vocab),
+        },
+        "split_sizes": {k: len(v) for k, v in splits.items()},
+        "pretrain_source": pretrain_source,
+        "pretrain_sentence_count": len(pretrain_sentences),
+        "pretrain_epochs": int(pretrain_epochs) if pretrain_sentences else 0,
+        "pretrain_epoch_losses": pretrain_epoch_losses,
+        "train_epochs": int(epochs),
+        "train_pair_count": len(pair_samples),
+        "train_epoch_losses": train_losses,
+        "calibrated_gamma_neural": float(best_gamma),
+        "gamma_sweep_dev": gamma_sweep,
+        "pytorch_vs_ort_fp32_max_abs_err_ln": float(pt_vs_ort_fp32_max),
+        "variants": variants,
+        "dev_metrics_fp32": variant_dev_metrics["fp32"],
+        "dev_metrics_fp16": variant_dev_metrics["fp16"],
+        "dev_metrics_int8": variant_dev_metrics["int8"],
+        "canonical_dtype": canonical_dtype,
+        "pool_top_k_full_only": POOL_TOP_K_FULL_ONLY,
+        "pool_boundary_strict": POOL_BOUNDARY_STRICT,
+        "final_eval_untouched": True,
+    }
+    (out_dir / "dev_eval_report.json").write_text(
+        json.dumps(dev_eval_report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    return {
+        "model_id": model_id,
+        "out_dir": str(out_dir),
+        "architecture": dev_eval_report["architecture"],
+        "split_sizes": dev_eval_report["split_sizes"],
+        "pretrain_sentence_count": len(pretrain_sentences),
+        "pretrain_epoch_losses": pretrain_epoch_losses,
+        "calibrated_gamma_neural": float(best_gamma),
+        "pytorch_vs_ort_fp32_max_abs_err_ln": float(pt_vs_ort_fp32_max),
+        "canonical_dtype": canonical_dtype,
+        "variants": variants,
+        "dev_delta_top1_fp32": best_dev_metrics["delta_top1"],
+        "dev_mcnemar_p": best_dev_metrics["mcnemar"]["p_value"],
+    }
 
 
 if __name__ == "__main__":

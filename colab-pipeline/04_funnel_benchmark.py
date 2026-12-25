@@ -1114,13 +1114,538 @@ def run_funnel_benchmark(
     }
 
 
+# ==================== Isolated Production Eval Dataset (400+ Zero-PII) ====================
+
+_PII_RE_DIGITS = r"\d{7,}"
+
+
+def _verify_zero_pii_text(text: str) -> None:
+    import re
+
+    if "@" in text or re.search(_PII_RE_DIGITS, text):
+        raise ValueError(f"Potential PII detected in eval text: {text!r}")
+
+
+def _build_prod_eval_raw_items(table: XiaoheTable) -> list[dict[str, object]]:
+    """Build 440+ strictly distinct, zero-PII, Xiaohe-410-validated Chinese eval items."""
+    items: list[dict[str, object]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    def add_item(
+        text: str,
+        pinyin_tokens: Sequence[str],
+        bucket: str,
+        *,
+        is_hard_neg: bool = False,
+        prev_word: str | None = None,
+        user_state: Mapping[str, object] | None = None,
+    ) -> None:
+        _verify_zero_pii_text(text)
+        if len(text) != len(pinyin_tokens):
+            raise ValueError(f"Length mismatch for {text!r}: {pinyin_tokens!r}")
+        syls = tuple(table.full_pinyin_to_code(p) for p in pinyin_tokens)
+        code = "".join(syls)
+        key = (code, text)
+        if key in seen_pairs:
+            return
+        seen_pairs.add(key)
+        items.append(
+            {
+                "text": text,
+                "pinyin": list(pinyin_tokens),
+                "syllables": syls,
+                "code": code,
+                "bucket": bucket,
+                "is_hard_neg": is_hard_neg,
+                "prev_word": prev_word,
+                "user_state": dict(user_state) if user_state else None,
+            }
+        )
+
+    # 1. Short (2-char) everyday words (~105 items)
+    short_raw: list[tuple[str, str, bool]] = [
+        ("你好", "ni hao", False), ("谢谢", "xie xie", False), ("再见", "zai jian", False),
+        ("晚安", "wan an", False), ("早上", "zao shang", False), ("上午", "shang wu", False),
+        ("中午", "zhong wu", False), ("下午", "xia wu", False), ("晚上", "wan shang", False),
+        ("今天", "jin tian", False), ("明天", "ming tian", False), ("昨天", "zuo tian", False),
+        ("现在", "xian zai", False), ("时间", "shi jian", False), ("问题", "wen ti", False),
+        ("工作", "gong zuo", False), ("学习", "xue xi", False), ("公司", "gong si", False),
+        ("朋友", "peng you", False), ("家人", "jia ren", False), ("孩子", "hai zi", False),
+        ("老师", "lao shi", False), ("学生", "xue sheng", False), ("医生", "yi sheng", False),
+        ("地方", "di fang", False), ("城市", "cheng shi", False), ("国家", "guo jia", False),
+        ("中国", "zhong guo", False), ("北京", "bei jing", False), ("上海", "shang hai", False),
+        ("深圳", "shen zhen", False), ("广州", "guang zhou", False), ("杭州", "hang zhou", False),
+        ("成都", "cheng du", False), ("武汉", "wu han", False), ("南京", "nan jing", False),
+        ("西安", "xi an", False), ("天津", "tian jin", False), ("苏州", "su zhou", False),
+        ("天气", "tian qi", False), ("下雨", "xia yu", False), ("阳光", "yang guang", False),
+        ("空气", "kong qi", False), ("温度", "wen du", False), ("季节", "ji jie", False),
+        ("手机", "shou ji", False), ("电脑", "dian nao", False), ("键盘", "jian pan", False),
+        ("屏幕", "ping mu", False), ("网络", "wang luo", False), ("软件", "ruan jian", False),
+        ("硬件", "ying jian", False), ("系统", "xi tong", False), ("版本", "ban ben", False),
+        ("更新", "geng xin", False), ("下载", "xia zai", False), ("安装", "an zhuang", False),
+        ("设置", "she zhi", False), ("确认", "que ren", False), ("取消", "qu xiao", False),
+        ("返回", "fan hui", False), ("保存", "bao cun", False), ("删除", "shan chu", False),
+        ("备份", "bei fen", False), ("恢复", "hui fu", False), ("搜索", "sou suo", False),
+        ("密码", "mi ma", False), ("隐私", "yin si", False), ("安全", "an quan", False),
+        ("数据", "shu ju", False), ("模型", "mo xing", False), ("算法", "suan fa", False),
+        ("代码", "dai ma", False), ("测试", "ce shi", False), ("发布", "fa bu", False),
+        ("项目", "xiang mu", False), ("文件", "wen jian", False), ("消息", "xiao xi", False),
+        ("会议", "hui yi", False), ("计划", "ji hua", False), ("报告", "bao gao", False),
+        ("讨论", "tao lun", False), ("分析", "fen xi", True), ("非常", "fei chang", True),
+        ("开始", "kai shi", False), ("完成", "wan cheng", False), ("准备", "zhun bei", False),
+        ("已经", "yi jing", False), ("因为", "yin wei", False), ("所以", "suo yi", False),
+        ("但是", "dan shi", False), ("可以", "ke yi", False), ("没有", "mei you", False),
+        ("知道", "zhi dao", False), ("觉得", "jue de", False), ("喜欢", "xi huan", False),
+        ("希望", "xi wang", False), ("应该", "ying gai", False), ("需要", "xu yao", False),
+        ("小河", "xiao he", True), ("小鹤", "xiao he", True), ("双拼", "shuang pin", False),
+        ("词库", "ci ku", False), ("语音", "yu yin", False), ("结果", "jie guo", False),
+    ]
+    for w, py, hn in short_raw:
+        add_item(w, py.split(), BUCKET_SHORT, is_hard_neg=hn)
+
+    # 2. 3-4 char words / idioms / phrases (~105 items)
+    c34_raw: list[tuple[str, str, bool]] = [
+        ("人工智能", "ren gong zhi neng", True), ("机器学习", "ji qi xue xi", False),
+        ("深度学习", "shen du xue xi", False), ("自然语言", "zi ran yu yan", False),
+        ("输入法", "shu ru fa", True), ("语音识别", "yu yin shi bie", False),
+        ("数据分析", "shu ju fen xi", False), ("信息安全", "xin xi an quan", False),
+        ("隐私保护", "yin si bao hu", False), ("软件工程", "ruan jian gong cheng", False),
+        ("操作系统", "cao zuo xi tong", False), ("移动应用", "yi dong ying yong", False),
+        ("智能手机", "zhi neng shou ji", False), ("个人电脑", "ge ren dian nao", False),
+        ("云计算", "yun ji suan", False), ("大数据", "da shu ju", False),
+        ("物联网", "wu lian wang", False), ("区块链", "qu kuai lian", False),
+        ("数据库", "shu ju ku", False), ("服务器", "fu wu qi", False),
+        ("浏览器", "liu lan qi", False), ("客户端", "ke hu duan", False),
+        ("源代码", "yuan dai ma", False), ("版本号", "ban ben hao", False),
+        ("用户界面", "yong hu jie mian", False), ("用户体验", "yong hu ti yan", False),
+        ("性能优化", "xing neng you hua", False), ("单元测试", "dan yuan ce shi", False),
+        ("持续集成", "chi xu ji cheng", False), ("自动化", "zi dong hua", False),
+        ("早上好", "zao shang hao", False), ("晚上好", "wan shang hao", False),
+        ("不客气", "bu ke qi", False), ("没关系", "mei guan xi", False),
+        ("对不起", "dui bu qi", False), ("没问题", "mei wen ti", False),
+        ("差不多", "cha bu duo", False), ("越来越", "yue lai yue", False),
+        ("怎么办", "zen me ban", False), ("为什么", "wei shen me", False),
+        ("多少钱", "duo shao qian", False), ("在哪里", "zai na li", False),
+        ("下星期", "xia xing qi", False), ("上个月", "shang ge yue", False),
+        ("今年底", "jin nian di", False), ("节假日", "jie jia ri", False),
+        ("工作日", "gong zuo ri", False), ("双休日", "shuang xiu ri", False),
+        ("办公室", "ban gong shi", False), ("会议室", "hui yi shi", False),
+        ("图书馆", "tu shu guan", False), ("博物馆", "bo wu guan", False),
+        ("火车站", "huo che zhan", False), ("飞机场", "fei ji chang", False),
+        ("地铁站", "di tie zhan", False), ("停车场", "ting che chang", False),
+        ("红绿灯", "hong lv deng", True), ("斑马线", "ban ma xian", False),
+        ("人行道", "ren xing dao", False), ("高架桥", "gao jia qiao", False),
+        ("咖啡馆", "ka fei guan", False), ("便利店", "bian li dian", False),
+        ("电影院", "dian ying yuan", False), ("健身房", "jian shen fang", False),
+        ("运动场", "yun dong chang", False), ("体育馆", "ti yu guan", False),
+        ("游泳池", "you yong chi", False), ("羽毛球", "yu mao qiu", False),
+        ("乒乓球", "ping pang qiu", False), ("羽毛球拍", "yu mao qiu pai", False),
+        ("身体健康", "shen ti jian kang", False), ("心想事成", "xin xiang shi cheng", False),
+        ("一路顺风", "yi lu shun feng", False), ("工作顺利", "gong zuo shun li", False),
+        ("天天开心", "tian tian kai xin", False), ("好好学习", "hao hao xue xi", False),
+        ("努力工作", "nu li gong zuo", False), ("注意安全", "zhu yi an quan", False),
+        ("保持联系", "bao chi lian xi", False), ("随时欢迎", "sui shi huan ying", False),
+        ("一帆风顺", "yi fan feng shun", False), ("马到成功", "ma dao cheng gong", False),
+        ("实事求是", "shi shi qiu shi", False), ("循序渐进", "xun xu jian jin", False),
+        ("精益求精", "jing yi qiu jing", False), ("与时俱进", "yu shi ju jin", False),
+        ("举一反三", "ju yi fan san", False), ("胸有成竹", "xiong you cheng zhu", False),
+        ("水落石出", "shui luo shi chu", False), ("画龙点睛", "hua long dian jing", False),
+        ("雪中送炭", "xue zhong song tan", False), ("锦上添花", "jin shang tian hua", False),
+        ("一举两得", "yi ju liang de", False), ("半途而废", "ban tu er fei", False),
+        ("不可思议", "bu ke si yi", False), ("众所周知", "zhong suo zhou zhi", False),
+        ("毫无疑问", "hao wu yi wen", False), ("理所当然", "li suo dang ran", False),
+        ("显而易见", "xian er yi jian", False), ("脚踏实地", "jiao ta shi di", False),
+        ("持之以恒", "chi zhi yi heng", False), ("迎刃而解", "ying ren er jie", False),
+        ("一石二鸟", "yi shi er niao", False), ("温故知新", "wen gu zhi xin", False),
+        ("开源节流", "kai yuan jie liu", False), ("事半功倍", "shi ban gong bei", False),
+        ("非常喜欢", "fei chang xi huan", True), ("非常感谢", "fei chang gan xie", True),
+    ]
+    for w, py, hn in c34_raw:
+        add_item(w, py.split(), BUCKET_3_4CHAR, is_hard_neg=hn)
+
+    # 3. Long clauses / short sentences (5-8 chars, ~88 items)
+    long_raw: list[tuple[str, str, bool]] = [
+        ("你在打什么", "ni zai da shen me", True),
+        ("你在发什么", "ni zai fa shen me", True),
+        ("你在看什么", "ni zai kan shen me", False),
+        ("你在想什么", "ni zai xiang shen me", False),
+        ("你在做什么", "ni zai zuo shen me", False),
+        ("你在说什么", "ni zai shuo shen me", False),
+        ("你在听什么", "ni zai ting shen me", False),
+        ("今天天气很好", "jin tian tian qi hen hao", False),
+        ("明天会下雨吗", "ming tian hui xia yu ma", False),
+        ("我们一起去吧", "wo men yi qi qu ba", False),
+        ("你什么时候到", "ni shen me shi hou dao", False),
+        ("我马上就到了", "wo ma shang jiu dao le", False),
+        ("这个问题很难", "zhe ge wen ti hen nan", False),
+        ("已经解决了啊", "yi jing jie jue le a", False),
+        ("请发给我看看", "qing fa gei wo kan kan", False),
+        ("我先保存一下", "wo xian bao cun yi xia", False),
+        ("记得早点休息", "ji de zao dian xiu xi", False),
+        ("注意保暖防寒", "zhu yi bao nuan fang han", False),
+        ("晚上想吃什么", "wan shang xiang chi shen me", False),
+        ("中午吃面条吧", "zhong wu chi mian tiao ba", False),
+        ("早上喝了豆浆", "zao shang he le dou jiang", False),
+        ("今天工作很忙", "jin tian gong zuo hen mang", False),
+        ("明天上午开会", "ming tian shang wu kai hui", False),
+        ("下午讨论方案", "xia wu tao lun fang an", False),
+        ("项目进展顺利", "xiang mu jin zhan shun li", False),
+        ("代码已经提交", "dai ma yi jing ti jiao", False),
+        ("测试全部通过", "ce shi quan bu tong guo", False),
+        ("版本更新完成", "ban ben geng xin wan cheng", False),
+        ("请确认一下吧", "qing que ren yi xia ba", False),
+        ("我有点不太懂", "wo you dian bu tai dong", False),
+        ("你能再说一遍", "ni neng zai shuo yi bian", False),
+        ("这个设计不错", "zhe ge she ji bu cuo", False),
+        ("感觉非常流畅", "gan jue fei chang liu chang", False),
+        ("输入速度很快", "shu ru su du hen kuai", False),
+        ("小鹤双拼好用", "xiao he shuang pin hao yong", False),
+        ("手机还有电量", "shou ji hai you dian liang", False),
+        ("电脑需要重启", "dian nao xu yao chong qi", False),
+        ("网络信号不好", "wang luo xin hao bu hao", False),
+        ("文件已经上传", "wen jian yi jing shang chuan", False),
+        ("下载速度挺快", "xia zai su du ting kuai", False),
+        ("备份非常安全", "bei fen fei chang an quan", False),
+        ("隐私非常重要", "yin si fei chang zhong yao", False),
+        ("谢谢你的帮助", "xie xie ni de bang zhu", False),
+        ("周末去爬山吧", "zhou mo qu pa shan ba", False),
+        ("公园风景很美", "gong yuan feng jing hen mei", False),
+        ("小河水流清澈", "xiao he shui liu qing che", True),
+        ("天气越来越冷", "tian qi yue lai yue leng", False),
+        ("春暖花开真美", "chun nuan hua kai zhen mei", False),
+        ("秋高气爽好天", "qiu gao qi shuang hao tian", False),
+        ("大家一起努力", "da jia yi qi nu li", False),
+        ("坚持就是胜利", "jian chi jiu shi sheng li", False),
+        ("时间过得真快", "shi jian guo de zhen kuai", False),
+        ("明天还要早起", "ming tian hai yao zao qi", False),
+        ("早睡早起身体", "zao shui zao qi shen ti", False),
+        ("每天坚持锻炼", "mei tian jian chi duan lian", False),
+        ("学习新的知识", "xue xi xin de zhi shi", False),
+        ("不断提升自己", "bu duan ti sheng zi ji", False),
+        ("保持良好心态", "bao chi liang hao xin tai", False),
+        ("做事要认真点", "zuo shi yao ren zhen dian", False),
+        ("细节决定成败", "xi jie jue ding cheng bai", False),
+        ("数据非常准确", "shu ju fei chang zhun que", False),
+        ("模型效果不错", "mo xing xiao guo bu cuo", False),
+        ("训练已经完成", "xun lian yi jing wan cheng", False),
+        ("准备开始评估", "zhun bei kai shi ping gu", False),
+        ("结果令人满意", "jie guo ling ren man yi", False),
+        ("我们重新分析", "wo men chong xin fen xi", False),
+        ("请稍等一分钟", "qing shao deng yi fen zhong", False),
+        ("马上就能完成", "ma shang jiu neng wan cheng", False),
+        ("你觉得怎么样", "ni jue de zen me yang", False),
+        ("我觉得很合理", "wo jue de hen he li", False),
+        ("方案需要修改", "fang an xu yao xiu gai", False),
+        ("重点在于体验", "zhong dian zai yu ti yan", False),
+        ("语音输入方便", "yu yin shu ru fang bian", False),
+        ("键盘手感舒适", "jian pan shou gan shu shi", False),
+        ("希望一切顺利", "xi wang yi qie shun li", False),
+        ("祝你工作愉快", "zhu ni gong zuo yu kuai", False),
+        ("欢迎下次再来", "huan ying xia ci zai lai", False),
+        ("路上注意安全", "lu shang zhu yi an quan", False),
+        ("到了告诉我啊", "dao le gao su wo a", False),
+        ("晚安做个好梦", "wan an zuo ge hao meng", False),
+        ("我想去旅游了", "wo xiang qu lv you le", True),
+        ("这本书很好看", "zhe ben shu hen hao kan", False),
+        ("音乐让人放松", "yin yue rang ren fang song", False),
+        ("咖啡味道不错", "ka fei wei dao bu cuo", False),
+        ("茶香四溢很好", "cha xiang si yi hen hao", False),
+        ("窗外下着小雨", "chuang wai xia zhe xiao yu", False),
+        ("阳光洒满房间", "yang guang sa man fang jian", False),
+        ("一切都在变好", "yi qie dou zai bian hao", False),
+    ]
+    for w, py, hn in long_raw:
+        add_item(w, py.split(), BUCKET_LONG, is_hard_neg=hn)
+
+    # 4. Synthetic fictional Chinese names (ZERO real PII, ~84 items)
+    surnames = [
+        ("陈", "chen"), ("林", "lin"), ("周", "zhou"), ("吴", "wu"),
+        ("徐", "xu"), ("孙", "sun"), ("马", "ma"), ("朱", "zhu"),
+        ("胡", "hu"), ("郭", "guo"), ("何", "he"), ("高", "gao"),
+    ]
+    givens = [
+        ("明轩", ("ming", "xuan")), ("思远", ("si", "yuan")), ("嘉禾", ("jia", "he")),
+        ("宇航", ("yu", "hang")), ("雨晴", ("yu", "qing")), ("子墨", ("zi", "mo")),
+        ("清妍", ("qing", "yan")),
+    ]
+    for idx_s, (sc, sp) in enumerate(surnames):
+        for idx_g, (gw, gp) in enumerate(givens):
+            full_name = sc + gw
+            py = [sp, gp[0], gp[1]]
+            is_hn = (full_name == "陈明轩") or ((idx_s + idx_g) % 5 == 0)
+            prev_w = "去见" if full_name == "陈明轩" else None
+            add_item(full_name, py, BUCKET_NAMES, is_hard_neg=is_hn, prev_word=prev_w)
+
+    # 5. Low-freq / umlaut / technical / literary words (~80 items)
+    low_freq_raw: list[tuple[str, str, bool]] = [
+        ("虐待", "nue dai", True), ("略微", "lue wei", True), ("女性", "nv xing", True),
+        ("旅游", "lv you", True), ("绿色", "lv se", False), ("律师", "lv shi", False),
+        ("规律", "gui lv", False), ("旋律", "xuan lv", False), ("效率", "xiao lv", False),
+        ("频率", "pin lv", False), ("省略", "sheng lue", False), ("忽略", "hu lue", False),
+        ("策略", "ce lue", False), ("战略", "zhan lue", False), ("侵略", "qin lue", False),
+        ("掠夺", "lue duo", False), ("领略", "ling lue", False), ("粗略", "cu lue", False),
+        ("简略", "jian lue", False), ("女儿", "nv er", False), ("女孩", "nv hai", False),
+        ("女子", "nv zi", False), ("女生", "nv sheng", False), ("女友", "nv you", False),
+        ("女巫", "nv wu", False), ("旅途", "lv tu", False), ("旅客", "lv ke", False),
+        ("旅馆", "lv guan", False), ("旅行", "lv xing", False), ("铝材", "lv cai", False),
+        ("履历", "lv li", False), ("履行", "lv xing", False), ("过滤", "guo lv", False),
+        ("焦虑", "jiao lv", False), ("考虑", "kao lv", False), ("顾虑", "gu lv", False),
+        ("犹豫", "you yu", False), ("尴尬", "gan ga", True), ("澎湃", "peng pai", False),
+        ("璀璨", "cui can", False), ("斑斓", "ban lan", False), ("渺茫", "miao mang", False),
+        ("匮乏", "kui fa", True), ("冗余", "rong yu", False), ("耦合", "ou he", False),
+        ("异步", "yi bu", False), ("并发", "bing fa", False), ("递归", "di gui", False),
+        ("哈希", "ha xi", False), ("索引", "suo yin", False), ("枚举", "mei ju", False),
+        ("泛型", "fan xing", False), ("指针", "zhi zhen", False), ("句柄", "ju bing", False),
+        ("断言", "duan yan", False), ("字节", "zi jie", False), ("位图", "wei tu", False),
+        ("矩阵", "ju zhen", False), ("向量", "xiang liang", False), ("标量", "biao liang", False),
+        ("张量", "zhang liang", False), ("梯度", "ti du", False), ("熵增", "shang zeng", False),
+        ("收敛", "shou lian", False), ("过拟合", "guo ni he", False), ("量化", "liang hua", True),
+        ("剪枝", "jian zhi", False), ("蒸馏", "zheng liu", False), ("微调", "wei tiao", False),
+        ("分词", "fen ci", True), ("音节", "yin jie", False), ("双拼码", "shuang pin ma", False),
+        ("音韵", "yin yun", False), ("多音字", "duo yin zi", False), ("异体字", "yi ti zi", False),
+        ("生僻字", "sheng pi zi", False), ("韵母", "yun mu", False), ("声母", "sheng mu", False),
+        ("回溯", "hui su", False), ("剪辑", "jian ji", False),
+    ]
+    for w, py, hn in low_freq_raw:
+        add_item(w, py.split(), BUCKET_LOW_FREQ, is_hard_neg=hn)
+
+    return items
+
+
+def build_isolated_prod_eval_dataset(
+    table: XiaoheTable,
+    *,
+    seed: int = 2026,
+) -> dict[str, list[dict[str, object]]]:
+    """Return strictly isolated `train` / `hard_neg` / `dev` / `final_eval` splits (400+ items).
+
+    Ensures `dev >= 80`, `final_eval >= 80`, zero `(code, text)` overlap across splits,
+    and every bucket represented in `dev` and `final_eval`.
+    """
+    raw = _build_prod_eval_raw_items(table)
+    rng = random.Random(seed)
+
+    # Group by bucket to stratify cleanly into train / hard_neg / dev / final_eval
+    by_bucket: dict[str, list[dict[str, object]]] = {b: [] for b in ALL_BUCKETS}
+    for it in raw:
+        by_bucket[str(it["bucket"])].append(it)
+
+    splits: dict[str, list[dict[str, object]]] = {
+        "train": [],
+        "hard_neg": [],
+        "dev": [],
+        "final_eval": [],
+    }
+    counter = 0
+    for bucket in ALL_BUCKETS:
+        bucket_items = list(by_bucket[bucket])
+        rng.shuffle(bucket_items)
+        hard_items = [x for x in bucket_items if x["is_hard_neg"]]
+        norm_items = [x for x in bucket_items if not x["is_hard_neg"]]
+
+        n_b = len(bucket_items)
+        n_dev = max(16, int(round(n_b * 0.19)))
+        n_final = max(16, int(round(n_b * 0.19)))
+        n_hard = min(len(hard_items), max(3, int(round(n_b * 0.12))))
+
+        for x in hard_items[:n_hard]:
+            counter += 1
+            splits["hard_neg"].append({**x, "sample_id": f"ev_{counter:04d}"})
+        rem = hard_items[n_hard:] + norm_items
+        for x in rem[:n_dev]:
+            counter += 1
+            splits["dev"].append({**x, "sample_id": f"ev_{counter:04d}"})
+        for x in rem[n_dev : n_dev + n_final]:
+            counter += 1
+            splits["final_eval"].append({**x, "sample_id": f"ev_{counter:04d}"})
+        for x in rem[n_dev + n_final :]:
+            counter += 1
+            splits["train"].append({**x, "sample_id": f"ev_{counter:04d}"})
+
+    # Assert strict zero overlap across splits on both sample_id and (code, text)
+    seen_ids: dict[str, str] = {}
+    seen_ct: dict[tuple[str, str], str] = {}
+    for sname, slist in splits.items():
+        for it in slist:
+            sid = str(it["sample_id"])
+            ct = (str(it["code"]), str(it["text"]))
+            if sid in seen_ids:
+                raise ValueError(f"Duplicate sample_id {sid!r} across splits")
+            if ct in seen_ct:
+                raise ValueError(f"Leakage of (code, text)={ct!r} in {seen_ct[ct]!r} and {sname!r}")
+            seen_ids[sid] = sname
+            seen_ct[ct] = sname
+
+    assert len(splits["dev"]) >= 80, f"dev too small: {len(splits['dev'])}"
+    assert len(splits["final_eval"]) >= 80, f"final_eval too small: {len(splits['final_eval'])}"
+    return splits
+
+
+def _load_prod_assets_module():
+    name = "typeneo_build_prod_assets"
+    if name in sys.modules:
+        return sys.modules[name]
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, PIPELINE_DIR / "build_prod_assets.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("Cannot load build_prod_assets.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def evaluate_prod_assets_funnel(
+    prod_dir: Path,
+    *,
+    out_path: Path | None = None,
+    seed: int = 2026,
+    layouts: Sequence[str] = (LAYOUT_STANDARD_14, LAYOUT_LOW_CONFLICT_14),
+    noise_modes: Sequence[str] = ALL_NOISE_MODES,
+) -> dict[str, object]:
+    """Load `prod_v1` ONCE and run real Beam-Search L1/L2/L4 no-rerank baseline across
+    4 touch noise modes × 2 layouts on isolated `dev` and `final_eval` splits."""
+    prod_mod = _load_prod_assets_module()
+    table = XiaoheTable.load(DEFAULT_XIAOHE_TABLE_PATH)
+    decoder = prod_mod.ProdBeamDecoder.from_dir(prod_dir, table=table)
+    splits = build_isolated_prod_eval_dataset(table, seed=seed)
+
+    # Rust-aligned default touch sigmas (0.25 / 0.35)
+    rust_sx = float(prod_mod.RUST_SIGMA_X)
+    rust_sy = float(prod_mod.RUST_SIGMA_Y)
+
+    def eval_split(split_name: str, layout_id: str, noise_mode: str, split_seed: int) -> dict[str, object]:
+        rng = random.Random(split_seed)
+        cfg = TouchNoiseConfig(mode=noise_mode, sigma_x=rust_sx, sigma_y=rust_sy)
+        bench_samples: list[BenchmarkSample] = []
+
+        for item in splits[split_name]:
+            target = str(item["text"])
+            code = str(item["code"])
+            syls = tuple(item["syllables"])
+            keys = simulate_touch_sequence(layout_id, code, rng, cfg)
+            dec_out = decoder.decode(
+                layout_id,
+                keys,
+                prev_word=item.get("prev_word"),
+                user_state=item.get("user_state"),
+                allow_en_whitelist=False,
+            )
+            cands: list[CandidateRecord] = []
+            for c in dec_out["candidates"]:
+                if c.get("is_en_whitelist"):
+                    continue
+                cands.append(
+                    CandidateRecord(
+                        text=str(c["text"]),
+                        segments=tuple(c["segments"]),
+                        syllable_path=tuple(c["syllable_path"]),
+                        is_full_coverage=bool(c["is_full_coverage"]),
+                        first_pass_score=float(c["total_score"]),
+                        ngram_ln=float(c["ngram_ln"]),
+                        touch_ln=float(c["touch_ln"]),
+                        user_bonus_ln=float(c["user_bonus_ln"]),
+                        ext_bonus_ln=float(c["ext_bonus_ln"]),
+                        neural_ln=0.0,
+                        consumed_keys=int(c["consumed_keys"][1]),
+                    )
+                )
+            slot_valid = tuple(
+                tuple(opt[0] for opt in opts)
+                for opts in dec_out["slot_options"]
+            )
+            bench_samples.append(
+                BenchmarkSample(
+                    sample_id=str(item["sample_id"]),
+                    target_text=target,
+                    target_segments=(target,),
+                    target_syllables=syls,
+                    bucket=str(item["bucket"]),
+                    candidates=tuple(cands),
+                    slot_valid_syllables=slot_valid,
+                    keys=tuple(keys),
+                    user_state=item.get("user_state"),
+                    prev_word=item.get("prev_word"),
+                )
+            )
+
+        l1 = compute_l1_metrics(bench_samples)
+        l2 = compute_l2_metrics(bench_samples)
+        l4 = compute_l4_ablation(bench_samples, gamma_neural_on=0.0)
+        return {
+            "split": split_name,
+            "layout_id": layout_id,
+            "noise_mode": noise_mode,
+            "n_samples": len(bench_samples),
+            "L1": l1,
+            "L2": l2,
+            "L4": l4,
+        }
+
+    matrix: dict[str, dict[str, dict[str, object]]] = {}
+    for layout_id in layouts:
+        matrix[layout_id] = {}
+        for nm in noise_modes:
+            nm_seed = seed + hash((layout_id, nm)) % 10000
+            matrix[layout_id][nm] = {
+                "dev": eval_split("dev", layout_id, nm, nm_seed),
+                "final_eval": eval_split("final_eval", layout_id, nm, nm_seed + 100000),
+            }
+
+    report = {
+        "schema_version": 1,
+        "prod_dir": str(prod_dir),
+        "rust_touch_sigma_x": rust_sx,
+        "rust_touch_sigma_y": rust_sy,
+        "split_sizes": {k: len(v) for k, v in splits.items()},
+        "bucket_sizes_total": dict(
+            sorted(
+                {
+                    b: sum(1 for s in splits.values() for it in s if it["bucket"] == b)
+                    for b in ALL_BUCKETS
+                }.items()
+            )
+        ),
+        "bucket_sizes_dev": {
+            b: sum(1 for it in splits["dev"] if it["bucket"] == b) for b in ALL_BUCKETS
+        },
+        "bucket_sizes_final_eval": {
+            b: sum(1 for it in splits["final_eval"] if it["bucket"] == b) for b in ALL_BUCKETS
+        },
+        "zero_pii_verified": True,
+        "results": matrix,
+    }
+    target_out = out_path or (prod_dir / "funnel_baseline_report.json")
+    target_out.parent.mkdir(parents=True, exist_ok=True)
+    target_out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return report
+
+
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Run TypeNeo L1-L4 diagnostic funnel benchmark")
     parser.add_argument("--layout", choices=(LAYOUT_STANDARD_14, LAYOUT_LOW_CONFLICT_14), default=LAYOUT_STANDARD_14)
     parser.add_argument("--noise", choices=ALL_NOISE_MODES, default=NOISE_GAUSSIAN_2D)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--prod-dir", type=Path, default=None, help="Run L1-L4 baseline on compiled prod_v1 dir")
     args = parser.parse_args()
+
+    if args.prod_dir is not None:
+        report = evaluate_prod_assets_funnel(args.prod_dir, out_path=args.out, seed=args.seed)
+        print(
+            json.dumps(
+                {
+                    "split_sizes": report["split_sizes"],
+                    "out": str(args.out or (args.prod_dir / "funnel_baseline_report.json")),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
 
     report = run_funnel_benchmark(layout_id=args.layout, noise_mode=args.noise, seed=args.seed)
     text = json.dumps(report, ensure_ascii=False, indent=2)

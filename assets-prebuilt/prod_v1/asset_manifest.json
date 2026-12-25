@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "binary_spec_version": 1,
+  "xiaohe_syllable_count": 410,
+  "endianness": "little",
+  "asset_release_id": "prod_v1",
+  "xiaohe_syllable_table_sha256": "75eb3d4dda3edaa495283649a7c82bb8965219483f50cabfa4a9176172f20592",
+  "core_dict": {
+    "magic": "TNDAT1",
+    "format_version": 1,
+    "file": "core.tndat1",
+    "sha256": "a05fcae7df7816cd2b24c641f9e67be0cbbb930b75f7b5a6d522c61d20504bf4",
+    "vocab_size": 250003,
+    "unk_word_id": 0,
+    "size_bytes_trend_only": 17790344
+  },
+  "ngram_lm": {
+    "magic": "TNGM1",
+    "format_version": 1,
+    "order": 3,
+    "file": "lm.tngm1",
+    "sha256": "0922e2d24335aed4ad5a7c09d3ca0bf3880a5e5485b05c9ce8398558ab48cbda",
+    "quantization": "q16_ln",
+    "size_bytes_trend_only": 4191544
+  },
+  "neural_rerank": null,
+  "scoring_reference": {
+    "log_base": "ln",
+    "log10_to_ln_factor": 2.302585092994046,
+    "alpha_touch": 1.0,
+    "beta_ngram": 1.0,
+    "gamma_neural": 0.0,
+    "user_unigram_scale_a": 0.25,
+    "user_unigram_per_syl_cap_u_max": 0.7,
+    "user_long_word_bonus_ge3": 0.35,
+    "user_long_word_bonus_requires_learned": true,
+    "user_bigram_scale_b": 0.45,
+    "user_bigram_sentence_cap_b_max": 2.5,
+    "penalty_scale_c": 0.6,
+    "penalty_cap_p_max": 3.0,
+    "ext_bonus_sentence_cap": 1.2,
+    "unseen_bonus_value": 0.0
+  },
+  "precision_contract": {
+    "same_quantized_cross_end_max_abs_err": 1e-05,
+    "report_float_to_quant_loss_separately": true
+  },
+  "en_whitelist": {
+    "magic": "TNENW1",
+    "format_version": 1,
+    "file": "en_whitelist.tnenw1",
+    "sha256": "05795bd48039a54709ec03968b7a4689814f3827c637f0fc696221d383c28f73",
+    "entry_count": 4097,
+    "layout_indexes": [
+      "Standard14",
+      "LowConflict14"
+    ]
+  }
+}

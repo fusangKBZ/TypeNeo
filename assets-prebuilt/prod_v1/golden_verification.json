@@ -1,0 +1,359 @@
+{
+  "schema_version": 1,
+  "asset_release_id": "prod_v1",
+  "scoring_log_base": "ln",
+  "log10_to_ln_factor": 2.302585092994046,
+  "tolerance_abs": 1e-05,
+  "max_readback_parity_err": 1.1920928955078125e-07,
+  "f32_log10_ln10_parity_err": 4.76837158203125e-07,
+  "rust_touch_sigma_x": 0.25,
+  "rust_touch_sigma_y": 0.35,
+  "beam_width": 32,
+  "max_edges_per_span": 16,
+  "all_passed": true,
+  "cases": {
+    "RK-01_nizddaufme_standard": {
+      "passed": true,
+      "top1": {
+        "text": "你在打什么",
+        "segments": [
+          "你在打什么"
+        ],
+        "syllable_path": [
+          "ni",
+          "zd",
+          "da",
+          "uf",
+          "me"
+        ],
+        "consumed_keys": [
+          0,
+          10
+        ],
+        "is_full_coverage": true,
+        "is_en_whitelist": false,
+        "touch_ln": -0.808329164981842,
+        "ngram_ln": -1.9171501398086548,
+        "user_bonus_ln": 0.0,
+        "ext_bonus_ln": 0.0,
+        "total_score": -2.7254793643951416
+      },
+      "runner_up_fa": {
+        "text": "你在发什么",
+        "segments": [
+          "你在发什么"
+        ],
+        "syllable_path": [
+          "ni",
+          "zd",
+          "fa",
+          "uf",
+          "me"
+        ],
+        "consumed_keys": [
+          0,
+          10
+        ],
+        "is_full_coverage": true,
+        "is_en_whitelist": false,
+        "touch_ln": -2.2483291625976562,
+        "ngram_ln": -3.5264534950256348,
+        "user_bonus_ln": 0.0,
+        "ext_bonus_ln": 0.0,
+        "total_score": -5.774782657623291
+      },
+      "runner_up_da_big": {
+        "text": "你在大什么",
+        "segments": [
+          "你在",
+          "大",
+          "什么"
+        ],
+        "syllable_path": [
+          "ni",
+          "zd",
+          "da",
+          "uf",
+          "me"
+        ],
+        "consumed_keys": [
+          0,
+          10
+        ],
+        "is_full_coverage": true,
+        "is_en_whitelist": false,
+        "touch_ln": -0.808329164981842,
+        "ngram_ln": -17.063724517822266,
+        "user_bonus_ln": 0.0,
+        "ext_bonus_ln": 0.0,
+        "total_score": -17.872053146362305
+      },
+      "slot2_enumerated": [
+        "da",
+        "ds",
+        "fa"
+      ],
+      "readback_parity_err": 0.0
+    },
+    "RK-02_errata_and_physical_exact": {
+      "passed": true,
+      "top1": {
+        "text": "人工智能",
+        "segments": [
+          "人工智能"
+        ],
+        "syllable_path": [
+          "rf",
+          "gs",
+          "vi",
+          "ng"
+        ],
+        "consumed_keys": [
+          0,
+          8
+        ],
+        "is_full_coverage": true,
+        "is_en_whitelist": false,
+        "touch_ln": 0.0,
+        "ngram_ln": -2.4277560710906982,
+        "user_bonus_ln": 0.0,
+        "ext_bonus_ln": 0.0,
+        "total_score": -2.4277560710906982
+      },
+      "readback_parity_err": 0.0
+    },
+    "RK-03_no_long_sentence_dilution": {
+      "passed": true,
+      "top1": {
+        "text": "我今天下午去见陈明轩讨论",
+        "segments": [
+          "我",
+          "今天",
+          "下午",
+          "去见",
+          "陈明轩",
+          "讨论"
+        ],
+        "syllable_path": [
+          "wo",
+          "jb",
+          "tm",
+          "xx",
+          "wu",
+          "qu",
+          "jm",
+          "if",
+          "mk",
+          "xr",
+          "tc",
+          "ly"
+        ],
+        "consumed_keys": [
+          0,
+          24
+        ],
+        "is_full_coverage": true,
+        "is_en_whitelist": false,
+        "touch_ln": 0.0,
+        "ngram_ln": -3.52644944190979,
+        "user_bonus_ln": 2.722165584564209,
+        "ext_bonus_ln": 0.0,
+        "total_score": -0.8042839169502258
+      },
+      "readback_parity_err": 5.960464477539063e-08
+    },
+    "RK-03b_cross_commit_prev_word": {
+      "passed": true,
+      "top1": {
+        "text": "陈明轩",
+        "segments": [
+          "陈明轩"
+        ],
+        "syllable_path": [
+          "if",
+          "mk",
+          "xr"
+        ],
+        "consumed_keys": [
+          0,
+          6
+        ],
+        "is_full_coverage": true,
+        "is_en_whitelist": false,
+        "touch_ln": 0.0,
+        "ngram_ln": -1.098706841468811,
+        "user_bonus_ln": 2.722165584564209,
+        "ext_bonus_ln": 0.0,
+        "total_score": 1.6234586238861084
+      },
+      "without_prev_word_user_bonus_ln": 1.9979184865951538,
+      "readback_parity_err": 1.1920928955078125e-07
+    },
+    "RK-04_en_whitelist_secondary": {
+      "passed": true,
+      "std14_hit": {
+        "text": "pdf",
+        "display": "pdf",
+        "consumed_keys": [
+          0,
+          3
+        ],
+        "is_full_coverage": true,
+        "is_en_whitelist": true,
+        "touch_ln": 0.0,
+        "ngram_ln": 0.0,
+        "user_bonus_ln": 0.0,
+        "ext_bonus_ln": -3.5,
+        "total_score": -3.5
+      },
+      "low14_hit": {
+        "text": "pdf",
+        "display": "pdf",
+        "consumed_keys": [
+          0,
+          3
+        ],
+        "is_full_coverage": true,
+        "is_en_whitelist": true,
+        "touch_ln": 0.0,
+        "ngram_ln": 0.0,
+        "user_bonus_ln": 0.0,
+        "ext_bonus_ln": -3.5,
+        "total_score": -3.5
+      },
+      "default_zh_text": "派",
+      "readback_parity_err": 0.0
+    },
+    "IX-03_odd_tail_guard": {
+      "passed": true,
+      "words": {
+        "小": {
+          "code": "xn",
+          "word_id": 57,
+          "unigram_ln": -6.882815837860107,
+          "span_count": 42
+        }
+      }
+    },
+    "IX-04_G3_rollback_words": {
+      "passed": true,
+      "words": {
+        "小河": {
+          "code": "xnhe",
+          "word_id": 5784,
+          "unigram_ln": -7.544099807739258,
+          "span_count": 4
+        },
+        "天气": {
+          "code": "tmqi",
+          "word_id": 500,
+          "unigram_ln": -7.115539073944092,
+          "span_count": 3
+        }
+      }
+    }
+  },
+  "parse_stats": {
+    "8105": {
+      "file": "8105.dict.yaml",
+      "total_data_lines": 8757,
+      "kept": 8462,
+      "skipped_missing_pinyin": 0,
+      "skipped_non_cjk": 294,
+      "skipped_length_bounds": 0,
+      "skipped_syllable_count_mismatch": 0,
+      "skipped_invalid_pinyin": 1,
+      "skipped_percent_weight_fallback": 0,
+      "invalid_syllable_samples": {
+        "fiao": 1
+      }
+    },
+    "base": {
+      "file": "base.dict.yaml",
+      "total_data_lines": 543696,
+      "kept": 540986,
+      "skipped_missing_pinyin": 0,
+      "skipped_non_cjk": 1215,
+      "skipped_length_bounds": 1495,
+      "skipped_syllable_count_mismatch": 0,
+      "skipped_invalid_pinyin": 0,
+      "skipped_percent_weight_fallback": 0,
+      "invalid_syllable_samples": {}
+    },
+    "ext": {
+      "file": "ext.dict.yaml",
+      "total_data_lines": 339215,
+      "kept": 333758,
+      "skipped_missing_pinyin": 0,
+      "skipped_non_cjk": 5389,
+      "skipped_length_bounds": 68,
+      "skipped_syllable_count_mismatch": 0,
+      "skipped_invalid_pinyin": 0,
+      "skipped_percent_weight_fallback": 0,
+      "invalid_syllable_samples": {}
+    }
+  },
+  "lexicon_stats": {
+    "zh_entry_count": 250000,
+    "vocab_size": 250003,
+    "golden_pair_count": 138,
+    "single_char_8105_pair_count": 8461,
+    "heteronym_secondary_entries": 1237,
+    "unique_zh_surface_words": 248763,
+    "p99_rime_weight": 150991.0,
+    "max_rime_weight": 76938354.0,
+    "golden_scale": 1509.91,
+    "total_weight": 7479093022.59
+  },
+  "lm_build_stats": {
+    "unigram_count": 250003,
+    "harvested_phrases": 179985,
+    "raw_bigram_count": 188463,
+    "raw_trigram_count": 10991,
+    "kept_bigram_count": 188463,
+    "kept_trigram_count": 10991,
+    "golden_sent_weight": 1538779.08
+  },
+  "lm_quant_report": {
+    "quant_mode": "q16_ln",
+    "use_hash_table": false,
+    "order": 3,
+    "vocab_size": 250003,
+    "order_counts": [
+      250003,
+      188463,
+      10991,
+      0,
+      0
+    ],
+    "order_slot_counts": [
+      250003,
+      188463,
+      10991,
+      0,
+      0
+    ],
+    "float_to_quant_max_abs_err_ln": 0.00013341931355626002,
+    "float_to_quant_mean_abs_err_ln": 2.8546823403631503e-05
+  },
+  "en_whitelist_entry_count": 4097,
+  "timings_sec": {
+    "core_tndat1_compile": 6.758,
+    "lm_tngm1_compile": 1.237,
+    "total": 25.82
+  },
+  "files": {
+    "core.tndat1": {
+      "size_bytes": 17790344,
+      "sha256": "a05fcae7df7816cd2b24c641f9e67be0cbbb930b75f7b5a6d522c61d20504bf4"
+    },
+    "lm.tngm1": {
+      "size_bytes": 4191544,
+      "sha256": "0922e2d24335aed4ad5a7c09d3ca0bf3880a5e5485b05c9ce8398558ab48cbda"
+    },
+    "en_whitelist.tnenw1": {
+      "size_bytes": 343656,
+      "sha256": "05795bd48039a54709ec03968b7a4689814f3827c637f0fc696221d383c28f73"
+    }
+  }
+}

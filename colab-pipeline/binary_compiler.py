@@ -245,20 +245,24 @@ def build_double_array_trie(keys_to_posting_idx: Mapping[bytes, int]) -> tuple[l
             node = nxt
         children[node][0] = -(posting_idx + 1)  # sentinel value stored directly as base
 
-    # Allocate base/check arrays using first-fit search with used-base tracking
+    # Allocate base/check arrays using Darts sliding next_check_pos heuristic
     base: list[int] = [0]
     check: list[int] = [-1]
     used_bases: set[int] = set()
+    max_used = 0
 
     def ensure_capacity(max_idx: int) -> None:
         if max_idx >= len(base):
-            extend = max_idx + 1 - len(base)
+            new_len = max(len(base) * 2, max_idx + 1)
+            extend = new_len - len(base)
             base.extend([0] * extend)
             check.extend([-1] * extend)
 
     # BFS placement from root (trie_node=0 -> dat_node=0)
+    # Two-tier Darts sliding next_check_pos hints (terminal 0 vs ASCII alpha >= 97)
     queue: list[tuple[int, int]] = [(0, 0)]
-    next_search_base = 1
+    ncp_term = 1
+    ncp_alpha = 98
     head = 0
     while head < len(queue):
         trie_node, dat_node = queue[head]
@@ -267,26 +271,54 @@ def build_double_array_trie(keys_to_posting_idx: Mapping[bytes, int]) -> tuple[l
         if not edge_map:
             continue
         labels = sorted(edge_map.keys())
-        b = max(1, next_search_base - labels[0])
+        first_label = labels[0]
+        is_term = first_label == 0
+        if is_term:
+            search_start = ncp_term
+            started_at_hint = True
+        else:
+            started_at_hint = first_label + 1 <= ncp_alpha
+            search_start = ncp_alpha if started_at_hint else first_label + 1
+        pos = search_start - 1
+        nonzero_num = 0
+        first_empty_seen = False
+        check_len = len(check)
         while True:
-            if b in used_bases:
-                b += 1
+            pos += 1
+            if pos < check_len and check[pos] != -1:
+                nonzero_num += 1
+                continue
+            if not first_empty_seen:
+                if started_at_hint:
+                    if is_term:
+                        ncp_term = pos
+                    else:
+                        ncp_alpha = pos
+                first_empty_seen = True
+            b = pos - first_label
+            if b < 1 or b in used_bases:
                 continue
             ok = True
-            for lbl in labels:
+            for lbl in labels[1:]:
                 slot = b + lbl
-                ensure_capacity(slot)
-                if check[slot] != -1:
+                if slot < check_len and check[slot] != -1:
                     ok = False
                     break
             if ok:
                 break
-            b += 1
+        if started_at_hint and nonzero_num / max(1, pos - search_start + 1) >= 0.85:
+            if is_term:
+                ncp_term = pos
+            else:
+                ncp_alpha = pos
+
         used_bases.add(b)
         base[dat_node] = b
-        # Advance hint slightly when prefix is densely packed
-        while next_search_base < len(check) and check[next_search_base] != -1:
-            next_search_base += 1
+        max_slot = b + labels[-1]
+        if max_slot >= check_len:
+            ensure_capacity(max_slot)
+        if max_slot > max_used:
+            max_used = max_slot
         for lbl in labels:
             slot = b + lbl
             check[slot] = dat_node
@@ -296,6 +328,8 @@ def build_double_array_trie(keys_to_posting_idx: Mapping[bytes, int]) -> tuple[l
             else:
                 queue.append((target, slot))
 
+    del base[max_used + 1 :]
+    del check[max_used + 1 :]
     return base, check
 
 
@@ -306,10 +340,14 @@ def dat_lookup(dat_base: Sequence[int], dat_check: Sequence[int], key: bytes) ->
         return None
     curr = 0
     for b in key:
+        if dat_base[curr] < 0:
+            return None
         nxt = dat_base[curr] + b
         if nxt < 0 or nxt >= n or dat_check[nxt] != curr:
             return None
         curr = nxt
+    if dat_base[curr] < 0:
+        return None
     term = dat_base[curr] + 0
     if 0 <= term < n and dat_check[term] == curr and dat_base[term] < 0:
         return (-dat_base[term]) - 1

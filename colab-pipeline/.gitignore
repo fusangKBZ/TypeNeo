@@ -1,0 +1,5 @@
+.cache/
+*.dict.yaml
+*.arpa
+*.klm
+__pycache__/
