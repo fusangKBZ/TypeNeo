@@ -3,25 +3,25 @@
   "binary_spec_version": 1,
   "xiaohe_syllable_count": 410,
   "endianness": "little",
-  "asset_release_id": "golden_sample_v1",
+  "asset_release_id": "prod_v1",
   "xiaohe_syllable_table_sha256": "75eb3d4dda3edaa495283649a7c82bb8965219483f50cabfa4a9176172f20592",
   "core_dict": {
     "magic": "TNDAT1",
     "format_version": 1,
     "file": "core.tndat1",
-    "sha256": "244ac86d9c79d9ab2afd3956c8880cc142e36b9069c51bd085d07fb74ec726c8",
-    "vocab_size": 141,
+    "sha256": "a05fcae7df7816cd2b24c641f9e67be0cbbb930b75f7b5a6d522c61d20504bf4",
+    "vocab_size": 250003,
     "unk_word_id": 0,
-    "size_bytes_trend_only": 12776
+    "size_bytes_trend_only": 17790344
   },
   "ngram_lm": {
     "magic": "TNGM1",
     "format_version": 1,
     "order": 3,
     "file": "lm.tngm1",
-    "sha256": "caabb08207cf4613ac949341c5c40812644c5cab2a30a0f75c3230e5a102d1e4",
-    "quantization": "f32_ln",
-    "size_bytes_trend_only": 4608
+    "sha256": "0922e2d24335aed4ad5a7c09d3ca0bf3880a5e5485b05c9ce8398558ab48cbda",
+    "quantization": "q16_ln",
+    "size_bytes_trend_only": 4191544
   },
   "neural_rerank": null,
   "scoring_reference": {

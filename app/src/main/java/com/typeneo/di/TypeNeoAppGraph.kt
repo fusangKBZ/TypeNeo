@@ -114,13 +114,36 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
             System.setProperty("uniffi.component.rust_ime_core.libraryOverride", "rust_ime_core")
             val assetFiles = listOf("asset_manifest.json", "core.tndat1", "lm.tngm1", "en_whitelist.tnenw1")
             val coreDir = File(appContext.filesDir, "core_assets").apply { mkdirs() }
+            val stampFile = File(coreDir, ".manifest_stamp")
+            val manifestBytes = appContext.assets.open("core_assets/asset_manifest.json").use { it.readBytes() }
+            val manifestStamp = manifestBytes.contentHashCode().toString() + ":" + manifestBytes.size
 
-            for (name in assetFiles) {
-                val outFile = File(coreDir, name)
-                val assetBytes = appContext.assets.open("core_assets/$name").use { it.readBytes() }
-                if (!outFile.isFile || outFile.length() != assetBytes.size.toLong()) {
-                    outFile.writeBytes(assetBytes)
+            val upToDate = stampFile.isFile &&
+                runCatching { stampFile.readText(Charsets.UTF_8) }.getOrNull() == manifestStamp &&
+                assetFiles.all { name ->
+                    val f = File(coreDir, name)
+                    f.isFile && f.length() > 0L
                 }
+
+            if (!upToDate) {
+                val buf = ByteArray(64 * 1024)
+                for (name in assetFiles) {
+                    val outFile = File(coreDir, name)
+                    val tmpFile = File(coreDir, "$name.tmp")
+                    appContext.assets.open("core_assets/$name").use { input ->
+                        tmpFile.outputStream().use { output ->
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                            }
+                            output.flush()
+                        }
+                    }
+                    if (outFile.exists()) outFile.delete()
+                    check(tmpFile.renameTo(outFile)) { "Failed to rename $tmpFile -> $outFile" }
+                }
+                stampFile.writeText(manifestStamp, Charsets.UTF_8)
             }
 
             val manifestFile = File(coreDir, "asset_manifest.json")
@@ -130,7 +153,7 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
                 coreManifestPath = manifestFile.absolutePath,
                 activeRestoreJsonPath = activeRestore,
             )
-            Log.i("TypeNeo", "Loaded Rust TypeNeoCore from ${manifestFile.absolutePath}")
+            Log.i("TypeNeo", "Loaded Rust TypeNeoCore from ${manifestFile.absolutePath} (extracted=${!upToDate})")
             return core
         }
     }
