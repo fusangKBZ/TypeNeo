@@ -1,5 +1,7 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
 use std::path::PathBuf;
+use std::sync::Arc;
+use typeneo_core::neural_rerank::{CharLmOnnxBackend, CharVocab};
 use typeneo_core::{
     CandidateItem, InputTarget, KeyInput, KeyRange, LayoutId, OnnxRerankBackend, RangeConfidence,
     RerankBackend, SessionConfig, SlotRange, TypeNeoCore, Utf16Range, WordSeg, WriteResult,
@@ -211,11 +213,81 @@ fn bench_neural_rerank_onnx_load_and_infer(c: &mut Criterion) {
     });
 }
 
+fn bench_char_lm_onnx_rerank(c: &mut Criterion) {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../assets-prebuilt/rerank_v1");
+    let vocab_path = base.join("char_vocab.json");
+    if !vocab_path.is_file() {
+        return;
+    }
+    let Ok(vocab) = CharVocab::from_file(&vocab_path, None, Some(64)) else {
+        return;
+    };
+    let vocab = Arc::new(vocab);
+    let words = [
+        "电报", "电脑", "点爆", "点保", "点报", "点包", "点宝", "点抱",
+    ];
+    let pool: Vec<CandidateItem> = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| CandidateItem {
+            candidate_id: (i + 1) as u64,
+            text: (*w).to_string(),
+            syllable_path: vec!["dm".into(), "nc".into()],
+            alt_paths: vec![],
+            consumed_keys: KeyRange { start: 0, end: 4 },
+            word_segments: vec![WordSeg {
+                seg_idx: 0,
+                slot_range: SlotRange { start: 0, end: 2 },
+                cand_utf16_range: Utf16Range { start: 0, end: 2 },
+                host_utf16_range: None,
+                text: (*w).to_string(),
+                code: "dmnc".into(),
+                source_flags: SOURCE_CORE,
+                allowed_flows: FLOW_ALL,
+            }],
+            is_full_coverage: true,
+            is_en_whitelist: false,
+            source_flags: SOURCE_CORE,
+            allowed_flows: FLOW_ALL,
+            score: -(i as f32) * 0.25,
+        })
+        .collect();
+
+    for (label, fname) in [
+        ("fp32", "rerank_fp32.onnx"),
+        ("fp16", "rerank_fp16.onnx"),
+        ("int8", "rerank_int8.onnx"),
+    ] {
+        let model_path = base.join(fname);
+        if !model_path.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&model_path) else {
+            continue;
+        };
+        let Ok(backend) = CharLmOnnxBackend::from_onnx_bytes(&bytes, vocab.clone()) else {
+            continue;
+        };
+        let bench_name = format!("char_lm_onnx_{label}_top8_uncached");
+        c.bench_function(&bench_name, |b| {
+            b.iter_batched(
+                || backend.release_cache(),
+                |()| {
+                    let scores = backend.score_candidates(black_box(&pool), None);
+                    black_box(scores.len())
+                },
+                BatchSize::PerIteration,
+            )
+        });
+    }
+}
+
 criterion_group!(
     benches,
     bench_single_key_and_syllable_decode,
     bench_long_sentence_12char_24key_decode,
     bench_long_sentence_24key_with_personal_and_touch_ema,
-    bench_neural_rerank_onnx_load_and_infer
+    bench_neural_rerank_onnx_load_and_infer,
+    bench_char_lm_onnx_rerank
 );
 criterion_main!(benches);
