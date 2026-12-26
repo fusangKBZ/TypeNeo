@@ -174,3 +174,80 @@ fn loads_a1_colab_golden_bundle_and_matches_scores() {
     assert_eq!(b4.default_candidate_id, None, "odd 3-key zh has no full default");
     let _ = FLOW_LOCAL_DECODE;
 }
+
+#[test]
+fn real_core_assets_soft_key_op_jk_pins_ok_at_slot2_and_locked_zero_match_keeps_display_path() {
+    let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../app/src/main/assets/core_assets/asset_manifest.json");
+    assert!(manifest_path.is_file(), "missing {}", manifest_path.display());
+
+    let core = TypeNeoCore::new(
+        "".into(),
+        manifest_path.to_string_lossy().into_owned(),
+        None,
+    )
+    .expect("TypeNeoCore failed to load real app core_assets manifest");
+    assert!(core.is_using_disk_assets());
+
+    // 1. Item 2: SoftKeyTouch OP + JK must pin "ok"/"OK" at Slot-2 (index 1) while ZH Top-1 stays default.
+    let s1 = core.open_session(InputTarget::HostEditor, 1, default_cfg()).unwrap();
+    s1.push_key(
+        KeyInput::SoftKeyTouch {
+            key_id: "OP".into(),
+            norm_x: 0.5,
+            norm_y: 0.5,
+            monotonic_ts_ms: 1,
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    let batch = s1
+        .push_key(
+            KeyInput::SoftKeyTouch {
+                key_id: "JK".into(),
+                norm_x: 0.5,
+                norm_y: 0.5,
+                monotonic_ts_ms: 2,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+    assert!(batch.items.len() >= 2, "expected at least 2 candidates for OP+JK");
+    assert!(!batch.items[0].is_en_whitelist, "index 0 must stay Chinese full-coverage");
+    assert_eq!(batch.default_candidate_id, Some(batch.items[0].candidate_id));
+    assert!(batch.items[1].is_en_whitelist, "index 1 must be pinned EN whitelist hit");
+    assert!(
+        batch.items[1].text.eq_ignore_ascii_case("ok"),
+        "expected 'ok'/'OK' at Slot-2, got '{}'",
+        batch.items[1].text
+    );
+
+    // 2. Item 3: Locking slot 0 to a valid syllable when slot 1 has zero valid syllables (or zero full-coverage matches)
+    // MUST keep active_display_path non-empty with len == num_slots (tests both locked display and key-label fallback).
+    let s2 = core.open_session(InputTarget::HostEditor, 2, default_cfg()).unwrap();
+    for (i, key_id) in ["BN", "UI", "QW", "CV"].iter().enumerate() {
+        s2.push_key(
+            KeyInput::SoftKeyTouch {
+                key_id: (*key_id).to_string(),
+                norm_x: 0.5,
+                norm_y: 0.5,
+                monotonic_ts_ms: (i as u64) * 20,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let locked_zero = s2.lock_syllable(0, "ni".into(), None, None).unwrap();
+    assert_eq!(locked_zero.default_candidate_id, None, "no full-coverage match expected for ni + QWCV");
+    assert_eq!(
+        locked_zero.active_display_path.len(),
+        2,
+        "active_display_path must preserve all 2 slots even with 0 full-coverage matches"
+    );
+    assert_eq!(locked_zero.active_display_path[0], "ni");
+    assert_eq!(locked_zero.active_display_path[1], "QWCV");
+}

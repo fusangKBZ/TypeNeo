@@ -1,6 +1,7 @@
 package com.typeneo.settings
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -400,33 +401,36 @@ object LayoutSpecAudit {
             id = "v1",
             sections = listOf(
                 cardSpec(
-                    "v1_ref_card",
+                    "v1_core_services_card",
                     listOf(
-                        statSpec("v1_stat_corpus"),
-                        statSpec("v1_stat_tngm"),
-                        statSpec("v1_stat_rerank"),
-                        subTextSpec("v1_latency_summary", sampleLines = 3),
-                        subTextSpec("v1_memory_summary", sampleLines = 2),
+                        rowSpec("v1_byok_entry", subLines = 2),
+                        rowSpec("v1_dict_entry", subLines = 2),
+                        rowSpec("v1_email_redact", subLines = 2),
                     ),
                 ),
                 cardSpec(
-                    "v1_ai_card",
+                    "v1_appearance_card",
                     listOf(
-                        rowSpec("v1_byok_entry", subLines = 2),
-                        rowSpec("v1_email_redact", subLines = 2),
+                        rowSpec("v1_dark_mode", subLines = 2),
+                        rowSpec("v1_height_tier", subLines = 2, hasControl = true),
+                        rowSpec("v1_opacity", subLines = 2, hasControl = true),
+                        rowSpec("v1_hand_mode", subLines = 2, hasControl = true),
+                        rowSpec("v1_key_font_scale", subLines = 2, hasControl = true),
+                        rowSpec("v1_sound", subLines = 2),
+                        rowSpec("v1_vibrate", subLines = 2),
+                        rowSpec("v1_float_capsule", subLines = 2),
                     ),
                 ),
                 cardSpec(
                     "v1_core_card",
                     listOf(
                         rowSpec("v1_layout_mode", subLines = 2, hasControl = true),
+                        rowSpec("v1_syl_rail", subLines = 2, hasControl = true),
                         rowSpec("v1_suffix_suggest", subLines = 2),
                         rowSpec("v1_auto_caps", subLines = 2),
                         rowSpec("v1_touch_calib", subLines = 2),
                         rowSpec("v1_en_whitelist", subLines = 2),
                         rowSpec("v1_neural_rerank", subLines = 2),
-                        rowSpec("v1_syl_rail", subLines = 2, hasControl = true),
-                        rowSpec("v1_dict_entry", subLines = 2),
                     ),
                 ),
                 cardSpec(
@@ -439,11 +443,13 @@ object LayoutSpecAudit {
                     ),
                 ),
                 cardSpec(
-                    "v1_appearance_card",
+                    "v1_diag_card",
                     listOf(
-                        rowSpec("v1_dark_mode", subLines = 2),
-                        rowSpec("v1_float_capsule", subLines = 2),
-                        rowSpec("v1_height_tier", subLines = 2, hasControl = true),
+                        statSpec("v1_stat_corpus"),
+                        statSpec("v1_stat_tngm"),
+                        statSpec("v1_stat_rerank"),
+                        subTextSpec("v1_latency_summary", sampleLines = 3),
+                        subTextSpec("v1_memory_summary", sampleLines = 2),
                     ),
                 ),
             ),
@@ -516,6 +522,27 @@ object LayoutSpecAudit {
                     ),
                 ),
                 cardSpec(
+                    "v4_import_card",
+                    listOf(
+                        subTextSpec("v4_saf_filter_desc", sampleLines = 2),
+                        buttonSpec("v4_saf_import_btn"),
+                    ),
+                ),
+                cardSpec(
+                    "v4_eco_card",
+                    listOf(
+                        rowSpec("v4_contacts_shard", subLines = 2, hasControl = true),
+                        rowSpec("v4_apps_shard", subLines = 2, hasControl = true),
+                    ),
+                ),
+                cardSpec(
+                    "v4_shards_card",
+                    listOf(
+                        rowSpec("v4_core_shard", subLines = 2),
+                        rowSpec("v4_imported_shard", subLines = 2, hasControl = true),
+                    ),
+                ),
+                cardSpec(
                     "v4_learn_card",
                     listOf(
                         rowSpec("v4_learning_write_toggle", subLines = 2),
@@ -540,16 +567,6 @@ object LayoutSpecAudit {
                         buttonSpec("v4_export_tnbak_btn"),
                         buttonSpec("v4_restore_tnbak_btn"),
                         modalActionSpec("v4_restore_confirm_btn"),
-                    ),
-                ),
-                cardSpec(
-                    "v4_shards_card",
-                    listOf(
-                        rowSpec("v4_contacts_shard", subLines = 2, hasControl = true),
-                        rowSpec("v4_apps_shard", subLines = 2, hasControl = true),
-                        buttonSpec("v4_saf_import_btn"),
-                        subTextSpec("v4_saf_filter_desc", sampleLines = 2),
-                        rowSpec("v4_imported_shard", subLines = 2, hasControl = true),
                     ),
                 ),
             ),
@@ -862,8 +879,8 @@ object ZeroClipComponents {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            clipChildren = false
-            clipToPadding = false
+            clipChildren = true
+            clipToPadding = true
         }
 
     data class HeaderViews(
@@ -885,7 +902,7 @@ object ZeroClipComponents {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(theme.surface)
-            elevation = dpF(context, 2f)
+            elevation = dp(context, 2).toFloat()
             minimumHeight = dp(context, ZeroClipDefaults.MIN_HEADER_HEIGHT_DP)
             setPadding(dp(context, 12), dp(context, 10), dp(context, 14), dp(context, 10))
             layoutParams = LinearLayout.LayoutParams(
@@ -895,11 +912,17 @@ object ZeroClipComponents {
         }
 
         val backBtn = Button(context).apply {
+            stateListAnimator = null
+            elevation = 0f
             text = "←"
+            gravity = Gravity.CENTER
             isAllCaps = false
+            includeFontPadding = false
+            minWidth = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
+            minHeight = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
             minimumWidth = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
             minimumHeight = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
-            setPadding(dp(context, 8), dp(context, 6), dp(context, 8), dp(context, 6))
+            setPadding(0, 0, 0, 0)
             background = roundedBg(theme.bg, dpF(context, 10f))
             applyMultiLineStyle(this, ZeroClipDefaults.HEADER_TITLE_SP, ZeroClipDefaults.TITLE_LINE_HEIGHT_MULT, theme.text, bold = true)
             visibility = if (showBack) View.VISIBLE else View.GONE
@@ -949,8 +972,8 @@ object ZeroClipComponents {
         }
         val content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            clipToPadding = false
-            clipChildren = false
+            clipToPadding = true
+            clipChildren = true
             setPadding(
                 dp(context, ZeroClipDefaults.PAGE_HORIZONTAL_PADDING_DP),
                 dp(context, ZeroClipDefaults.PAGE_TOP_PADDING_DP),
@@ -976,7 +999,7 @@ object ZeroClipComponents {
                 theme.subText,
                 bold = true,
             )
-            setPadding(dp(context, 4), dp(context, 14), dp(context, 4), dp(context, 8))
+            setPadding(dp(context, 4), dp(context, 16), dp(context, 4), dp(context, 8))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1212,8 +1235,24 @@ object ZeroClipComponents {
         context: Context,
         checked: Boolean,
         enabled: Boolean = true,
+        theme: ZeroClipTheme? = null,
         onChanged: (Boolean) -> Unit,
     ): SwitchCompat = SwitchCompat(context).apply {
+        val checkedAccent = theme?.accent ?: Color.parseColor("#2B7BF4")
+        val checkedTrack = Color.argb(
+            0x78,
+            Color.red(checkedAccent),
+            Color.green(checkedAccent),
+            Color.blue(checkedAccent),
+        )
+        val uncheckedThumb = if (theme?.isDark == true) Color.parseColor("#CBD5E1") else Color.parseColor("#FFFFFF")
+        val uncheckedTrack = if (theme?.isDark == true) Color.parseColor("#3B4252") else Color.parseColor("#C5CBD4")
+        val states = arrayOf(
+            intArrayOf(android.R.attr.state_checked),
+            intArrayOf(-android.R.attr.state_checked),
+        )
+        thumbTintList = ColorStateList(states, intArrayOf(checkedAccent, uncheckedThumb))
+        trackTintList = ColorStateList(states, intArrayOf(checkedTrack, uncheckedTrack))
         isChecked = checked
         isEnabled = enabled
         minimumHeight = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
@@ -1241,6 +1280,8 @@ object ZeroClipComponents {
             ButtonStyle.DANGER -> Triple(theme.dangerSoft, theme.danger, theme.danger)
         }
         return Button(context).apply {
+            stateListAnimator = null
+            elevation = 0f
             this.text = text
             isAllCaps = false
             isEnabled = enabled
@@ -1400,7 +1441,7 @@ object ZeroClipComponents {
         }
         return TextView(context).apply {
             this.text = text
-            setPadding(dp(context, 8), dp(context, 3), dp(context, 8), dp(context, 3))
+            setPadding(dp(context, 10), dp(context, 4), dp(context, 10), dp(context, 4))
             background = roundedBg(bg, dpF(context, 999f))
             applyMultiLineStyle(
                 this,

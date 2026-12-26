@@ -1,14 +1,13 @@
 package com.typeneo.ime.capsule
 
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.LinearLayout
-import android.widget.TextView
 import com.typeneo.contracts.PermissionProxyPort
 import com.typeneo.contracts.PrefStorePort
 import com.typeneo.contracts.RuntimePermissionKind
@@ -21,6 +20,7 @@ interface FloatOverlayHostPort {
     fun show(x: Int, y: Int, onClick: () -> Unit, onDragTo: (x: Int, y: Int) -> Unit)
     fun updatePosition(x: Int, y: Int)
     fun hide()
+    fun setRecordingState(recording: Boolean) {}
 }
 
 enum class CapsuleSyncState {
@@ -122,20 +122,33 @@ class FloatCapsuleController(
         overlayHost.hide()
         lastState = CapsuleSyncState.HIDDEN_PREF_OFF
     }
+
+    fun setRecordingState(recording: Boolean) {
+        overlayHost.setRecordingState(recording)
+    }
 }
 
 /**
- * Android `WindowManager` overlay host using `TYPE_APPLICATION_OVERLAY` + `FLAG_NOT_FOCUSABLE`.
+ * Light frosted icon-only floating button (`46x46dp`, `#F2FFFFFF`, `#DCE3EE` stroke,
+ * cobalt-blue 3-bar voice wave matching the TypeNeo logo; zero text).
  */
 class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPort {
     private val windowManager: WindowManager? =
         context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
 
-    private var capsuleView: View? = null
+    private var capsuleView: FloatingIconView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var isRecording: Boolean = false
 
     override val isShowing: Boolean
         get() = capsuleView != null
+
+    override fun setRecordingState(recording: Boolean) {
+        isRecording = recording
+        capsuleView?.let { v ->
+            v.post { v.recording = recording }
+        }
+    }
 
     override fun show(x: Int, y: Int, onClick: () -> Unit, onDragTo: (x: Int, y: Int) -> Unit) {
         val wm = windowManager ?: return
@@ -144,33 +157,16 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             return
         }
         val d = context.resources.displayMetrics.density
-        val view = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((12 * d).toInt(), (7 * d).toInt(), (12 * d).toInt(), (7 * d).toInt())
-            background = GradientDrawable().apply {
-                setColor(0xE6181B20.toInt())
-                cornerRadius = 999f * d
-            }
-            addView(View(context).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(0xFF60A5FA.toInt())
-                }
-                layoutParams = LinearLayout.LayoutParams((7 * d).toInt(), (7 * d).toInt()).apply {
-                    marginEnd = (6 * d).toInt()
-                }
-            })
-            addView(TextView(context).apply {
-                text = "TypeNeo AI"
-                textSize = 12f
-                setTextColor(0xFFFFFFFF.toInt())
-            })
+        val sizePx = (46 * d).toInt()
+        val view = FloatingIconView(context).apply {
+            recording = isRecording
+            elevation = 6f * d
+            contentDescription = "TypeNeo 会议实录悬浮图标"
         }
 
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            sizePx,
+            sizePx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -249,6 +245,75 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         } finally {
             capsuleView = null
             layoutParams = null
+        }
+    }
+
+    private class FloatingIconView(context: Context) : View(context) {
+        var recording: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    invalidate()
+                }
+            }
+
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xF2FFFFFF.toInt()
+        }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xFF1B5FE6.toInt()
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = 0xFFEF4444.toInt()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val d = resources.displayMetrics.density
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val radius = (minOf(width, height) * 0.5f) - 2f * d
+
+            // Soft white translucent circle
+            fillPaint.color = 0xF2FFFFFF.toInt()
+            canvas.drawCircle(cx, cy, radius, fillPaint)
+
+            // Hairline border (cobalt blue tint while recording)
+            strokePaint.strokeWidth = if (recording) 1.8f * d else 1.0f * d
+            strokePaint.color = if (recording) 0xFF1B5FE6.toInt() else 0xFFDCE3EE.toInt()
+            canvas.drawCircle(cx, cy, radius, strokePaint)
+
+            // 3-bar minimalist voice wave icon matching the TypeNeo logo
+            val barW = 3.2f * d
+            val gap = 3.4f * d
+            val hSide = 8.5f * d
+            val hCenter = 16.5f * d
+            val r = barW * 0.5f
+            barPaint.color = if (recording) 0xFFEF4444.toInt() else 0xFF1B5FE6.toInt()
+            // Left bar
+            val lx = cx - gap - barW * 1.5f
+            canvas.drawRoundRect(lx, cy - hSide * 0.5f, lx + barW, cy + hSide * 0.5f, r, r, barPaint)
+            // Center bar
+            val mx = cx - barW * 0.5f
+            canvas.drawRoundRect(mx, cy - hCenter * 0.5f, mx + barW, cy + hCenter * 0.5f, r, r, barPaint)
+            // Right bar
+            val rx = cx + gap + barW * 0.5f
+            canvas.drawRoundRect(rx, cy - hSide * 0.5f, rx + barW, cy + hSide * 0.5f, r, r, barPaint)
+
+            // Tiny red recording dot at top-right when listening
+            if (recording) {
+                val dotX = cx + radius * 0.68f
+                val dotY = cy - radius * 0.68f
+                fillPaint.color = 0xFFFFFFFF.toInt()
+                canvas.drawCircle(dotX, dotY, 5.2f * d, fillPaint)
+                canvas.drawCircle(dotX, dotY, 3.6f * d, dotPaint)
+            }
         }
     }
 }

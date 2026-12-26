@@ -20,9 +20,11 @@ import hashlib
 import importlib.util
 import json
 import math
+import pickle
 import random
 import struct
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +45,33 @@ SPLIT_HARD_NEG = "hard_neg"
 SPLIT_DEV = "dev"
 SPLIT_FINAL_EVAL = "final_eval"
 ALL_SPLITS = (SPLIT_TRAIN, SPLIT_HARD_NEG, SPLIT_DEV, SPLIT_FINAL_EVAL)
+SUPPORTED_MINE_LAYOUTS = ("Standard14", "LowConflict14")
+
+
+def _normalize_mine_layouts(mine_layouts: Sequence[str] | str) -> tuple[str, ...]:
+    """Normalize and validate mining keyboard layout IDs."""
+    if isinstance(mine_layouts, str):
+        items = [part.strip() for part in mine_layouts.split(",")]
+    else:
+        if not isinstance(mine_layouts, Sequence):
+            raise ValueError(f"mine_layouts must be a string or sequence, got {type(mine_layouts).__name__}")
+        items = [item.strip() if isinstance(item, str) else item for item in mine_layouts]
+    if not items:
+        raise ValueError("mine_layouts must be non-empty")
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in items:
+        if type(item) is not str or not item:
+            raise ValueError(f"Invalid mine_layouts entry: {item!r}")
+        if item not in SUPPORTED_MINE_LAYOUTS:
+            raise ValueError(
+                f"Unsupported layout in mine_layouts: {item!r}; expected one of {SUPPORTED_MINE_LAYOUTS}"
+            )
+        if item in seen:
+            raise ValueError(f"Duplicate layout in mine_layouts: {item!r}")
+        seen.add(item)
+        normalized.append(item)
+    return tuple(normalized)
 
 
 def _load_funnel_module():
@@ -648,9 +677,27 @@ def main() -> int:
     parser.add_argument("--max-context-tokens", type=int, default=64)
     parser.add_argument("--epochs", type=int, default=6)
     parser.add_argument("--pretrain-corpus-samples", type=int, default=0, help="Open-source ZH Wikipedia sentences for causal LM pre-training (0=skip)")
+    parser.add_argument("--pretrain-corpus-file", type=Path, default=None, help="Plain UTF-8 lines corpus file produced by corpus_dedup_v2.py")
     parser.add_argument("--pretrain-epochs", type=int, default=2)
+    parser.add_argument("--continue-stage-a", action="store_true", help="Continue Stage A pretraining from --load-stage-a-ckpt using provided corpus")
+    parser.add_argument("--loss-mode", choices=("legacy_pairwise", "joint_listwise"), default="legacy_pairwise")
+    parser.add_argument("--score-mode", choices=("sum", "mean_calibrated"), default="sum")
     parser.add_argument("--eval-exclude-json", type=Path, default=None, help="Exclude all dev/final_eval items in this JSON from Stage A and Stage B")
+    parser.add_argument("--eval-exclude-json-extra", type=Path, action="append", default=[], help="Additional eval JSONs to exclude (repeatable, e.g. eval_v3_sentence.json)")
     parser.add_argument("--mine-extra-hard-pairs", type=int, default=0, help="Mine extra disjoint hard-negative groups from prod_v1 for Stage B")
+    parser.add_argument("--mine-ctx-bigram-pairs", type=int, default=0, help="Mine extra disjoint contextual 2-gram groups from lm.tngm1 for Stage B")
+    parser.add_argument("--mine-layouts", default="Standard14", help="Comma-separated layouts to mine (Standard14 or Standard14,LowConflict14)")
+    parser.add_argument("--natural-prior", action="store_true", help="Keep 100%% of valid mined pools and use uniform bucket weight 1.0 in Stage B")
+    parser.add_argument("--ft-lr", type=float, default=None, help="Explicit Stage B transformer learning rate override")
+    parser.add_argument("--aux-lm-weight", type=float, default=0.1, help="Weight on Stage B auxiliary mean NLL loss")
+    parser.add_argument("--calib-l2", type=float, default=0.0, help="Weight decay on calib_scale/calib_len_beta param group")
+    parser.add_argument("--calib-init-scale", type=float, default=None, help="Optional initial override for calib_scale")
+    parser.add_argument("--calib-positive-scale", action="store_true", help="Clamp calib_scale >= 0.0 after init and every Stage B optimizer step")
+    parser.add_argument("--freeze-backbone", action="store_true", help="Freeze all non-calib parameters during Stage B (calibration-only)")
+    parser.add_argument("--unfreeze-last-n-layers", type=int, default=-1, help="If >=0 (and not --freeze-backbone), keep only last N encoder layers + ln_f + head + calib_* trainable")
+    parser.add_argument("--stage-b-groups-cache", type=Path, default=None, help="Cache Stage B training groups as plain dict/list pickle")
+    parser.add_argument("--save-stage-a-ckpt", type=Path, default=None, help="Save Stage A pretrained checkpoint (.pt) with CharVocab & arch")
+    parser.add_argument("--load-stage-a-ckpt", type=Path, default=None, help="Load Stage A pretrained checkpoint (.pt), restore CharVocab, and skip Stage A")
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--model-id", default="typeneo_char_causal_lm_v1")
@@ -667,9 +714,27 @@ def main() -> int:
             max_context_tokens=args.max_context_tokens,
             epochs=args.epochs,
             pretrain_corpus_samples=args.pretrain_corpus_samples,
+            pretrain_corpus_file=args.pretrain_corpus_file,
             pretrain_epochs=args.pretrain_epochs,
+            continue_stage_a=args.continue_stage_a,
+            loss_mode=args.loss_mode,
+            score_mode=args.score_mode,
             eval_exclude_json=args.eval_exclude_json,
+            eval_exclude_json_extra=args.eval_exclude_json_extra,
             mine_extra_hard_pairs=args.mine_extra_hard_pairs,
+            mine_ctx_bigram_pairs=args.mine_ctx_bigram_pairs,
+            mine_layouts=args.mine_layouts,
+            natural_prior=args.natural_prior,
+            ft_lr=args.ft_lr,
+            aux_lm_weight=args.aux_lm_weight,
+            calib_l2=args.calib_l2,
+            calib_init_scale=args.calib_init_scale,
+            calib_positive_scale=args.calib_positive_scale,
+            freeze_backbone=args.freeze_backbone,
+            unfreeze_last_n_layers=args.unfreeze_last_n_layers,
+            stage_b_groups_cache=args.stage_b_groups_cache,
+            save_stage_a_ckpt=args.save_stage_a_ckpt,
+            load_stage_a_ckpt=args.load_stage_a_ckpt,
             lr=args.lr,
             device=args.device,
             seed=args.seed,
@@ -771,8 +836,16 @@ def build_char_causal_lm_reranker(
     num_heads: int = 6,
     max_context_tokens: int = 64,
     dropout: float = 0.0,
+    score_mode: str = "sum",
 ):
-    """Build real PyTorch `CharCausalLMReranker` outputting `seq_logprob_ln: float32[B]`."""
+    """Build real PyTorch `CharCausalLMReranker` outputting `seq_logprob_ln: float32[B]`.
+
+    - `score_mode == "sum"` (legacy default): returns `sum_lp`.
+    - `score_mode == "mean_calibrated"` (P4): returns `calib_scale * mean_lp + calib_len_beta * sum_lp`.
+    """
+    if score_mode not in ("sum", "mean_calibrated"):
+        raise ValueError(f"Unsupported score_mode: {score_mode!r}")
+
     import torch
     import torch.nn as nn
 
@@ -784,6 +857,7 @@ def build_char_causal_lm_reranker(
             self.hidden_dim = hidden_dim
             self.num_heads = num_heads
             self.max_context_tokens = max_context_tokens
+            self.score_mode = score_mode
 
             self.tok_emb = nn.Embedding(vocab_size, hidden_dim, padding_idx=0)
             self.pos_emb = nn.Embedding(max_context_tokens, hidden_dim)
@@ -800,10 +874,14 @@ def build_char_causal_lm_reranker(
             )
             self.ln_f = nn.LayerNorm(hidden_dim)
             self.head = nn.Linear(hidden_dim, vocab_size, bias=False)
+            if score_mode == "mean_calibrated":
+                self.calib_scale = nn.Parameter(torch.tensor(0.25, dtype=torch.float32))
+                self.calib_len_beta = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
 
-        def forward(
+        def forward_raw_scores(
             self, input_ids: "torch.Tensor", attention_mask: "torch.Tensor"
-        ) -> "torch.Tensor":
+        ) -> tuple["torch.Tensor", "torch.Tensor"]:
+            """Return `(sum_lp, mean_lp)` strictly in float32, bypassing calibration parameters."""
             import math
             import torch.nn.functional as F
 
@@ -842,7 +920,17 @@ def build_char_causal_lm_reranker(
             target_ids = input_ids[:, 1:].unsqueeze(-1)
             token_lp = log_probs.gather(dim=-1, index=target_ids).squeeze(-1)
             valid = attention_mask[:, 1:].to(dtype=token_lp.dtype)
-            return (token_lp * valid).sum(dim=-1)
+            sum_lp = (token_lp * valid).sum(dim=-1)
+            mean_lp = sum_lp / valid.sum(dim=-1).clamp(min=1.0)
+            return sum_lp, mean_lp
+
+        def forward(
+            self, input_ids: "torch.Tensor", attention_mask: "torch.Tensor"
+        ) -> "torch.Tensor":
+            sum_lp, mean_lp = self.forward_raw_scores(input_ids, attention_mask)
+            if self.score_mode == "mean_calibrated":
+                return self.calib_scale * mean_lp + self.calib_len_beta * sum_lp
+            return sum_lp
 
     return CharCausalLMReranker()
 
@@ -1053,9 +1141,13 @@ def _mine_extra_disjoint_hard_groups(
     forb_index,
     is_leaked_fn,
     seed: int = 2026,
+    natural_prior: bool = False,
+    layouts: Sequence[str] | str = ("Standard14",),
+    lex_max_rank: int | None = None,
 ) -> list[RerankTrainingGroup]:
     """Mine additional disjoint hard-negative & colloquial groups from `prod_v1`
     using `ProdBeamDecoder`, strictly excluding any eval_v2 / dev / final_eval overlap."""
+    norm_layouts = _normalize_mine_layouts(layouts)
     funnel = _load_funnel_module()
     prod_mod = _load_prod_assets_module()
     from xiaohe_encoder import DEFAULT_XIAOHE_TABLE_PATH, XiaoheTable
@@ -1069,7 +1161,14 @@ def _mine_extra_disjoint_hard_groups(
     decoder = prod_mod.ProdBeamDecoder.from_dir(prod_dir, table=table)
     all_lex = bev2.extract_lexicon_with_codes(decoder)
     all_lex.sort(key=lambda r: -float(r["base_log_prob_ln"]))
-    pool = [r for r in all_lex[200:35000] if 2 <= int(r["syllable_count"]) <= 6]
+    if lex_max_rank is not None and int(lex_max_rank) < 0:
+        raise ValueError(f"lex_max_rank must be >= 0 when provided, got {lex_max_rank}")
+    rank_cap = (
+        min(len(all_lex), int(lex_max_rank))
+        if lex_max_rank is not None
+        else min(len(all_lex), max(35000, target_count * 16))
+    )
+    pool = [r for r in all_lex[200:rank_cap] if 2 <= int(r["syllable_count"]) <= 6]
     rng = random.Random(seed + 404)
     rng.shuffle(pool)
 
@@ -1091,8 +1190,9 @@ def _mine_extra_disjoint_hard_groups(
         if forb_index is not None and is_leaked_fn(txt, *forb_index):
             continue
         scanned += 1
-        keys = funnel.simulate_touch_sequence("Standard14", code, rng, cfg)
-        dec_out = decoder.decode("Standard14", keys, allow_en_whitelist=False)
+        layout_id = norm_layouts[len(mined) % len(norm_layouts)]
+        keys = funnel.simulate_touch_sequence(layout_id, code, rng, cfg)
+        dec_out = decoder.decode(layout_id, keys, allow_en_whitelist=False)
         full_cands = [c for c in dec_out["candidates"] if bool(c.get("is_full_coverage", False)) and not c.get("is_en_whitelist")]
         if len(full_cands) < 2:
             continue
@@ -1100,8 +1200,9 @@ def _mine_extra_disjoint_hard_groups(
         if txt not in full_texts:
             continue
         # Prioritize genuine ranking misses (T8 hit, T1 miss) plus 25% colloquial confirmations
+        # unless natural_prior=True (keep 100% of valid decoded pools).
         is_hard = full_texts[0] != txt
-        if not is_hard and rng.random() > 0.25:
+        if not natural_prior and not is_hard and rng.random() > 0.25:
             continue
         seen_local.add(txt)
         cands = tuple(
@@ -1131,6 +1232,485 @@ def _mine_extra_disjoint_hard_groups(
     return mined
 
 
+def _norm_eval_text(text: str) -> str:
+    import re
+
+    return re.sub(r"\s+", "", text.strip().lower())
+
+
+def _mine_extra_disjoint_ctx_bigram_groups(
+    prod_dir: Path,
+    *,
+    target_count: int,
+    exclude_texts: set[str],
+    exclude_collocs: set[str] | None = None,
+    forb_index=None,
+    is_leaked_fn=None,
+    seed: int = 2026,
+    layouts: Sequence[str] | str = ("Standard14",),
+) -> list[RerankTrainingGroup]:
+    """Mine disjoint `ctx_bigram_short` / `ctx_bigram_long` groups from `lm.tngm1` 2-grams.
+
+    Uses `decoder.decode(layout_id, keys, prev_word=w1, allow_en_whitelist=False)` so every
+    candidate carries its real contextual `first_pass_score`.
+    """
+    from collections import defaultdict
+
+    norm_layouts = _normalize_mine_layouts(layouts)
+    funnel = _load_funnel_module()
+    prod_mod = _load_prod_assets_module()
+    from xiaohe_encoder import DEFAULT_XIAOHE_TABLE_PATH, XiaoheTable
+
+    spec_be = importlib.util.spec_from_file_location("typeneo_build_eval_v2_ctx_mine", PIPELINE_DIR / "build_eval_v2.py")
+    bev2 = importlib.util.module_from_spec(spec_be)
+    sys.modules["typeneo_build_eval_v2_ctx_mine"] = bev2
+    spec_be.loader.exec_module(bev2)
+
+    table = XiaoheTable.load(DEFAULT_XIAOHE_TABLE_PATH)
+    decoder = prod_mod.ProdBeamDecoder.from_dir(prod_dir, table=table)
+    all_lex = bev2.extract_lexicon_with_codes(decoder)
+    all_lex.sort(key=lambda r: -float(r["base_log_prob_ln"]))
+    word_to_codes: dict[str, list[str]] = defaultdict(list)
+    for r in all_lex:
+        w = str(r["text"])
+        if len(word_to_codes[w]) < 2:
+            word_to_codes[w].append(str(r["code"]))
+
+    we = decoder.word_entries
+    bigram_pairs: list[tuple[float, str, str, str, int]] = []
+    if 2 in decoder.lm_maps:
+        for key, val in decoder.lm_maps[2].items():
+            if not isinstance(key, int):
+                continue
+            w1_id, w2_id = int(key >> 32), int(key & 0xFFFFFFFF)
+            if w1_id < 3 or w2_id < 3 or w1_id >= len(we) or w2_id >= len(we):
+                continue
+            w1 = str(we[w1_id]["text"])
+            w2 = str(we[w2_id]["text"])
+            if not (1 <= len(w1) <= 4 and 2 <= len(w2) <= 5):
+                continue
+            if w2 not in word_to_codes:
+                continue
+            lp = float(val[0]) if isinstance(val, (tuple, list)) else float(val)
+            bigram_pairs.append((lp, w1, w2, word_to_codes[w2][0], int(we[w2_id]["syllable_count"])))
+
+    rng = random.Random(seed + 3030)
+    bigram_pairs.sort(key=lambda x: -x[0])
+    pool = bigram_pairs[: min(len(bigram_pairs), max(40000, target_count * 20))]
+    rng.shuffle(pool)
+
+    cfg = funnel.TouchNoiseConfig(
+        mode="gaussian_2d",
+        sigma_x=float(prod_mod.RUST_SIGMA_X),
+        sigma_y=float(prod_mod.RUST_SIGMA_Y),
+    )
+    exclude_norm = {_norm_eval_text(t) for t in exclude_texts if t}
+    exclude_colloc_norm = {_norm_eval_text(c) for c in (exclude_collocs or set()) if c}
+    seen_w2: set[str] = set()
+    seen_pairs: set[tuple[str, str]] = set()
+    mined: list[RerankTrainingGroup] = []
+    scanned = 0
+    for _lp, w1, w2, code2, syl2 in pool:
+        if len(mined) >= target_count or scanned >= target_count * 12:
+            break
+        if (w1, w2) in seen_pairs:
+            continue
+        nw2 = _norm_eval_text(w2)
+        ncol = _norm_eval_text(w1 + w2)
+        if not nw2 or nw2 in exclude_norm or nw2 in seen_w2 or ncol in exclude_colloc_norm:
+            continue
+        if forb_index is not None and is_leaked_fn is not None:
+            if is_leaked_fn(w2, *forb_index) or is_leaked_fn(w1 + w2, *forb_index):
+                continue
+        scanned += 1
+        layout_id = norm_layouts[len(mined) % len(norm_layouts)]
+        keys = funnel.simulate_touch_sequence(layout_id, code2, rng, cfg)
+        dec_out = decoder.decode(layout_id, keys, prev_word=w1, allow_en_whitelist=False)
+        full_cands = [
+            c
+            for c in dec_out["candidates"]
+            if bool(c.get("is_full_coverage", False)) and not c.get("is_en_whitelist")
+        ]
+        if len(full_cands) < 2:
+            continue
+        top_pool = full_cands[:POOL_TOP_K_FULL_ONLY]
+        if w2 not in [str(c["text"]) for c in top_pool]:
+            continue
+        seen_w2.add(nw2)
+        seen_pairs.add((w1, w2))
+        cands = tuple(
+            {
+                "text": str(c["text"]),
+                "is_full_coverage": True,
+                "first_pass_score": _f32(float(c["total_score"])),
+                "ngram_ln": _f32(float(c["ngram_ln"])),
+                "touch_ln": _f32(float(c["touch_ln"])),
+                "user_bonus_ln": _f32(float(c["user_bonus_ln"])),
+                "label": 1 if str(c["text"]) == w2 else 0,
+            }
+            for c in top_pool
+        )
+        is_hard = str(top_pool[0]["text"]) != w2
+        mined.append(
+            RerankTrainingGroup(
+                sample_id=f"extra_ctx_{len(mined) + 1:04d}",
+                query_key=code2,
+                target_text=w2,
+                bucket="ctx_bigram_long" if syl2 >= 3 else "ctx_bigram_short",
+                candidates=cands,
+                context_prev=w1,
+                is_hard_negative=is_hard,
+            )
+        )
+    print(
+        f"[stage-b-ctx-mine] scanned {scanned:,} -> mined {len(mined):,} strictly disjoint ctx bigram groups",
+        flush=True,
+    )
+    return mined
+
+
+def _convert_fp32_to_fp16_safe(fp32_model):
+    """Convert FP32 ONNX model to FP16 while keeping the entire post-LogSoftmax tail
+    (including `mean_calibrated` `calib_scale`, `calib_len_beta`, `clamp(1.0)`, mask cast,
+    and output `seq_logprob_ln`) strictly in `TensorProto.FLOAT`."""
+    import numpy as np
+    import onnx
+    from onnx import numpy_helper
+    from onnxconverter_common import float16
+
+    fp32_init_map = {init.name: init for init in fp32_model.graph.initializer}
+    fp32_const_map: dict[str, "onnx.TensorProto"] = {}
+    for n in fp32_model.graph.node:
+        if n.op_type == "Constant" and n.output:
+            for a in n.attribute:
+                if a.name == "value" and a.HasField("t"):
+                    fp32_const_map[n.output[0]] = a.t
+
+    producer_of: dict[str, "onnx.NodeProto"] = {}
+    consumers_of: dict[str, list["onnx.NodeProto"]] = {}
+    for n in fp32_model.graph.node:
+        for o in n.output:
+            producer_of[o] = n
+        for inp in n.input:
+            if inp:
+                consumers_of.setdefault(inp, []).append(n)
+
+    # 1. Seed at LogSoftmax (and immediately preceding Cast(to=FLOAT))
+    seed_names: set[str] = set()
+    seed_nodes: list["onnx.NodeProto"] = []
+    for n in fp32_model.graph.node:
+        if n.op_type == "LogSoftmax":
+            if n.name:
+                seed_names.add(n.name)
+            seed_nodes.append(n)
+            for inp in n.input:
+                prod = producer_of.get(inp)
+                if prod is not None and prod.op_type == "Cast" and prod.name not in seed_names:
+                    seed_names.add(prod.name)
+                    seed_nodes.append(prod)
+
+    # 2. BFS forward from seed nodes to graph outputs
+    tail_nodes: dict[str, "onnx.NodeProto"] = {}
+    queue = list(seed_nodes)
+    while queue:
+        cur = queue.pop(0)
+        key = cur.name or id(cur)
+        if key in tail_nodes:
+            continue
+        tail_nodes[key] = cur
+        for o in cur.output:
+            for c in consumers_of.get(o, []):
+                ckey = c.name or id(c)
+                if ckey not in tail_nodes:
+                    queue.append(c)
+
+    # 3. Also protect mask/denom helper branch (attention_mask -> Slice -> Cast -> ReduceSum -> Clip)
+    #    that feeds into tail_nodes so Div/Mul never mixes FLOAT32 and FLOAT16.
+    mask_ops = {"Cast", "Slice", "ReduceSum", "Clip", "Max", "Unsqueeze", "Squeeze", "Reshape", "Shape", "Gather", "Identity"}
+    bqueue = list(tail_nodes.values())
+    visited_b: set[object] = set(tail_nodes.keys())
+    while bqueue:
+        cur = bqueue.pop(0)
+        for inp in cur.input:
+            if not inp or inp in fp32_init_map or inp in fp32_const_map:
+                continue
+            prod = producer_of.get(inp)
+            if prod is None:
+                continue
+            pkey = prod.name or id(prod)
+            if pkey in visited_b or prod.op_type not in mask_ops:
+                continue
+            # Ensure this ancestor does not depend on any non-mask compute node (e.g., head/encoder)
+            stack = [prod]
+            ok = True
+            seen_chk: set[object] = set()
+            while stack and ok:
+                chk = stack.pop()
+                ck = chk.name or id(chk)
+                if ck in seen_chk:
+                    continue
+                seen_chk.add(ck)
+                if chk.op_type == "Constant" or chk.name in seed_names:
+                    if chk.name in seed_names:
+                        ok = False
+                    continue
+                if chk.op_type not in mask_ops:
+                    ok = False
+                    break
+                for ci in chk.input:
+                    if not ci or ci in fp32_init_map or ci in fp32_const_map or ci in ("attention_mask", "input_ids"):
+                        continue
+                    cp = producer_of.get(ci)
+                    if cp is not None:
+                        stack.append(cp)
+            if ok:
+                visited_b.add(pkey)
+                tail_nodes[pkey] = prod
+                bqueue.append(prod)
+
+    tail_block_names = [
+        n.name for n in tail_nodes.values() if n.op_type != "Constant" and n.name
+    ]
+    tail_block_set = set(tail_block_names)
+
+    fp16_model = float16.convert_float_to_float16(
+        fp32_model,
+        keep_io_types=True,
+        node_block_list=tail_block_names or None,
+    )
+
+    graph = fp16_model.graph
+
+    # 4. fix_a post-pass: keep graph outputs that were FLOAT in fp32_model as FLOAT
+    fp32_float_outputs = {
+        o.name
+        for o in fp32_model.graph.output
+        if o.type.tensor_type.elem_type == onnx.TensorProto.FLOAT
+    }
+    for out_vi in graph.output:
+        if out_vi.name not in fp32_float_outputs:
+            continue
+        out_vi.type.tensor_type.elem_type = onnx.TensorProto.FLOAT
+        cast_idx = None
+        for idx_n, node in enumerate(graph.node):
+            if (
+                node.op_type == "Cast"
+                and list(node.output) == [out_vi.name]
+                and any(
+                    a.name == "to" and a.i == onnx.TensorProto.FLOAT16
+                    for a in node.attribute
+                )
+            ):
+                cast_idx = idx_n
+                break
+        if cast_idx is not None:
+            cast_node = graph.node[cast_idx]
+            src_name = cast_node.input[0]
+            other_readers = sum(
+                1 for idx_n, n in enumerate(graph.node) if idx_n != cast_idx and src_name in n.input
+            )
+            if other_readers == 0:
+                for prod in graph.node:
+                    for oi, o_name in enumerate(prod.output):
+                        if o_name == src_name:
+                            prod.output[oi] = out_vi.name
+                del graph.node[cast_idx]
+                for vi_i in range(len(graph.value_info) - 1, -1, -1):
+                    if graph.value_info[vi_i].name == src_name:
+                        del graph.value_info[vi_i]
+
+    # 5. fix_a post-pass for mean_calibrated tail constants & initializers:
+    #    Ensure every Constant or initializer (e.g. calib_scale, calib_len_beta, clamp(1.0))
+    #    consumed by blocked tail nodes stays TensorProto.FLOAT (never downcast to FLOAT16).
+    fp16_init_map = {init.name: init for init in graph.initializer}
+    fp16_const_map: dict[str, "onnx.NodeProto"] = {}
+    fp16_consumers: dict[str, list["onnx.NodeProto"]] = {}
+    for n in graph.node:
+        if n.op_type == "Constant" and n.output:
+            fp16_const_map[n.output[0]] = n
+        for inp in n.input:
+            if inp:
+                fp16_consumers.setdefault(inp, []).append(n)
+
+    def _restore_init_or_const_to_float(tname: str) -> None:
+        if tname in fp16_init_map:
+            init = fp16_init_map[tname]
+            if init.data_type == onnx.TensorProto.FLOAT16:
+                if tname in fp32_init_map:
+                    init.CopyFrom(fp32_init_map[tname])
+                else:
+                    arr = numpy_helper.to_array(init).astype(np.float32)
+                    init.CopyFrom(numpy_helper.from_array(arr, name=tname))
+        elif tname in fp16_const_map:
+            cnode = fp16_const_map[tname]
+            for a in cnode.attribute:
+                if a.name == "value" and a.HasField("t") and a.t.data_type == onnx.TensorProto.FLOAT16:
+                    if tname in fp32_const_map:
+                        a.t.CopyFrom(fp32_const_map[tname])
+                    else:
+                        arr = numpy_helper.to_array(a.t).astype(np.float32)
+                        a.t.CopyFrom(numpy_helper.from_array(arr, name=a.t.name))
+
+    def _is_only_tail_consumer(tname: str, skip_node=None) -> bool:
+        return all(
+            (cn is skip_node) or (cn.name in tail_block_set)
+            for cn in fp16_consumers.get(tname, [])
+        )
+
+    for node in list(graph.node):
+        if node.name not in tail_block_set:
+            continue
+        for ii, inp in enumerate(list(node.input)):
+            if not inp:
+                continue
+            # Direct initializer / Constant input downcast to FP16
+            if inp in fp16_init_map or inp in fp16_const_map:
+                if _is_only_tail_consumer(inp):
+                    _restore_init_or_const_to_float(inp)
+            # Wrapped by a Cast(FP16 -> FP32) whose input is an initializer / Constant
+            else:
+                for cand_cast in list(graph.node):
+                    if (
+                        cand_cast.op_type == "Cast"
+                        and list(cand_cast.output) == [inp]
+                        and any(a.name == "to" and a.i == onnx.TensorProto.FLOAT for a in cand_cast.attribute)
+                    ):
+                        raw_src = cand_cast.input[0]
+                        if (raw_src in fp16_init_map or raw_src in fp16_const_map) and _is_only_tail_consumer(raw_src, skip_node=cand_cast):
+                            _restore_init_or_const_to_float(raw_src)
+                            node.input[ii] = raw_src
+                        break
+
+    # Remove orphaned Cast nodes created by rewiring above
+    used_tensors = {inp for n in graph.node for inp in n.input if inp} | {o.name for o in graph.output}
+    for idx_n in range(len(graph.node) - 1, -1, -1):
+        n = graph.node[idx_n]
+        if n.op_type == "Cast" and all(o not in used_tensors for o in n.output):
+            del graph.node[idx_n]
+
+    # 6. Collapse Cast(to=FLOAT16) -> Cast(to=FLOAT) round-trips introduced by
+    #    onnxconverter_common at fan-out points inside the blocked FP32 tail
+    #    (e.g. sum_lp feeding both Div_1 and Mul_6, or mask float feeding Mul_4 and ReduceSum_1).
+    graph_output_names = {o.name for o in graph.output}
+    changed_rt = True
+    while changed_rt:
+        changed_rt = False
+        consumers_now: dict[str, list["onnx.NodeProto"]] = {}
+        producer_now: dict[str, "onnx.NodeProto"] = {}
+        for n in graph.node:
+            for o in n.output:
+                producer_now[o] = n
+            for inp in n.input:
+                if inp:
+                    consumers_now.setdefault(inp, []).append(n)
+        for cnode in list(graph.node):
+            if (
+                cnode.op_type == "Cast"
+                and len(cnode.input) == 1
+                and len(cnode.output) == 1
+                and any(a.name == "to" and a.i == onnx.TensorProto.FLOAT16 for a in cnode.attribute)
+            ):
+                src = cnode.input[0]
+                dst = cnode.output[0]
+                if dst in graph_output_names:
+                    continue
+                prod = producer_now.get(src)
+                if prod is None or prod.name not in tail_block_set:
+                    continue
+                cons = consumers_now.get(dst, [])
+                if not cons:
+                    continue
+                if all(
+                    cn.op_type == "Cast"
+                    and len(cn.output) == 1
+                    and cn.output[0] not in graph_output_names
+                    and any(a.name == "to" and a.i == onnx.TensorProto.FLOAT for a in cn.attribute)
+                    for cn in cons
+                ):
+                    for cn in cons:
+                        cn_out = cn.output[0]
+                        for user in consumers_now.get(cn_out, []):
+                            for ii, uinp in enumerate(user.input):
+                                if uinp == cn_out:
+                                    user.input[ii] = src
+                    changed_rt = True
+        if changed_rt:
+            pruned = True
+            while pruned:
+                pruned = False
+                used_tensors = {inp for n in graph.node for inp in n.input if inp} | graph_output_names
+                for idx_n in range(len(graph.node) - 1, -1, -1):
+                    n = graph.node[idx_n]
+                    if n.op_type == "Cast" and all(o not in used_tensors for o in n.output):
+                        del graph.node[idx_n]
+                        pruned = True
+            used_tensors = {inp for n in graph.node for inp in n.input if inp} | graph_output_names
+            for vi_i in range(len(graph.value_info) - 1, -1, -1):
+                if graph.value_info[vi_i].name not in used_tensors:
+                    del graph.value_info[vi_i]
+
+    # Assert zero Cast(to=FLOAT16) nodes remain on any path from LogSoftmax to outputs
+    post_ls_consumers: dict[str, list["onnx.NodeProto"]] = {}
+    ls_seeds: list["onnx.NodeProto"] = []
+    for n in graph.node:
+        if n.op_type == "LogSoftmax":
+            ls_seeds.append(n)
+        for inp in n.input:
+            if inp:
+                post_ls_consumers.setdefault(inp, []).append(n)
+    seen_ls: set[int] = set()
+    q_ls = list(ls_seeds)
+    while q_ls:
+        cur = q_ls.pop(0)
+        if id(cur) in seen_ls:
+            continue
+        seen_ls.add(id(cur))
+        if cur.op_type == "Cast" and any(
+            a.name == "to" and a.i == onnx.TensorProto.FLOAT16 for a in cur.attribute
+        ):
+            raise AssertionError(
+                f"FP16 tail integrity violated: unexpected Cast(to=FLOAT16) node {cur.name!r} after LogSoftmax"
+            )
+        for o in cur.output:
+            for c in post_ls_consumers.get(o, []):
+                if id(c) not in seen_ls:
+                    q_ls.append(c)
+
+    onnx.checker.check_model(fp16_model)
+    for out_vi in fp16_model.graph.output:
+        if out_vi.name in fp32_float_outputs:
+            assert out_vi.type.tensor_type.elem_type == onnx.TensorProto.FLOAT, (
+                f"FP16 graph output {out_vi.name!r} must remain FLOAT"
+            )
+    return fp16_model
+
+
+def _serialize_rerank_group(g: RerankTrainingGroup) -> dict[str, object]:
+    """Serialize `RerankTrainingGroup` to plain dict/list (no class pickle coupling)."""
+    return {
+        "sample_id": str(g.sample_id),
+        "query_key": str(g.query_key),
+        "target_text": str(g.target_text),
+        "bucket": str(g.bucket),
+        "candidates": [dict(c) for c in g.candidates],
+        "context_prev": str(g.context_prev),
+        "is_hard_negative": bool(g.is_hard_negative),
+    }
+
+
+def _deserialize_rerank_group(d: Mapping[str, object]) -> RerankTrainingGroup:
+    """Deserialize plain dict/list back into `RerankTrainingGroup`."""
+    return RerankTrainingGroup(
+        sample_id=str(d["sample_id"]),
+        query_key=str(d["query_key"]),
+        target_text=str(d["target_text"]),
+        bucket=str(d["bucket"]),
+        candidates=tuple(dict(c) for c in d["candidates"]),
+        context_prev=str(d.get("context_prev", "")),
+        is_hard_negative=bool(d.get("is_hard_negative", False)),
+    )
+
+
 def train_and_export_neural_reranker(
     prod_dir: Path,
     out_dir: Path,
@@ -1142,9 +1722,27 @@ def train_and_export_neural_reranker(
     max_context_tokens: int = 64,
     epochs: int = 6,
     pretrain_corpus_samples: int = 0,
+    pretrain_corpus_file: Path | None = None,
     pretrain_epochs: int = 2,
+    continue_stage_a: bool = False,
+    loss_mode: str = "legacy_pairwise",
+    score_mode: str = "sum",
     eval_exclude_json: Path | None = None,
+    eval_exclude_json_extra: Sequence[Path] | Path | None = None,
     mine_extra_hard_pairs: int = 0,
+    mine_ctx_bigram_pairs: int = 0,
+    mine_layouts: Sequence[str] | str = ("Standard14",),
+    natural_prior: bool = False,
+    ft_lr: float | None = None,
+    aux_lm_weight: float = 0.1,
+    calib_l2: float = 0.0,
+    calib_init_scale: float | None = None,
+    calib_positive_scale: bool = False,
+    freeze_backbone: bool = False,
+    unfreeze_last_n_layers: int = -1,
+    stage_b_groups_cache: Path | None = None,
+    save_stage_a_ckpt: Path | None = None,
+    load_stage_a_ckpt: Path | None = None,
     lr: float = 2e-3,
     margin: float = 0.5,
     device: str = "auto",
@@ -1157,8 +1755,32 @@ def train_and_export_neural_reranker(
     import onnxruntime as ort
     import torch
     import torch.nn.functional as F
-    from onnxconverter_common import float16
     from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    if loss_mode not in ("legacy_pairwise", "joint_listwise"):
+        raise ValueError(f"Unsupported loss_mode: {loss_mode!r}")
+    if score_mode not in ("sum", "mean_calibrated"):
+        raise ValueError(f"Unsupported score_mode: {score_mode!r}")
+    if freeze_backbone and not (loss_mode == "joint_listwise" and score_mode == "mean_calibrated"):
+        raise ValueError(
+            "freeze_backbone=True requires loss_mode='joint_listwise' and score_mode='mean_calibrated'"
+        )
+    if calib_init_scale is not None and score_mode != "mean_calibrated":
+        raise ValueError("calib_init_scale requires score_mode='mean_calibrated'")
+    if calib_positive_scale and score_mode != "mean_calibrated":
+        raise ValueError("calib_positive_scale=True requires score_mode='mean_calibrated'")
+    if unfreeze_last_n_layers < -1:
+        raise ValueError(f"unfreeze_last_n_layers must be >= -1, got {unfreeze_last_n_layers}")
+    if continue_stage_a:
+        if load_stage_a_ckpt is None:
+            raise ValueError("continue_stage_a=True requires load_stage_a_ckpt")
+        if pretrain_corpus_file is None and pretrain_corpus_samples <= 0:
+            raise ValueError(
+                "continue_stage_a=True requires pretrain_corpus_file or pretrain_corpus_samples > 0"
+            )
+        if pretrain_epochs <= 0:
+            raise ValueError(f"continue_stage_a=True requires pretrain_epochs > 0, got {pretrain_epochs}")
+    norm_mine_layouts = _normalize_mine_layouts(mine_layouts)
 
     torch.manual_seed(seed)
     random.seed(seed)
@@ -1174,85 +1796,322 @@ def train_and_export_neural_reranker(
     splits, vocab_seed_chars = mine_rerank_groups_from_prod(prod_dir, seed=seed)
     assert_split_isolation(splits)
 
-    # Load strict eval_v2 exclusion index when provided (blocks Stage A + Stage B leakage!)
+    # Collect all external eval exclusion JSON paths (supports repeatable eval_exclude_json_extra)
+    extra_eval_paths: list[Path] = []
+    if eval_exclude_json_extra is not None:
+        if isinstance(eval_exclude_json_extra, (str, Path)):
+            extra_eval_paths = [Path(eval_exclude_json_extra)]
+        else:
+            extra_eval_paths = [Path(p) for p in eval_exclude_json_extra]
+    all_eval_exclude_paths: list[Path] = []
+    if eval_exclude_json is not None:
+        all_eval_exclude_paths.append(Path(eval_exclude_json))
+    all_eval_exclude_paths.extend(extra_eval_paths)
+    for ep in all_eval_exclude_paths:
+        if not ep.is_file():
+            raise FileNotFoundError(f"Explicit eval exclude JSON not found: {ep}")
+    existing_eval_paths = list(all_eval_exclude_paths)
+
+    # Load strict exclusion index covering ALL eval JSONs (blocks Stage A + Stage B leakage!)
     forb_index = None
     is_leaked_fn = None
-    forbidden_eval_texts = {
+    forbidden_eval_texts: set[str] = {
         g.target_text.strip()
         for sp_name in (SPLIT_DEV, SPLIT_FINAL_EVAL)
         for g in splits[sp_name]
         if len(g.target_text.strip()) >= 2
     }
-    if eval_exclude_json is not None and Path(eval_exclude_json).is_file():
+    forbidden_eval_norm: set[str] = {
+        _norm_eval_text(g.target_text)
+        for sp_name in (SPLIT_DEV, SPLIT_FINAL_EVAL)
+        for g in splits[sp_name]
+        if _norm_eval_text(g.target_text)
+    }
+    forbidden_eval_collocs: set[str] = {
+        _norm_eval_text(g.context_prev + g.target_text)
+        for sp_name in (SPLIT_DEV, SPLIT_FINAL_EVAL)
+        for g in splits[sp_name]
+        if g.context_prev.strip()
+    }
+    if existing_eval_paths:
         spec_cd = importlib.util.spec_from_file_location("typeneo_corpus_dedup_v2", PIPELINE_DIR / "corpus_dedup_v2.py")
         cd_mod = importlib.util.module_from_spec(spec_cd)
         sys.modules["typeneo_corpus_dedup_v2"] = cd_mod
         spec_cd.loader.exec_module(cd_mod)
-        forb_index = cd_mod.build_forbidden_index(Path(eval_exclude_json))
+        forb_index = cd_mod.build_forbidden_index(existing_eval_paths)
         is_leaked_fn = cd_mod.is_leaked
-        ext_ds = json.loads(Path(eval_exclude_json).read_text(encoding="utf-8"))
-        for sp_name in ("dev", "final_eval"):
-            for it in ext_ds.get("splits", {}).get(sp_name, []):
-                if not it.get("is_en_whitelist", False):
-                    txt = str(it["text"]).strip()
-                    if len(txt) >= 2:
-                        forbidden_eval_texts.add(txt)
-        print(f"[anti-leakage] Loaded strict exclude index from {eval_exclude_json} ({len(forbidden_eval_texts):,} forbidden texts)", flush=True)
-
-    # Optional open-source Chinese causal LM pre-training (strictly isolated from dev/final_eval)
-    pretrain_sentences: list[str] = []
-    pretrain_source: str | None = None
-    pretrain_epoch_losses: list[float] = []
-    if pretrain_corpus_samples > 0:
-        pretrain_sentences, pretrain_source = _collect_open_zh_pretrain_sentences(
-            pretrain_corpus_samples,
-            forbidden_texts=forbidden_eval_texts,
-        )
-        if forb_index is not None and is_leaked_fn is not None:
-            before_n = len(pretrain_sentences)
-            pretrain_sentences = [s for s in pretrain_sentences if not is_leaked_fn(s, *forb_index)]
-            if len(pretrain_sentences) != before_n:
-                print(f"[anti-leakage] Stage A dropped {before_n - len(pretrain_sentences)} leaked sentences", flush=True)
+        for ep in existing_eval_paths:
+            ext_ds = json.loads(ep.read_text(encoding="utf-8"))
+            for sp_name in ("dev", "final_eval"):
+                for it in ext_ds.get("splits", {}).get(sp_name, []):
+                    if not it.get("is_en_whitelist", False):
+                        txt = str(it["text"]).strip()
+                        if len(txt) >= 2:
+                            forbidden_eval_texts.add(txt)
+                        nt = _norm_eval_text(txt)
+                        if nt:
+                            forbidden_eval_norm.add(nt)
+                        pw = str(it.get("prev_word") or "")
+                        if pw.strip():
+                            forbidden_eval_collocs.add(_norm_eval_text(pw + txt))
         print(
-            f"[pretrain] collected {len(pretrain_sentences)} clean ZH sentences from {pretrain_source}",
+            f"[anti-leakage] Loaded strict exclude index from {[str(p) for p in existing_eval_paths]} "
+            f"({len(forbidden_eval_norm):,} norm texts, {len(forbidden_eval_collocs):,} collocs)",
             flush=True,
         )
 
-    # Stage B training pool: filter against eval_exclude_json + optionally mine extra hard negatives
-    raw_train_combined = list(splits[SPLIT_TRAIN]) + list(splits[SPLIT_HARD_NEG])
-    stage_b_filtered_leaked = 0
-    train_combined: list[RerankTrainingGroup] = []
-    for g in raw_train_combined:
-        if forb_index is not None and is_leaked_fn is not None and is_leaked_fn(g.target_text, *forb_index):
-            stage_b_filtered_leaked += 1
-            continue
-        if g.target_text.strip() in forbidden_eval_texts:
-            stage_b_filtered_leaked += 1
-            continue
-        train_combined.append(g)
-    if stage_b_filtered_leaked:
-        print(f"[anti-leakage] Stage B dropped {stage_b_filtered_leaked} groups overlapping eval splits", flush=True)
-
-    stage_b_extra_mined = 0
-    if mine_extra_hard_pairs > 0:
-        exclude_all = set(forbidden_eval_texts) | {g.target_text.strip() for g in train_combined}
-        extra_groups = _mine_extra_disjoint_hard_groups(
-            prod_dir,
-            target_count=mine_extra_hard_pairs,
-            exclude_texts=exclude_all,
-            forb_index=forb_index,
-            is_leaked_fn=is_leaked_fn,
-            seed=seed,
+    # Check if Stage A checkpoint should be loaded
+    loaded_ckpt = None
+    pretrain_sentences: list[str] = []
+    pretrain_source: str | None = None
+    pretrain_epoch_losses: list[float] = []
+    if load_stage_a_ckpt is not None:
+        ckpt_path = Path(load_stage_a_ckpt)
+        loaded_ckpt = torch.load(str(ckpt_path), map_location=dev_obj, weights_only=False)
+        arch = loaded_ckpt["arch"]
+        expected_arch = {
+            "layers": int(layers),
+            "hidden_dim": int(hidden_dim),
+            "num_heads": int(num_heads),
+            "max_context_tokens": int(max_context_tokens),
+        }
+        if arch != expected_arch:
+            raise ValueError(f"Stage A checkpoint arch mismatch: {arch} != {expected_arch}")
+        pretrain_epoch_losses = [float(x) for x in loaded_ckpt.get("pretrain_epoch_losses", [])]
+        pretrain_source = f"checkpoint:{ckpt_path}"
+        if not continue_stage_a:
+            print(f"[stage-a-ckpt] Loaded checkpoint from {ckpt_path}; skipping Stage A", flush=True)
+    need_pretrain_corpus = (
+        (pretrain_corpus_file is not None or pretrain_corpus_samples > 0)
+        and (load_stage_a_ckpt is None or continue_stage_a)
+    )
+    if need_pretrain_corpus:
+        # Filter against ALL forbidden eval indexes & exact normalized texts/collocations in a single pass
+        leaked_dropped = 0
+        if pretrain_corpus_file is not None:
+            corpus_src = f"file:{pretrain_corpus_file}"
+            filtered_pt: list[str] = []
+            raw_count = 0
+            with Path(pretrain_corpus_file).open("r", encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    raw_count += 1
+                    if pretrain_corpus_samples > 0 and raw_count > pretrain_corpus_samples:
+                        break
+                    ns = _norm_eval_text(s)
+                    if not ns or ns in forbidden_eval_norm or ns in forbidden_eval_collocs:
+                        leaked_dropped += 1
+                        continue
+                    if forb_index is not None and is_leaked_fn is not None and is_leaked_fn(s, *forb_index):
+                        leaked_dropped += 1
+                        continue
+                    filtered_pt.append(s)
+            pretrain_sentences = filtered_pt
+        else:
+            raw_sents, corpus_src = _collect_open_zh_pretrain_sentences(
+                pretrain_corpus_samples,
+                forbidden_texts=forbidden_eval_texts,
+            )
+            filtered_pt = []
+            for s in raw_sents:
+                ns = _norm_eval_text(s)
+                if not ns or ns in forbidden_eval_norm or ns in forbidden_eval_collocs:
+                    leaked_dropped += 1
+                    continue
+                if forb_index is not None and is_leaked_fn is not None and is_leaked_fn(s, *forb_index):
+                    leaked_dropped += 1
+                    continue
+                filtered_pt.append(s)
+            pretrain_sentences = filtered_pt
+        if loaded_ckpt is not None and continue_stage_a:
+            pretrain_source = f"checkpoint:{Path(load_stage_a_ckpt)}+{corpus_src}"
+            print(
+                f"[stage-a-ckpt] Loaded checkpoint from {load_stage_a_ckpt}; "
+                f"continuing Stage A with {corpus_src}",
+                flush=True,
+            )
+        else:
+            pretrain_source = corpus_src
+        if leaked_dropped:
+            print(f"[anti-leakage] Stage A dropped {leaked_dropped} leaked sentences", flush=True)
+        print(
+            f"[pretrain] collected {len(pretrain_sentences)} clean ZH sentences from {pretrain_source} "
+            f"(leaked_dropped={leaked_dropped}, single_pass_verified=True)",
+            flush=True,
         )
-        stage_b_extra_mined = len(extra_groups)
-        train_combined.extend(extra_groups)
+        if loaded_ckpt is not None and continue_stage_a and not pretrain_sentences:
+            raise ValueError(
+                f"continue_stage_a=True yielded 0 clean pretraining sentences from {corpus_src} "
+                f"(leaked_dropped={leaked_dropped})"
+            )
 
-    # Vocab from public core dict single chars + strictly filtered train_combined texts only
-    train_extra_chars: list[str] = []
+    # Stage B training pool: optionally load plain dict/list cache, else filter & mine fresh
+    cache_cfg_expected = {
+        "natural_prior": bool(natural_prior),
+        "mine_extra_hard_pairs": int(mine_extra_hard_pairs),
+        "mine_ctx_bigram_pairs": int(mine_ctx_bigram_pairs),
+        "mine_layouts": list(norm_mine_layouts),
+        "seed": int(seed),
+    }
+    cache_loaded = False
+    stage_b_filtered_leaked = 0
+    stage_b_extra_mined = 0
+    stage_b_ctx_bigram_mined = 0
+    train_combined: list[RerankTrainingGroup] = []
+
+    if stage_b_groups_cache is not None:
+        cache_path = Path(stage_b_groups_cache)
+        if cache_path.is_file():
+            payload = pickle.loads(cache_path.read_bytes())
+            meta = payload.get("meta") if isinstance(payload, dict) else None
+            groups_raw = payload.get("groups") if isinstance(payload, dict) else None
+            meta_layouts_ok = False
+            if isinstance(meta, dict):
+                if "mine_layouts" not in meta:
+                    meta_layouts_ok = list(norm_mine_layouts) == ["Standard14"]
+                else:
+                    ml = meta.get("mine_layouts")
+                    meta_layouts_ok = (
+                        isinstance(ml, list)
+                        and all(type(x) is str for x in ml)
+                        and ml == list(norm_mine_layouts)
+                    )
+            meta_ok = (
+                isinstance(meta, dict)
+                and isinstance(groups_raw, list)
+                and all(isinstance(d, dict) for d in groups_raw)
+                and type(meta.get("natural_prior")) is bool
+                and meta.get("natural_prior") is cache_cfg_expected["natural_prior"]
+                and type(meta.get("mine_extra_hard_pairs")) is int
+                and meta.get("mine_extra_hard_pairs") == cache_cfg_expected["mine_extra_hard_pairs"]
+                and type(meta.get("mine_ctx_bigram_pairs")) is int
+                and meta.get("mine_ctx_bigram_pairs") == cache_cfg_expected["mine_ctx_bigram_pairs"]
+                and meta_layouts_ok
+                and type(meta.get("seed")) is int
+                and meta.get("seed") == cache_cfg_expected["seed"]
+                and all(
+                    type(meta.get(k, 0)) is int
+                    for k in ("stage_b_filtered_leaked", "stage_b_extra_mined", "stage_b_ctx_bigram_mined")
+                )
+            )
+            if meta_ok:
+                train_combined = [_deserialize_rerank_group(d) for d in groups_raw]
+                stage_b_filtered_leaked = int(meta.get("stage_b_filtered_leaked", 0))
+                stage_b_extra_mined = int(meta.get("stage_b_extra_mined", 0))
+                stage_b_ctx_bigram_mined = int(meta.get("stage_b_ctx_bigram_mined", 0))
+                cache_loaded = True
+                print(
+                    f"[stage-b-cache] Loaded {len(train_combined):,} groups from {cache_path} "
+                    f"(filtered={stage_b_filtered_leaked}, extra={stage_b_extra_mined}, ctx={stage_b_ctx_bigram_mined})",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[stage-b-cache] Config mismatch in {cache_path}; rebuilding cache",
+                    flush=True,
+                )
+
+    if not cache_loaded:
+        raw_train_combined = list(splits[SPLIT_TRAIN]) + list(splits[SPLIT_HARD_NEG])
+        for g in raw_train_combined:
+            ng = _norm_eval_text(g.target_text)
+            ncol = _norm_eval_text(g.context_prev + g.target_text) if g.context_prev.strip() else ""
+            if ng in forbidden_eval_norm or (ncol and ncol in forbidden_eval_collocs):
+                stage_b_filtered_leaked += 1
+                continue
+            if forb_index is not None and is_leaked_fn is not None:
+                if is_leaked_fn(g.target_text, *forb_index) or (
+                    g.context_prev.strip() and is_leaked_fn(g.context_prev + g.target_text, *forb_index)
+                ):
+                    stage_b_filtered_leaked += 1
+                    continue
+            train_combined.append(g)
+        if stage_b_filtered_leaked:
+            print(f"[anti-leakage] Stage B dropped {stage_b_filtered_leaked} groups overlapping eval splits", flush=True)
+
+        if mine_extra_hard_pairs > 0:
+            exclude_all = set(forbidden_eval_texts) | set(forbidden_eval_norm) | {g.target_text.strip() for g in train_combined}
+            extra_groups = _mine_extra_disjoint_hard_groups(
+                prod_dir,
+                target_count=mine_extra_hard_pairs,
+                exclude_texts=exclude_all,
+                forb_index=forb_index,
+                is_leaked_fn=is_leaked_fn,
+                seed=seed,
+                natural_prior=natural_prior,
+                layouts=norm_mine_layouts,
+            )
+            stage_b_extra_mined = len(extra_groups)
+            train_combined.extend(extra_groups)
+
+        if mine_ctx_bigram_pairs > 0:
+            exclude_all = set(forbidden_eval_texts) | set(forbidden_eval_norm) | {g.target_text.strip() for g in train_combined}
+            exclude_collocs = set(forbidden_eval_collocs) | {
+                _norm_eval_text(g.context_prev + g.target_text) for g in train_combined if g.context_prev.strip()
+            }
+            ctx_groups = _mine_extra_disjoint_ctx_bigram_groups(
+                prod_dir,
+                target_count=mine_ctx_bigram_pairs,
+                exclude_texts=exclude_all,
+                exclude_collocs=exclude_collocs,
+                forb_index=forb_index,
+                is_leaked_fn=is_leaked_fn,
+                seed=seed,
+                layouts=norm_mine_layouts,
+            )
+            stage_b_ctx_bigram_mined = len(ctx_groups)
+            train_combined.extend(ctx_groups)
+
+        if stage_b_groups_cache is not None:
+            cache_path = Path(stage_b_groups_cache)
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_payload = {
+                "meta": {
+                    **cache_cfg_expected,
+                    "stage_b_filtered_leaked": int(stage_b_filtered_leaked),
+                    "stage_b_extra_mined": int(stage_b_extra_mined),
+                    "stage_b_ctx_bigram_mined": int(stage_b_ctx_bigram_mined),
+                },
+                "groups": [_serialize_rerank_group(g) for g in train_combined],
+            }
+            tmp_cache = cache_path.with_suffix(cache_path.suffix + ".tmp")
+            tmp_cache.write_bytes(pickle.dumps(cache_payload, protocol=pickle.HIGHEST_PROTOCOL))
+            tmp_cache.replace(cache_path)
+            print(f"[stage-b-cache] Saved {len(train_combined):,} groups to {cache_path}", flush=True)
+
+    # ALWAYS run full zero-overlap hard assertions AFTER cache load/build
     for g in train_combined:
-        train_extra_chars.extend(list(g.target_text))
-        train_extra_chars.extend(list(g.context_prev))
-    vocab = CharVocab(list(vocab_seed_chars) + train_extra_chars, max_context_tokens=max_context_tokens)
+        ng = _norm_eval_text(g.target_text)
+        if ng in forbidden_eval_norm:
+            raise AssertionError(f"Stage B overlap with eval text: {g.target_text!r}")
+        if g.context_prev.strip():
+            ncol = _norm_eval_text(g.context_prev + g.target_text)
+            if ncol in forbidden_eval_collocs:
+                raise AssertionError(f"Stage B overlap with eval collocation: {g.context_prev + g.target_text!r}")
+        if forb_index is not None and is_leaked_fn is not None:
+            if is_leaked_fn(g.target_text, *forb_index) or (
+                g.context_prev.strip() and is_leaked_fn(g.context_prev + g.target_text, *forb_index)
+            ):
+                raise AssertionError(
+                    f"Stage B anti-leakage violation: context={g.context_prev!r}, target={g.target_text!r}"
+                )
+
+    # Vocab: restore exact checkpoint vocab if loading Stage A ckpt, else build from public dict + train_combined
+    if loaded_ckpt is not None:
+        vocab = CharVocab.from_dict(loaded_ckpt["vocab"])
+        if vocab.max_context_tokens != max_context_tokens:
+            raise ValueError(
+                f"Stage A checkpoint vocab max_context_tokens mismatch: "
+                f"{vocab.max_context_tokens} != {max_context_tokens}"
+            )
+    else:
+        train_extra_chars: list[str] = []
+        for g in train_combined:
+            train_extra_chars.extend(list(g.target_text))
+            train_extra_chars.extend(list(g.context_prev))
+        vocab = CharVocab(list(vocab_seed_chars) + train_extra_chars, max_context_tokens=max_context_tokens)
 
     model = build_char_causal_lm_reranker(
         vocab_size=len(vocab),
@@ -1261,18 +2120,43 @@ def train_and_export_neural_reranker(
         num_heads=num_heads,
         max_context_tokens=max_context_tokens,
         dropout=0.0,
+        score_mode=score_mode,
     ).to(dev_obj)
 
+    if loaded_ckpt is not None:
+        sd = {k: v for k, v in loaded_ckpt["state_dict"].items() if not k.startswith("calib_")}
+        missing_keys, unexpected_keys = model.load_state_dict(sd, strict=False)
+        expected_missing = {"calib_scale", "calib_len_beta"} if score_mode == "mean_calibrated" else set()
+        bad_missing = sorted(set(missing_keys) - expected_missing)
+        if bad_missing or unexpected_keys:
+            raise ValueError(
+                f"Stage A checkpoint state_dict mismatch: missing={bad_missing}, "
+                f"unexpected={sorted(unexpected_keys)}"
+            )
+
+    if score_mode == "mean_calibrated":
+        if calib_init_scale is not None:
+            model.calib_scale.data.fill_(float(calib_init_scale))
+        elif freeze_backbone:
+            model.calib_scale.data.fill_(0.10)
+            model.calib_len_beta.data.fill_(0.0)
+        if calib_positive_scale:
+            with torch.no_grad():
+                model.calib_scale.clamp_(min=0.0)
+
     # Stage A: Causal LM pre-training on open-source Chinese sentences (CUDA AMP when available)
-    if pretrain_sentences and pretrain_epochs > 0:
+    if (loaded_ckpt is None or continue_stage_a) and pretrain_sentences and pretrain_epochs > 0:
         pt_enc = [vocab.encode_candidate(s, "") for s in pretrain_sentences]
         pt_batch_sz = 256 if use_cuda_amp else 32
-        pt_opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+        stage_a_params = [p for n, p in model.named_parameters() if not n.startswith("calib_")]
+        pt_opt = torch.optim.AdamW(stage_a_params, lr=lr, weight_decay=0.01)
         total_pt_steps = max(1, pretrain_epochs * ((len(pt_enc) + pt_batch_sz - 1) // pt_batch_sz))
         pt_sched = torch.optim.lr_scheduler.CosineAnnealingLR(pt_opt, T_max=total_pt_steps)
         scaler = torch.amp.GradScaler("cuda") if use_cuda_amp else None
 
         model.train()
+        t_pt_start = time.monotonic()
+        global_pt_step = 0
         for ep in range(pretrain_epochs):
             random.shuffle(pt_enc)
             ep_loss = 0.0
@@ -1282,101 +2166,309 @@ def train_and_export_neural_reranker(
                 b_ids, b_mask = vocab.pad_batch(chunk)
                 ids_t = torch.tensor(b_ids, dtype=torch.long, device=dev_obj)
                 mask_t = torch.tensor(b_mask, dtype=torch.long, device=dev_obj)
-                tok_cnt = mask_t[:, 1:].sum(dim=-1).clamp(min=1).float()
                 pt_opt.zero_grad(set_to_none=True)
                 if use_cuda_amp and scaler is not None:
                     with torch.amp.autocast("cuda", dtype=torch.float16):
-                        seq_lp = model(ids_t, mask_t)
-                        nll = (-seq_lp / tok_cnt).mean()
+                        _, mean_lp = model.forward_raw_scores(ids_t, mask_t)
+                        nll = (-mean_lp).mean()
                     scaler.scale(nll).backward()
                     scaler.unscale_(pt_opt)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    torch.nn.utils.clip_grad_norm_(stage_a_params, 1.0)
                     scaler.step(pt_opt)
                     scaler.update()
                 else:
-                    seq_lp = model(ids_t, mask_t)
-                    nll = (-seq_lp / tok_cnt).mean()
+                    _, mean_lp = model.forward_raw_scores(ids_t, mask_t)
+                    nll = (-mean_lp).mean()
                     nll.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    torch.nn.utils.clip_grad_norm_(stage_a_params, 1.0)
                     pt_opt.step()
                 pt_sched.step()
                 ep_loss += float(nll.item())
                 steps += 1
+                global_pt_step += 1
+                if global_pt_step % 1000 == 0:
+                    elapsed_pt = time.monotonic() - t_pt_start
+                    print(
+                        f"[pretrain] ep {ep + 1}/{pretrain_epochs} step {global_pt_step:,}/{total_pt_steps:,} "
+                        f"avg_nll={ep_loss / max(1, steps):.6f} elapsed={elapsed_pt:.1f}s",
+                        flush=True,
+                    )
             avg_pt = round(ep_loss / max(1, steps), 6)
             pretrain_epoch_losses.append(avg_pt)
-            print(f"[pretrain] epoch {ep + 1}/{pretrain_epochs} nll={avg_pt:.6f}", flush=True)
+            elapsed_pt = time.monotonic() - t_pt_start
+            print(
+                f"[pretrain] epoch {ep + 1}/{pretrain_epochs} nll={avg_pt:.6f} elapsed={elapsed_pt:.1f}s",
+                flush=True,
+            )
 
-    # Stage B: Fine-tuning strictly on train + hard_neg (causal LM NLL + pairwise margin loss)
-    ft_lr = lr * 0.3 if pretrain_sentences else lr
-    optimizer = torch.optim.AdamW(model.parameters(), lr=ft_lr, weight_decay=0.01)
+    # Optionally save Stage A checkpoint with exact vocab & arch
+    if save_stage_a_ckpt is not None:
+        ckpt_out = Path(save_stage_a_ckpt)
+        ckpt_out.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                "vocab": vocab.to_dict(),
+                "arch": {
+                    "layers": int(layers),
+                    "hidden_dim": int(hidden_dim),
+                    "num_heads": int(num_heads),
+                    "max_context_tokens": int(max_context_tokens),
+                },
+                "pretrain_epoch_losses": pretrain_epoch_losses,
+            },
+            str(ckpt_out),
+        )
+        print(f"[stage-a-ckpt] Saved checkpoint to {ckpt_out}", flush=True)
 
-    # Pre-encode train + hard_neg LM positives and pairwise ranking tuples
-    lm_samples: list[tuple[list[int], list[int]]] = [
-        vocab.encode_candidate(g.target_text, g.context_prev) for g in train_combined
-    ]
-    pair_samples: list[tuple[tuple[list[int], list[int]], tuple[list[int], list[int]]]] = []
-    for g in train_combined:
-        full_cands = sorted(
-            (c for c in g.candidates if bool(c.get("is_full_coverage", False))),
-            key=lambda c: -float(c["first_pass_score"]),
-        )[:POOL_TOP_K_FULL_ONLY]
-        pos_cands = [c for c in full_cands if int(c["label"]) == 1]
-        neg_cands = [c for c in full_cands if int(c["label"]) == 0]
-        if not pos_cands:
-            pos_enc = vocab.encode_candidate(g.target_text, g.context_prev)
-        else:
-            pos_enc = vocab.encode_candidate(str(pos_cands[0]["text"]), g.context_prev)
-        for nc in neg_cands[:3]:
-            pair_samples.append((pos_enc, vocab.encode_candidate(str(nc["text"]), g.context_prev)))
+    # Stage B: Fine-tuning strictly on train + hard_neg (+ mined disjoint groups)
+    if freeze_backbone:
+        for n, p in model.named_parameters():
+            p.requires_grad = n.startswith("calib_")
+    elif unfreeze_last_n_layers >= 0:
+        for p in model.tok_emb.parameters():
+            p.requires_grad = False
+        for p in model.pos_emb.parameters():
+            p.requires_grad = False
+        n_layers_total = len(model.encoder.layers)
+        freeze_count = n_layers_total if unfreeze_last_n_layers == 0 else max(0, n_layers_total - unfreeze_last_n_layers)
+        for layer in model.encoder.layers[:freeze_count]:
+            for p in layer.parameters():
+                p.requires_grad = False
 
-    # Training loop strictly on train + hard_neg
+    effective_ft_lr = (
+        float(ft_lr)
+        if ft_lr is not None
+        else (lr * 0.3 if (pretrain_sentences or loaded_ckpt is not None) else lr)
+    )
     train_losses: list[float] = []
-    model.train()
-    batch_sz = 32
-    for ep in range(epochs):
-        random.shuffle(lm_samples)
-        random.shuffle(pair_samples)
-        ep_loss = 0.0
-        steps = 0
+    pair_samples: list[tuple[tuple[list[int], list[int]], tuple[list[int], list[int]]]] = []
+    listwise_groups: list[tuple[list[tuple[list[int], list[int]]], list[float], int, float]] = []
 
-        # 1. Causal LM NLL updates
-        for i in range(0, len(lm_samples), batch_sz):
-            chunk = lm_samples[i : i + batch_sz]
-            b_ids, b_mask = vocab.pad_batch(chunk)
-            ids_t = torch.tensor(b_ids, dtype=torch.long, device=dev_obj)
-            mask_t = torch.tensor(b_mask, dtype=torch.long, device=dev_obj)
-            seq_lp = model(ids_t, mask_t)
-            tok_cnt = mask_t[:, 1:].sum(dim=-1).clamp(min=1).float()
-            nll = (-seq_lp / tok_cnt).mean()
-            optimizer.zero_grad()
-            nll.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
-            ep_loss += float(nll.item())
-            steps += 1
+    if loss_mode == "joint_listwise":
+        bucket_weights = (
+            {}
+            if natural_prior
+            else {
+                "ambiguous_hard": 2.0,
+                "colloquial_short": 1.5,
+                "ctx_bigram_short": 1.5,
+                "ctx_bigram_long": 1.2,
+            }
+        )
+        for g in train_combined:
+            full_cands = sorted(
+                (c for c in g.candidates if bool(c.get("is_full_coverage", False))),
+                key=lambda c: -float(c["first_pass_score"]),
+            )[:POOL_TOP_K_FULL_ONLY]
+            if len(full_cands) < 2:
+                continue
+            pos_idxs = [idx for idx, c in enumerate(full_cands) if int(c.get("label", 0)) == 1]
+            if not pos_idxs:
+                continue
+            y_pos = pos_idxs[0]
+            encs = [vocab.encode_candidate(str(c["text"]), g.context_prev) for c in full_cands]
+            fps = [float(c["first_pass_score"]) for c in full_cands]
+            bw = float(bucket_weights.get(g.bucket, 1.0))
+            listwise_groups.append((encs, fps, y_pos, bw))
 
-        # 2. Pairwise smooth margin ranking updates
-        for i in range(0, len(pair_samples), batch_sz):
-            chunk = pair_samples[i : i + batch_sz]
-            p_ids, p_mask = vocab.pad_batch([p for p, _ in chunk])
-            n_ids, n_mask = vocab.pad_batch([n for _, n in chunk])
-            pos_lp = model(
-                torch.tensor(p_ids, dtype=torch.long, device=dev_obj),
-                torch.tensor(p_mask, dtype=torch.long, device=dev_obj),
+        base_params = [
+            p for n, p in model.named_parameters() if not n.startswith("calib_") and p.requires_grad
+        ]
+        calib_params = [
+            p for n, p in model.named_parameters() if n.startswith("calib_") and p.requires_grad
+        ]
+        param_groups: list[dict[str, object]] = []
+        if base_params:
+            param_groups.append({"params": base_params, "lr": effective_ft_lr, "weight_decay": 0.01})
+        if calib_params:
+            param_groups.append(
+                {
+                    "params": calib_params,
+                    "lr": max(effective_ft_lr * 10.0, 5e-3),
+                    "weight_decay": float(calib_l2),
+                }
             )
-            neg_lp = model(
-                torch.tensor(n_ids, dtype=torch.long, device=dev_obj),
-                torch.tensor(n_mask, dtype=torch.long, device=dev_obj),
-            )
-            rank_loss = F.softplus(margin - (pos_lp - neg_lp)).mean()
-            optimizer.zero_grad()
-            rank_loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
-            ep_loss += float(rank_loss.item())
-            steps += 1
+        trainable_params = base_params + calib_params
+        if not trainable_params:
+            raise ValueError("No trainable parameters remain for Stage B optimization")
+        optimizer = torch.optim.AdamW(param_groups)
+        scaler_b = torch.amp.GradScaler("cuda") if (use_cuda_amp and not freeze_backbone) else None
+        group_batch_sz = 32 if use_cuda_amp else 16
 
-        train_losses.append(round(ep_loss / max(1, steps), 6))
+        if freeze_backbone:
+            model.eval()
+        else:
+            model.train()
+        for ep in range(epochs):
+            random.shuffle(listwise_groups)
+            ep_loss = 0.0
+            steps = 0
+            for i in range(0, len(listwise_groups), group_batch_sz):
+                chunk = listwise_groups[i : i + group_batch_sz]
+                flat_encs: list[tuple[list[int], list[int]]] = []
+                flat_fps: list[float] = []
+                slices: list[tuple[int, int, int, float]] = []
+                pos_flat_indices: list[int] = []
+                for encs, fps, y_pos, bw in chunk:
+                    s_off = len(flat_encs)
+                    flat_encs.extend(encs)
+                    flat_fps.extend(fps)
+                    e_off = len(flat_encs)
+                    slices.append((s_off, e_off, y_pos, bw))
+                    pos_flat_indices.append(s_off + y_pos)
+                b_ids, b_mask = vocab.pad_batch(flat_encs)
+                ids_t = torch.tensor(b_ids, dtype=torch.long, device=dev_obj)
+                mask_t = torch.tensor(b_mask, dtype=torch.long, device=dev_obj)
+                fp_t = torch.tensor(flat_fps, dtype=torch.float32, device=dev_obj)
+                pos_idx_t = torch.tensor(pos_flat_indices, dtype=torch.long, device=dev_obj)
+
+                optimizer.zero_grad(set_to_none=True)
+                if freeze_backbone:
+                    with torch.no_grad():
+                        if use_cuda_amp:
+                            with torch.amp.autocast("cuda", dtype=torch.float16):
+                                sum_lp, mean_lp = model.forward_raw_scores(ids_t, mask_t)
+                            sum_lp = sum_lp.float()
+                            mean_lp = mean_lp.float()
+                        else:
+                            sum_lp, mean_lp = model.forward_raw_scores(ids_t, mask_t)
+                elif use_cuda_amp and scaler_b is not None:
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        sum_lp, mean_lp = model.forward_raw_scores(ids_t, mask_t)
+                else:
+                    sum_lp, mean_lp = model.forward_raw_scores(ids_t, mask_t)
+
+                if score_mode == "mean_calibrated":
+                    neural_scores = model.calib_scale * mean_lp + model.calib_len_beta * sum_lp
+                else:
+                    neural_scores = sum_lp
+                ce_terms = [
+                    bw * F.cross_entropy(
+                        (fp_t[s_off:e_off] + neural_scores[s_off:e_off]).unsqueeze(0),
+                        torch.tensor([y_pos], dtype=torch.long, device=dev_obj),
+                    )
+                    for s_off, e_off, y_pos, bw in slices
+                ]
+                w_sum = max(1e-6, sum(bw for _, _, _, bw in slices))
+                listwise_loss = torch.stack(ce_terms).sum() / w_sum
+                if freeze_backbone:
+                    total_loss = listwise_loss
+                    total_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                    optimizer.step()
+                else:
+                    aux_lm_loss = float(aux_lm_weight) * (-mean_lp[pos_idx_t]).mean()
+                    total_loss = listwise_loss + aux_lm_loss
+                    if use_cuda_amp and scaler_b is not None:
+                        scaler_b.scale(total_loss).backward()
+                        scaler_b.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                        scaler_b.step(optimizer)
+                        scaler_b.update()
+                    else:
+                        total_loss.backward()
+                        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                        optimizer.step()
+                if calib_positive_scale:
+                    with torch.no_grad():
+                        model.calib_scale.clamp_(min=0.0)
+                ep_loss += float(total_loss.item())
+                steps += 1
+            avg_b = round(ep_loss / max(1, steps), 6)
+            train_losses.append(avg_b)
+            if score_mode == "mean_calibrated":
+                print(
+                    f"[stage-b-listwise] epoch {ep + 1}/{epochs} loss={avg_b:.6f} "
+                    f"calib_scale={float(model.calib_scale.item()):.4f} "
+                    f"calib_len_beta={float(model.calib_len_beta.item()):.4f}",
+                    flush=True,
+                )
+            else:
+                print(f"[stage-b-listwise] epoch {ep + 1}/{epochs} loss={avg_b:.6f}", flush=True)
+    else:
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        if not trainable_params:
+            raise ValueError("No trainable parameters remain for Stage B optimization")
+        optimizer = torch.optim.AdamW(trainable_params, lr=effective_ft_lr, weight_decay=0.01)
+
+        # Pre-encode train + hard_neg LM positives and pairwise ranking tuples
+        lm_samples: list[tuple[list[int], list[int]]] = [
+            vocab.encode_candidate(g.target_text, g.context_prev) for g in train_combined
+        ]
+        for g in train_combined:
+            full_cands = sorted(
+                (c for c in g.candidates if bool(c.get("is_full_coverage", False))),
+                key=lambda c: -float(c["first_pass_score"]),
+            )[:POOL_TOP_K_FULL_ONLY]
+            pos_cands = [c for c in full_cands if int(c["label"]) == 1]
+            neg_cands = [c for c in full_cands if int(c["label"]) == 0]
+            if not pos_cands:
+                pos_enc = vocab.encode_candidate(g.target_text, g.context_prev)
+            else:
+                pos_enc = vocab.encode_candidate(str(pos_cands[0]["text"]), g.context_prev)
+            for nc in neg_cands[:3]:
+                pair_samples.append((pos_enc, vocab.encode_candidate(str(nc["text"]), g.context_prev)))
+
+        # Training loop strictly on train + hard_neg
+        model.train()
+        batch_sz = 32
+        for ep in range(epochs):
+            random.shuffle(lm_samples)
+            random.shuffle(pair_samples)
+            ep_loss = 0.0
+            steps = 0
+
+            # 1. Causal LM NLL updates
+            for i in range(0, len(lm_samples), batch_sz):
+                chunk = lm_samples[i : i + batch_sz]
+                b_ids, b_mask = vocab.pad_batch(chunk)
+                ids_t = torch.tensor(b_ids, dtype=torch.long, device=dev_obj)
+                mask_t = torch.tensor(b_mask, dtype=torch.long, device=dev_obj)
+                _, mean_lp = model.forward_raw_scores(ids_t, mask_t)
+                nll = (-mean_lp).mean()
+                optimizer.zero_grad()
+                nll.backward()
+                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                optimizer.step()
+                if calib_positive_scale:
+                    with torch.no_grad():
+                        model.calib_scale.clamp_(min=0.0)
+                ep_loss += float(nll.item())
+                steps += 1
+
+            # 2. Pairwise smooth margin ranking updates
+            for i in range(0, len(pair_samples), batch_sz):
+                chunk = pair_samples[i : i + batch_sz]
+                p_ids, p_mask = vocab.pad_batch([p for p, _ in chunk])
+                n_ids, n_mask = vocab.pad_batch([n for _, n in chunk])
+                pos_lp = model(
+                    torch.tensor(p_ids, dtype=torch.long, device=dev_obj),
+                    torch.tensor(p_mask, dtype=torch.long, device=dev_obj),
+                )
+                neg_lp = model(
+                    torch.tensor(n_ids, dtype=torch.long, device=dev_obj),
+                    torch.tensor(n_mask, dtype=torch.long, device=dev_obj),
+                )
+                rank_loss = F.softplus(margin - (pos_lp - neg_lp)).mean()
+                optimizer.zero_grad()
+                rank_loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                optimizer.step()
+                if calib_positive_scale:
+                    with torch.no_grad():
+                        model.calib_scale.clamp_(min=0.0)
+                ep_loss += float(rank_loss.item())
+                steps += 1
+
+            train_losses.append(round(ep_loss / max(1, steps), 6))
+
+    calib_scale_val = (
+        float(model.calib_scale.detach().cpu().item()) if score_mode == "mean_calibrated" else None
+    )
+    calib_len_beta_val = (
+        float(model.calib_len_beta.detach().cpu().item()) if score_mode == "mean_calibrated" else None
+    )
 
     model.eval()
     model_cpu = model.to("cpu")
@@ -1415,76 +2507,10 @@ def train_and_export_neural_reranker(
     finally:
         torch.backends.mha.set_fastpath_enabled(prev_fastpath)
 
-    # Export ONNX FP16 (keep_io_types=True so IO stays int64/float32; dynamically keep the
-    # post-head Cast->LogSoftmax->GatherElements->Mul->ReduceSum tail in FP32 to avoid
-    # Cast/Mul dtype mismatch and log_softmax overflow while keeping all embeddings &
-    # Transformer blocks in FP16 (~50% size reduction)).
+    # Export ONNX FP16 with full tail + mean_calibrated constant/initializer FP32 protection
     fp32_model = onnx.load(str(fp32_path))
     onnx.checker.check_model(fp32_model)
-    tail_block_nodes: list[str] = []
-    ls_indices = [i for i, n in enumerate(fp32_model.graph.node) if n.op_type == "LogSoftmax"]
-    if ls_indices:
-        start_idx = ls_indices[0]
-        ls_inputs = set(fp32_model.graph.node[start_idx].input)
-        for j in range(start_idx - 1, -1, -1):
-            prev_node = fp32_model.graph.node[j]
-            if prev_node.op_type == "Cast" and any(o in ls_inputs for o in prev_node.output):
-                start_idx = j
-                break
-        tail_block_nodes = [
-            n.name for n in fp32_model.graph.node[start_idx:] if n.op_type != "Constant" and n.name
-        ]
-    fp16_model = float16.convert_float_to_float16(
-        fp32_model,
-        keep_io_types=True,
-        node_block_list=tail_block_nodes or None,
-    )
-    # Restore graph outputs that were FLOAT in fp32_model: onnxconverter_common runs
-    # process_node_in_block_list before process_graph_output, so blocking /ReduceSum
-    # leaves a trailing Cast(to=FLOAT16) on seq_logprob_ln.
-    fp32_float_outputs = {
-        o.name
-        for o in fp32_model.graph.output
-        if o.type.tensor_type.elem_type == onnx.TensorProto.FLOAT
-    }
-    graph = fp16_model.graph
-    for out_vi in graph.output:
-        if out_vi.name not in fp32_float_outputs:
-            continue
-        out_vi.type.tensor_type.elem_type = onnx.TensorProto.FLOAT
-        cast_idx = None
-        for idx_n, node in enumerate(graph.node):
-            if (
-                node.op_type == "Cast"
-                and list(node.output) == [out_vi.name]
-                and any(
-                    a.name == "to" and a.i == onnx.TensorProto.FLOAT16
-                    for a in node.attribute
-                )
-            ):
-                cast_idx = idx_n
-                break
-        if cast_idx is not None:
-            cast_node = graph.node[cast_idx]
-            src_name = cast_node.input[0]
-            other_readers = sum(
-                1 for idx_n, n in enumerate(graph.node) if idx_n != cast_idx and src_name in n.input
-            )
-            if other_readers == 0:
-                for prod in graph.node:
-                    for oi, o_name in enumerate(prod.output):
-                        if o_name == src_name:
-                            prod.output[oi] = out_vi.name
-                del graph.node[cast_idx]
-                for vi_i in range(len(graph.value_info) - 1, -1, -1):
-                    if graph.value_info[vi_i].name == src_name:
-                        del graph.value_info[vi_i]
-    onnx.checker.check_model(fp16_model)
-    for out_vi in fp16_model.graph.output:
-        if out_vi.name in fp32_float_outputs:
-            assert out_vi.type.tensor_type.elem_type == onnx.TensorProto.FLOAT, (
-                f"FP16 graph output {out_vi.name!r} must remain FLOAT"
-            )
+    fp16_model = _convert_fp32_to_fp16_safe(fp32_model)
     onnx.save(fp16_model, str(fp16_path))
 
     # Export ONNX INT8 dynamic quantization (MatMul/Gemm)
@@ -1497,6 +2523,7 @@ def train_and_export_neural_reranker(
     )
     if inferred_tmp.exists():
         inferred_tmp.unlink()
+    onnx.checker.check_model(onnx.load(str(int8_path)))
 
     # Save char vocab
     vocab_path = out_dir / "char_vocab.json"
@@ -1575,30 +2602,48 @@ def train_and_export_neural_reranker(
         }
 
     # Calibrate gamma_neural on dev set strictly using FP32 ORT scores
-    gamma_grid = [0.0, 0.02, 0.05, 0.1, 0.15, 0.25, 0.4, 0.6, 0.8, 1.0]
+    # For P4 (mean_calibrated / joint_listwise), lock gamma_neural = 1.0 directly!
     fp32_maps = unpack_scores(ort_scores["fp32"])
-    best_gamma = 0.0
-    best_delta = -1e9
-    best_dev_metrics: dict[str, object] = {}
+    lock_gamma_one = score_mode == "mean_calibrated" or loss_mode == "joint_listwise"
     gamma_sweep: list[dict[str, object]] = []
-    for g_val in gamma_grid:
-        m = _eval_groups_with_neural_scores(dev_groups, fp32_maps, g_val)
+    if lock_gamma_one:
+        best_gamma = 1.0
+        best_dev_metrics = _eval_groups_with_neural_scores(dev_groups, fp32_maps, 1.0)
+        best_delta = float(best_dev_metrics["delta_top1"])
         gamma_sweep.append(
             {
-                "gamma_neural": g_val,
-                "base_top1": m["base_top1"],
-                "rerank_top1": m["rerank_top1"],
-                "delta_top1": m["delta_top1"],
-                "n_rescued": m["n_rescued"],
-                "n_regressed": m["n_regressed"],
+                "gamma_neural": 1.0,
+                "base_top1": best_dev_metrics["base_top1"],
+                "rerank_top1": best_dev_metrics["rerank_top1"],
+                "delta_top1": best_dev_metrics["delta_top1"],
+                "n_rescued": best_dev_metrics["n_rescued"],
+                "n_regressed": best_dev_metrics["n_regressed"],
+                "locked": True,
             }
         )
-        if float(m["delta_top1"]) > best_delta or (
-            float(m["delta_top1"]) == best_delta and g_val < best_gamma
-        ):
-            best_delta = float(m["delta_top1"])
-            best_gamma = g_val
-            best_dev_metrics = m
+    else:
+        gamma_grid = [0.0, 0.02, 0.05, 0.1, 0.15, 0.25, 0.4, 0.6, 0.8, 1.0]
+        best_gamma = 0.0
+        best_delta = -1e9
+        best_dev_metrics = {}
+        for g_val in gamma_grid:
+            m = _eval_groups_with_neural_scores(dev_groups, fp32_maps, g_val)
+            gamma_sweep.append(
+                {
+                    "gamma_neural": g_val,
+                    "base_top1": m["base_top1"],
+                    "rerank_top1": m["rerank_top1"],
+                    "delta_top1": m["delta_top1"],
+                    "n_rescued": m["n_rescued"],
+                    "n_regressed": m["n_regressed"],
+                }
+            )
+            if float(m["delta_top1"]) > best_delta or (
+                float(m["delta_top1"]) == best_delta and g_val < best_gamma
+            ):
+                best_delta = float(m["delta_top1"])
+                best_gamma = g_val
+                best_dev_metrics = m
 
     # Evaluate FP16 & INT8 on dev at calibrated gamma_neural
     variant_dev_metrics: dict[str, dict[str, object]] = {}
@@ -1634,6 +2679,10 @@ def train_and_export_neural_reranker(
         "schema_version": 1,
         "model_id": model_id,
         "gamma_neural": float(best_gamma),
+        "loss_mode": loss_mode,
+        "score_mode": score_mode,
+        "calib_scale": calib_scale_val,
+        "calib_len_beta": calib_len_beta_val,
         "max_pool_size": POOL_TOP_K_FULL_ONLY,
         "latency_guard_ms": 50.0,
         "candidate_biases": {},
@@ -1746,14 +2795,32 @@ def train_and_export_neural_reranker(
         "pretrain_source": pretrain_source,
         "pretrain_sentence_count": len(pretrain_sentences),
         "pretrain_epochs": int(pretrain_epochs) if pretrain_sentences else 0,
+        "continue_stage_a": bool(continue_stage_a),
         "pretrain_epoch_losses": pretrain_epoch_losses,
+        "eval_exclude_json_paths": [str(p) for p in existing_eval_paths],
+        "loss_mode": loss_mode,
+        "score_mode": score_mode,
+        "mine_layouts": list(norm_mine_layouts),
+        "natural_prior": bool(natural_prior),
+        "ft_lr": float(effective_ft_lr),
+        "aux_lm_weight": float(aux_lm_weight),
+        "calib_l2": float(calib_l2),
+        "calib_init_scale": float(calib_init_scale) if calib_init_scale is not None else None,
+        "calib_positive_scale": bool(calib_positive_scale),
+        "freeze_backbone": bool(freeze_backbone),
+        "unfreeze_last_n_layers": int(unfreeze_last_n_layers),
+        "calib_scale": calib_scale_val,
+        "calib_len_beta": calib_len_beta_val,
         "stage_b_filtered_leaked": stage_b_filtered_leaked,
         "stage_b_extra_mined": stage_b_extra_mined,
+        "stage_b_ctx_bigram_mined": stage_b_ctx_bigram_mined,
         "stage_b_total_groups": len(train_combined),
         "train_epochs": int(epochs),
         "train_pair_count": len(pair_samples),
+        "train_listwise_group_count": len(listwise_groups),
         "train_epoch_losses": train_losses,
         "calibrated_gamma_neural": float(best_gamma),
+        "gamma_neural_locked": bool(lock_gamma_one),
         "gamma_sweep_dev": gamma_sweep,
         "pytorch_vs_ort_fp32_max_abs_err_ln": float(pt_vs_ort_fp32_max),
         "variants": variants,
@@ -1775,9 +2842,25 @@ def train_and_export_neural_reranker(
         "architecture": dev_eval_report["architecture"],
         "split_sizes": dev_eval_report["split_sizes"],
         "pretrain_sentence_count": len(pretrain_sentences),
+        "continue_stage_a": bool(continue_stage_a),
         "pretrain_epoch_losses": pretrain_epoch_losses,
+        "loss_mode": loss_mode,
+        "score_mode": score_mode,
+        "mine_layouts": list(norm_mine_layouts),
+        "natural_prior": bool(natural_prior),
+        "ft_lr": float(effective_ft_lr),
+        "aux_lm_weight": float(aux_lm_weight),
+        "calib_l2": float(calib_l2),
+        "calib_init_scale": float(calib_init_scale) if calib_init_scale is not None else None,
+        "calib_positive_scale": bool(calib_positive_scale),
+        "freeze_backbone": bool(freeze_backbone),
+        "unfreeze_last_n_layers": int(unfreeze_last_n_layers),
+        "calib_scale": calib_scale_val,
+        "calib_len_beta": calib_len_beta_val,
         "stage_b_filtered_leaked": stage_b_filtered_leaked,
         "stage_b_extra_mined": stage_b_extra_mined,
+        "stage_b_ctx_bigram_mined": stage_b_ctx_bigram_mined,
+        "train_listwise_group_count": len(listwise_groups),
         "calibrated_gamma_neural": float(best_gamma),
         "pytorch_vs_ort_fp32_max_abs_err_ln": float(pt_vs_ort_fp32_max),
         "canonical_dtype": canonical_dtype,

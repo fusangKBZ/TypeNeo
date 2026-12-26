@@ -49,10 +49,13 @@ class ByokGatewayAndClientTest {
     private fun baseUrl(): String = server.url("/v1").toString().trimEnd('/')
 
     @Test
-    fun builtinPresetsContainAllFourProviders() {
+    fun builtinPresetsContainAllBuiltinProviders() {
         val gateway = ByokGateway(vault = vault, legacyRevocationStore = revocationStore)
         val ids = gateway.listProviders().map { it.id }.toSet()
-        assertEquals(setOf("deepseek", "doubao", "zhipu", "minimax"), ids)
+        assertEquals(
+            setOf("deepseek", "doubao", "zhipu", "minimax", "siliconflow", "dashscope", "doubao_asr"),
+            ids,
+        )
         assertTrue(gateway.listProviders().all { it.isBuiltinPreset })
         assertEquals(RouteBinding.Unconfigured, gateway.getBinding(AiScene.THINK_REWRITE_ASK))
         assertEquals(RouteBinding.Unconfigured, gateway.getBinding(AiScene.VOICE_POST_PROCESS))
@@ -381,6 +384,119 @@ class ByokGatewayAndClientTest {
         val ref = gateway.migrateLegacyCredential("deepseek", "sk-legacy-1234567890abcdef")
         assertEquals("sk-legacy-1234567890abcdef", vault.getSecret(ref))
         assertEquals(ref, gateway.getProvider("deepseek")!!.credRef)
+    }
+
+    @Test
+    fun minimaxPresetUsesNewEndpointAsr10AndMigratesLegacyStateNonDestructively() {
+        val freshGateway = ByokGateway(vault = vault, legacyRevocationStore = revocationStore)
+        val mm = freshGateway.getProvider("minimax")!!
+        assertEquals("https://api.minimaxi.com/v1", mm.baseUrl)
+        assertEquals("https://api.minimaxi.com/v1", mm.authorizedBaseUrl)
+        assertEquals("MiniMax-M2.5", mm.chatModelId)
+        assertEquals("asr-1.0", mm.asrModelId)
+        assertEquals(
+            listOf("MiniMax-M2.5", "MiniMax-M2.5-highspeed", "MiniMax-M3.1-Flash", "MiniMax-M4"),
+            mm.presetModels,
+        )
+
+        // Legacy persisted state with api.minimax.chat/v1 + MiniMax-Text-01 + null asrModelId + credRef
+        var savedState: ByokPersistedState? = null
+        val legacyStore = object : ByokStateStore {
+            override fun load(): ByokPersistedState = ByokPersistedState(
+                providers = listOf(
+                    ProviderConfig(
+                        id = "minimax",
+                        name = "MiniMax",
+                        isBuiltinPreset = true,
+                        baseUrl = "https://api.minimax.chat/v1",
+                        authorizedBaseUrl = "https://api.minimax.chat/v1",
+                        credRef = "cred:minimax:keep-me",
+                        chatModelId = "MiniMax-Text-01",
+                        asrModelId = null,
+                        presetModels = listOf("MiniMax-Text-01"),
+                    ),
+                ),
+                bindings = mapOf(AiScene.THINK_REWRITE_ASK to RouteBinding.Provider("minimax")),
+            )
+
+            override fun save(state: ByokPersistedState) {
+                savedState = state
+            }
+        }
+        val migratedGateway = ByokGateway(vault = vault, stateStore = legacyStore)
+        val migrated = migratedGateway.getProvider("minimax")!!
+        assertEquals("https://api.minimaxi.com/v1", migrated.baseUrl)
+        assertEquals("https://api.minimaxi.com/v1", migrated.authorizedBaseUrl)
+        assertEquals("MiniMax-M2.5", migrated.chatModelId)
+        assertEquals("asr-1.0", migrated.asrModelId)
+        assertEquals("cred:minimax:keep-me", migrated.credRef)
+        assertEquals(
+            listOf("MiniMax-M2.5", "MiniMax-M2.5-highspeed", "MiniMax-M3.1-Flash", "MiniMax-M4"),
+            migrated.presetModels,
+        )
+        assertNotNull("Migration should persist updated state", savedState)
+
+        // Custom endpoint & unauthorized state MUST NOT be clobbered!
+        val customStore = object : ByokStateStore {
+            override fun load(): ByokPersistedState = ByokPersistedState(
+                providers = listOf(
+                    ProviderConfig(
+                        id = "minimax",
+                        name = "MiniMax",
+                        isBuiltinPreset = true,
+                        baseUrl = "https://my-proxy.example.com/v1",
+                        authorizedBaseUrl = null,
+                        credRef = "cred:minimax:proxy",
+                        chatModelId = "custom-mm-model",
+                        asrModelId = "custom-asr",
+                        presetModels = listOf("MiniMax-Text-01"),
+                    ),
+                ),
+                bindings = emptyMap(),
+            )
+
+            override fun save(state: ByokPersistedState) = Unit
+        }
+        val customGateway = ByokGateway(vault = vault, stateStore = customStore)
+        val customMm = customGateway.getProvider("minimax")!!
+        assertEquals("https://my-proxy.example.com/v1", customMm.baseUrl)
+        assertNull(customMm.authorizedBaseUrl)
+        assertEquals("custom-mm-model", customMm.chatModelId)
+        assertEquals("custom-asr", customMm.asrModelId)
+        assertEquals("cred:minimax:proxy", customMm.credRef)
+    }
+
+    @Test
+    fun defaultAsrBindingSeedsOnlyWhenStateStoreIsEmpty() {
+        val nullStore = object : ByokStateStore {
+            override fun load(): ByokPersistedState? = null
+            override fun save(state: ByokPersistedState) = Unit
+        }
+        val freshGateway = ByokGateway(
+            vault = vault,
+            stateStore = nullStore,
+            defaultAsrBinding = RouteBinding.SystemNativeAsr,
+        )
+        assertEquals(RouteBinding.SystemNativeAsr, freshGateway.getBinding(AiScene.ONLINE_ASR))
+        val effective = freshGateway.resolveEffectiveRoute(AiScene.ONLINE_ASR)
+        assertTrue(effective.isAvailable)
+        assertEquals(AsrScopeTag.SYSTEM_ASR, effective.actualScope)
+
+        // Existing store with explicit Unconfigured MUST NOT be overwritten by defaultAsrBinding!
+        val existingStore = object : ByokStateStore {
+            override fun load(): ByokPersistedState = ByokPersistedState(
+                providers = ByokGateway.BUILTIN_PRESETS,
+                bindings = mapOf(AiScene.ONLINE_ASR to RouteBinding.Unconfigured),
+            )
+
+            override fun save(state: ByokPersistedState) = Unit
+        }
+        val restoredGateway = ByokGateway(
+            vault = vault,
+            stateStore = existingStore,
+            defaultAsrBinding = RouteBinding.SystemNativeAsr,
+        )
+        assertEquals(RouteBinding.Unconfigured, restoredGateway.getBinding(AiScene.ONLINE_ASR))
     }
 
     private fun makeTxn(id: Long, rawText: String): AiActionTxn {

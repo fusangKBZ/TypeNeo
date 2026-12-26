@@ -342,5 +342,119 @@ class EditorGuardAndShiftTest {
         assertEquals(3, cursorSteps)
         assertEquals(0, spaceTaps)
         assertEquals(0, voiceStarts)
+
+        // Swipe-up clear-all preview arms & commits on release without single tap; drag-back cancels!
+        var previewStates = mutableListOf<Boolean>()
+        var clearAllCalls = 0
+        var bsTaps2 = 0
+        val bs2 = BackspaceGestureController(
+            leftClearPx = 28f,
+            rightCancelPx = 10f,
+            upClearAllPx = 40f,
+            isComposingProvider = { false },
+            onBackspaceTap = { bsTaps2++ },
+            onClearComposing = {},
+            onUndoClear = {},
+            onIdleLeftSwipeBlocked = {},
+            onClearAllPreviewChanged = { previewStates.add(it) },
+            onClearAllHostText = { clearAllCalls++ },
+        )
+        bs2.onDown(100f, 100f)
+        bs2.onMove(100f, 40f) // dy = -60 -> armed
+        bs2.onUp()
+        assertEquals(1, clearAllCalls)
+        assertEquals(0, bsTaps2)
+        assertEquals(listOf(true, false), previewStates)
+
+        // Dragging back down disarms and fires single tap? Wait: returns to NONE so drag back cancels clear-all!
+        previewStates.clear()
+        bs2.onDown(100f, 100f)
+        bs2.onMove(100f, 40f)
+        bs2.onMove(100f, 95f)
+        bs2.onCancel()
+        assertEquals(1, clearAllCalls)
+        assertEquals(0, bsTaps2)
+
+        // Long-press repeat tick suppresses extra tap on ACTION_UP
+        bs2.onDown(100f, 100f)
+        assertTrue(bs2.onRepeatTick())
+        assertTrue(bs2.onRepeatTick())
+        bs2.onUp()
+        assertEquals(2, bsTaps2)
+    }
+
+    @Test
+    fun editorGuardSetSelectionReplaceFullTextSelectAllAndCursorHelpers() {
+        val normalPolicy = policySynth.synthesize(
+            EditorInfo().apply { inputType = InputType.TYPE_CLASS_TEXT },
+            TypeNeoPrefs(),
+            hostSupportsComposing = true,
+        )
+        val pwPolicy = policySynth.synthesize(
+            EditorInfo().apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD },
+            TypeNeoPrefs(),
+            hostSupportsComposing = true,
+        )
+        val conn = FakeConnection("旧文本草稿")
+        var verticalCalls = mutableListOf<Pair<Boolean, Boolean>>()
+        var boundaryCalls = mutableListOf<Pair<Boolean, Boolean>>()
+        var contextActions = mutableListOf<Int>()
+        val wrapped = object : EditorConnectionPort by conn {
+            override fun sendVerticalCursorKeyEvent(down: Boolean, extendSelection: Boolean): Boolean {
+                verticalCalls.add(down to extendSelection)
+                return true
+            }
+
+            override fun sendBoundaryCursorKeyEvent(toEnd: Boolean, extendSelection: Boolean): Boolean {
+                boundaryCalls.add(toEnd to extendSelection)
+                return true
+            }
+
+            override fun performContextMenuAction(actionId: Int): Boolean {
+                contextActions.add(actionId)
+                return actionId == android.R.id.selectAll
+            }
+        }
+        val askBuf = com.typeneo.ime.panels.InMemoryAskBuffer()
+        askBuf.commitText("问AI草稿")
+        var editEvents = 0
+        val guard = EditorGuard(
+            initialPolicy = normalPolicy,
+            onExternalEditListener = { _, _ -> editEvents++ },
+        )
+        guard.attachHost(sessionId = 1L, editorInfo = null, connection = wrapped, policy = normalPolicy)
+        guard.attachAsk(sessionId = 2L, buffer = askBuf, policy = normalPolicy)
+
+        // ASK_PANEL setSelection(0, len) MUST actually select 0..len (not collapse to end!)
+        assertTrue(guard.setSelection(InputTarget.ASK_PANEL, 0, 5))
+        assertEquals(Utf16Range(0, 5), askBuf.currentSelection())
+        assertEquals(WriteResult.COMMITTED, guard.commitText(InputTarget.ASK_PANEL, "替换成功", 1).result)
+        assertEquals("替换成功", askBuf.currentText())
+
+        // ASK_PANEL setSelection collapsed to offset 0 inserts at start
+        assertTrue(guard.setSelection(InputTarget.ASK_PANEL, 0, 0))
+        assertEquals(Utf16Range(0, 0), askBuf.currentSelection())
+
+        // HOST_EDITOR replaceFullText replaces entire draft rather than appending
+        val outcome = guard.replaceFullText(InputTarget.HOST_EDITOR, "新全文内容")
+        assertEquals(WriteResult.COMMITTED, outcome.result)
+        assertEquals("新全文内容", conn.buffer.toString())
+
+        // HOST_EDITOR selectAll updates hostSelection when performContextMenuAction succeeds
+        assertTrue(guard.selectAll(InputTarget.HOST_EDITOR))
+        assertEquals(listOf(android.R.id.selectAll), contextActions)
+        assertEquals(Utf16Range(0, 5), guard.snapshot(InputTarget.HOST_EDITOR).selection)
+
+        // Vertical & boundary cursor helpers forward extendSelection cleanly
+        assertTrue(guard.moveCursorVertically(InputTarget.HOST_EDITOR, down = false, extendSelection = true))
+        assertTrue(guard.moveCursorToBoundary(InputTarget.HOST_EDITOR, toEnd = true, extendSelection = false))
+        assertEquals(listOf(false to true), verticalCalls)
+        assertEquals(listOf(true to false), boundaryCalls)
+
+        // Password box selectAll MUST fail without firing onExternalOrManualEdit
+        guard.updatePolicy(InputTarget.HOST_EDITOR, pwPolicy)
+        val editsBefore = editEvents
+        assertFalse(guard.selectAll(InputTarget.HOST_EDITOR))
+        assertEquals(editsBefore, editEvents)
     }
 }

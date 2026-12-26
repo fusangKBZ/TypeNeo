@@ -180,6 +180,8 @@ class OverviewSettingsController(
     fun setDarkMode(enabled: Boolean) = updatePrefs { it.copy(darkMode = enabled) }
     fun setFloatCapsuleOn(enabled: Boolean) = updatePrefs { it.copy(floatCapsuleOn = enabled) }
     fun setHeightTier(tier: KeyboardHeightTier) = updatePrefs { it.copy(heightTier = tier) }
+    fun setOpacity(opacity: Float) = updatePrefs { it.copy(opacity = opacity.coerceIn(0.6f, 1.0f)) }
+    fun setKeyFontScale(scale: Float) = updatePrefs { it.copy(keyFontScale = scale.coerceIn(0.8f, 1.3f)) }
     fun setHandMode(mode: HandModePref) = updatePrefs { it.copy(handMode = mode) }
     fun setSoundOn(enabled: Boolean) = updatePrefs { it.copy(soundOn = enabled) }
     fun setVibrateOn(enabled: Boolean) = updatePrefs { it.copy(vibrateOn = enabled) }

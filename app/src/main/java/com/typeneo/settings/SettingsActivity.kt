@@ -19,6 +19,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.CheckBox
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -34,6 +35,7 @@ import com.typeneo.contracts.BackupCoordinatorPort
 import com.typeneo.contracts.BackupRestoreMode
 import com.typeneo.contracts.BackupResult
 import com.typeneo.contracts.ByokGatewayPort
+import com.typeneo.contracts.HandModePref
 import com.typeneo.contracts.KeyboardHeightTier
 import com.typeneo.contracts.LayoutPref
 import com.typeneo.contracts.PrefStorePort
@@ -135,6 +137,9 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var dictController: DictManagerController
 
     private var currentRoute: SettingsViewRoute = SettingsViewRoute.OVERVIEW
+    private var lastRenderedRoute: SettingsViewRoute? = null
+    private var showDiagnosticsExpanded: Boolean = false
+    private var activeScrollView: ScrollView? = null
     private var activeReauthDialog: AlertDialog? = null
     private lateinit var rootContainer: LinearLayout
     private lateinit var headerViews: ZeroClipComponents.HeaderViews
@@ -218,6 +223,17 @@ class SettingsActivity : AppCompatActivity() {
         renderCurrentRoute()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val raw = intent.getStringExtra(EXTRA_INITIAL_ROUTE) ?: return
+        val nextRoute = runCatching { SettingsViewRoute.valueOf(raw) }.getOrNull() ?: return
+        activeReauthDialog?.dismiss()
+        activeReauthDialog = null
+        currentRoute = nextRoute
+        renderCurrentRoute(preserveScroll = false)
+    }
+
     override fun onDestroy() {
         activeReauthDialog?.dismiss()
         activeReauthDialog = null
@@ -247,7 +263,10 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderCurrentRoute() {
+    private fun renderCurrentRoute(preserveScroll: Boolean = true) {
+        val shouldRestoreScroll = preserveScroll && lastRenderedRoute == currentRoute
+        val prevScrollY = if (shouldRestoreScroll) (activeScrollView?.scrollY ?: 0) else 0
+
         val theme = currentTheme()
         rootContainer = ZeroClipComponents.createPageRoot(this, theme)
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
@@ -259,18 +278,18 @@ class SettingsActivity : AppCompatActivity() {
         val (title, rightText, showBack) = when (currentRoute) {
             SettingsViewRoute.OVERVIEW -> {
                 overviewController.refresh()
-                Triple("设置", "体验优先", false)
+                Triple("设置", "TypeNeo", true)
             }
             SettingsViewRoute.BYOK_GATEWAY -> {
                 byokController.refresh()
                 val st = byokController.state.value
                 val configured = st.providers.count { it.hasCredential }
-                Triple("BYOK 与在线 ASR 网关", "$configured/${st.providers.size} 已配置", true)
+                Triple("BYOK 与语音网关", "$configured/${st.providers.size} 已配置", true)
             }
             SettingsViewRoute.PROVIDER_EDITOR -> {
                 val st = editorController.state.value
                 val header = if (st.isNew) "添加自定义供应商" else "配置 ${st.name}"
-                val tag = if (st.isBuiltinPreset) "预设候选" else "自定义"
+                val tag = if (st.isBuiltinPreset) "预设" else "自定义"
                 Triple(header, tag, true)
             }
             SettingsViewRoute.DICT_MANAGER -> {
@@ -292,6 +311,7 @@ class SettingsActivity : AppCompatActivity() {
         rootContainer.addView(ZeroClipComponents.createDivider(this, theme))
 
         val (scroll, content) = ZeroClipComponents.createScrollBody(this, theme)
+        activeScrollView = scroll
         scrollContent = content
         rootContainer.addView(scroll)
 
@@ -302,7 +322,11 @@ class SettingsActivity : AppCompatActivity() {
             SettingsViewRoute.DICT_MANAGER -> renderDictManagerView(theme, content)
         }
 
+        lastRenderedRoute = currentRoute
         setContentView(rootContainer)
+        if (shouldRestoreScroll && prevScrollY > 0) {
+            scroll.post { scroll.scrollTo(0, prevScrollY) }
+        }
     }
 
     // ==================== View 1: Overview ====================
@@ -312,89 +336,219 @@ class SettingsActivity : AppCompatActivity() {
         val prefs = st.prefs
         val ref = st.referenceConfig
 
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "体验优先参考配置（无文件大小门槛 · 刷新率与精确分位口径）"))
-        val refCard = ZeroClipComponents.createCard(this, theme)
-        refCard.addView(
-            ZeroClipComponents.createStatGrid(
-                this,
-                theme,
-                listOf(
-                    StatItem(ref.corpusGoal, "语料建设目标", BadgeTone.BLUE),
-                    StatItem("无门槛", "TNGM1 体积策略", BadgeTone.OK),
-                    StatItem(if (prefs.neuralRerankOn) "Last-Wins" else "首轮独立", "异步神经精排", BadgeTone.WARN),
-                ),
-            ),
-        )
-        refCard.addView(ZeroClipComponents.createDivider(this, theme))
-        refCard.addView(
-            ZeroClipComponents.createVerticalBlock(this).apply {
-                addView(
-                    ZeroClipComponents.createBodyText(
-                        this@SettingsActivity,
-                        theme,
-                        "延迟考核口径：帧首帧/掉帧 P99 ≤ ${ref.frameP99TargetMs}ms · 首轮就绪 P95 ≤ ${ref.firstPassP95TargetMs}ms / P99 ≤ ${ref.firstPassP99TargetMs}ms · 精排 P95 ≤ ${ref.rerankP95TargetMs}ms / P99 ≤ ${ref.rerankP99TargetMs}ms",
-                    ),
-                )
-                addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 6))
-                val mem = st.memorySummary
-                val memLine = String.format(
-                    Locale.ROOT,
-                    "内存监控：PSS %.1f MB · Native Heap %.1f MB · :ai_worker %s（空闲 %ds 自动回收）",
-                    mem.pssMb,
-                    mem.nativeHeapMb,
-                    if (mem.workerRunning) "运行中" else "未启动",
-                    mem.workerIdleAutoReclaimSec,
-                )
-                addView(ZeroClipComponents.createBodyText(this@SettingsActivity, theme, memLine))
-                addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 4))
-                addView(
-                    ZeroClipComponents.createBodyText(
-                        this@SettingsActivity,
-                        theme,
-                        "下载策略：严禁静默下载，所有外置模型与离线包仅在用户主动点击后下载。",
-                    ),
-                )
-            },
-        )
-        container.addView(refCard)
-
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "AI 服务、BYOK 与在线 ASR 路由"))
-        val aiCard = ZeroClipComponents.createCard(this, theme)
-        aiCard.addView(
+        // 1. 核心服务（AI、语音与词库）— Top card immediately visible on opening Settings
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "核心服务（AI、语音与词库）"))
+        val coreServiceCard = ZeroClipComponents.createCard(this, theme)
+        coreServiceCard.addView(
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "BYOK 多模型与 ASR 网关",
-                subtitle = "推理生效：${st.thinkRouteLabel} ｜ ASR 生效：${st.asrActualLabel}",
+                title = "BYOK 多模型与语音网关",
+                subtitle = "推理：${st.thinkRouteLabel} ｜ 语音：${st.asrActualLabel}",
                 trailing = ZeroClipComponents.createBadge(this, theme, "配置 ›", BadgeTone.BLUE),
                 onClick = { navigateTo(SettingsViewRoute.BYOK_GATEWAY) },
             ),
         )
-        aiCard.addView(ZeroClipComponents.createDivider(this, theme))
-        aiCard.addView(
+        coreServiceCard.addView(ZeroClipComponents.createDivider(this, theme))
+        coreServiceCard.addView(
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "可选邮箱脱敏（核心敏感项强制开启）",
-                subtitle = "手机 / 身份证 / 银行卡 / API Key 强制脱敏，邮箱支持按需开关",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.optionalEmailRedactionOn) {
+                title = "词库管理、外部导入与加密备份",
+                subtitle = String.format(
+                    Locale.ROOT,
+                    "总计 %.2f 万词 · 支持搜狗 .scel / Rime / 通讯录 / .tnbak",
+                    st.totalDictWords / 10000.0,
+                ),
+                trailing = ZeroClipComponents.createBadge(this, theme, "管理与导入 ›", BadgeTone.BLUE),
+                onClick = { navigateTo(SettingsViewRoute.DICT_MANAGER) },
+            ),
+        )
+        coreServiceCard.addView(ZeroClipComponents.createDivider(this, theme))
+        coreServiceCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "可选邮箱脱敏",
+                subtitle = "手机、身份证、银行卡与密钥始终强制脱敏；邮箱可按需开启",
+                trailing = ZeroClipComponents.createSwitch(this, prefs.optionalEmailRedactionOn, theme = theme) {
                     overviewController.setOptionalEmailRedactionOn(it)
                     renderCurrentRoute()
                 },
             ),
         )
-        container.addView(aiCard)
+        container.addView(coreServiceCard)
 
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "14 键小鹤双拼与英文 26 键核心"))
-        val coreCard = ZeroClipComponents.createCard(this, theme)
-        coreCard.addView(
+        // 2. 外观与手感
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "外观与手感"))
+        val uiCard = ZeroClipComponents.createCard(this, theme)
+        uiCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "夜间模式",
+                subtitle = "主键盘、面板与设置页同步切换深色主题",
+                trailing = ZeroClipComponents.createSwitch(this, prefs.darkMode, theme = theme) {
+                    overviewController.setDarkMode(it)
+                    renderCurrentRoute()
+                },
+            ),
+        )
+        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
+        uiCard.addView(
             ZeroClipComponents.createVerticalBlock(this).apply {
-                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "中文 14 键布局方案"))
+                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "键盘高度"))
                 addView(
                     ZeroClipComponents.createBodyText(
                         this@SettingsActivity,
                         theme,
-                        "标准 QWERTY 14 键，或低冲突实验布局（以同文本碰撞矩阵为准）",
+                        "包含顶栏与底部留白的总高度（240 / 268 / 296 dp）",
+                    ),
+                )
+                addView(
+                    ZeroClipComponents.createSegmentedControl(
+                        this@SettingsActivity,
+                        theme,
+                        listOf(
+                            KeyboardHeightTier.COMPACT.name to "紧凑",
+                            KeyboardHeightTier.STANDARD.name to "标准",
+                            KeyboardHeightTier.TALL.name to "舒适",
+                        ),
+                        prefs.heightTier.name,
+                    ) { key ->
+                        overviewController.setHeightTier(KeyboardHeightTier.valueOf(key))
+                        renderCurrentRoute()
+                    },
+                )
+            },
+        )
+        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
+        val opacityOptions = listOf("0.82" to "82%", "0.92" to "92%", "1.0" to "100%")
+        val selectedOpacityKey = opacityOptions.minByOrNull { (k, _) ->
+            kotlin.math.abs(k.toFloat() - prefs.opacity)
+        }?.first ?: "1.0"
+        uiCard.addView(
+            ZeroClipComponents.createVerticalBlock(this).apply {
+                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "键盘透明度"))
+                addView(
+                    ZeroClipComponents.createSegmentedControl(
+                        this@SettingsActivity,
+                        theme,
+                        opacityOptions,
+                        selectedOpacityKey,
+                    ) { key ->
+                        overviewController.setOpacity(key.toFloat())
+                        renderCurrentRoute()
+                    },
+                )
+            },
+        )
+        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
+        uiCard.addView(
+            ZeroClipComponents.createVerticalBlock(this).apply {
+                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "单手模式"))
+                addView(
+                    ZeroClipComponents.createSegmentedControl(
+                        this@SettingsActivity,
+                        theme,
+                        listOf(
+                            HandModePref.OFF.name to "关闭",
+                            HandModePref.LEFT.name to "靠左",
+                            HandModePref.RIGHT.name to "靠右",
+                        ),
+                        prefs.handMode.name,
+                    ) { key ->
+                        overviewController.setHandMode(HandModePref.valueOf(key))
+                        renderCurrentRoute()
+                    },
+                )
+            },
+        )
+        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
+        val fontScaleOptions = listOf("0.88" to "小", "1.0" to "标准", "1.12" to "大", "1.24" to "特大")
+        val selectedFontScaleKey = fontScaleOptions.minByOrNull { (k, _) ->
+            kotlin.math.abs(k.toFloat() - prefs.keyFontScale)
+        }?.first ?: "1.0"
+        uiCard.addView(
+            ZeroClipComponents.createVerticalBlock(this).apply {
+                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "键面字号"))
+                addView(
+                    ZeroClipComponents.createSegmentedControl(
+                        this@SettingsActivity,
+                        theme,
+                        fontScaleOptions,
+                        selectedFontScaleKey,
+                    ) { key ->
+                        overviewController.setKeyFontScale(key.toFloat())
+                        renderCurrentRoute()
+                    },
+                )
+            },
+        )
+        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
+        uiCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "按键轻击音效",
+                subtitle = "点击键面时播放轻柔按键提示音",
+                trailing = ZeroClipComponents.createSwitch(this, prefs.soundOn, theme = theme) {
+                    overviewController.setSoundOn(it)
+                },
+            ),
+        )
+        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
+        uiCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "触感振动反馈",
+                subtitle = "点击键面时提供短促震动反馈",
+                trailing = ZeroClipComponents.createSwitch(this, prefs.vibrateOn, theme = theme) {
+                    overviewController.setVibrateOn(it)
+                },
+            ),
+        )
+        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
+        uiCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "悬浮会议实录按钮",
+                subtitle = "浅色极简悬浮图标，点击随时开启多人语音转写与导出 Markdown",
+                trailing = ZeroClipComponents.createSwitch(this, prefs.floatCapsuleOn, theme = theme) { desired ->
+                    if (desired && !Settings.canDrawOverlays(this)) {
+                        overviewController.setFloatCapsuleOn(false)
+                        showToast("请先授予“显示在其他应用上层”权限后再次开启")
+                        runCatching {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:$packageName"),
+                                ),
+                            )
+                        }
+                        renderCurrentRoute()
+                    } else {
+                        overviewController.setFloatCapsuleOn(desired)
+                        TypeNeoAppGraph.get(this).syncMeetingFloatCapsule(suppressForSensitiveInput = false)
+                    }
+                },
+            ),
+        )
+        container.addView(uiCard)
+
+        // 3. 14 键双拼与英文核心
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "14 键双拼与英文核心"))
+        val coreCard = ZeroClipComponents.createCard(this, theme)
+        coreCard.addView(
+            ZeroClipComponents.createVerticalBlock(this).apply {
+                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "中文 14 键布局"))
+                addView(
+                    ZeroClipComponents.createBodyText(
+                        this@SettingsActivity,
+                        theme,
+                        "可切换标准 QWERTY 14 键或低冲突实验布局",
                     ),
                 )
                 addView(
@@ -415,69 +569,8 @@ class SettingsActivity : AppCompatActivity() {
         )
         coreCard.addView(ZeroClipComponents.createDivider(this, theme))
         coreCard.addView(
-            ZeroClipComponents.createRow(
-                this,
-                theme,
-                title = "符号智能联想（@ 邮箱 / . 域名）",
-                subtitle = "低误报规则触发邮箱与常见域名后缀联想",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.suffixSuggestOn) {
-                    overviewController.setSuffixSuggestOn(it)
-                },
-            ),
-        )
-        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
-        coreCard.addView(
-            ZeroClipComponents.createRow(
-                this,
-                theme,
-                title = "英文 26 键句首自动大写",
-                subtitle = "对接宿主 getCursorCapsMode()，密码/邮箱/网址框自动关闭",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.autoCapsOn) {
-                    overviewController.setAutoCapsOn(it)
-                },
-            ),
-        )
-        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
-        coreCard.addView(
-            ZeroClipComponents.createRow(
-                this,
-                theme,
-                title = "分场景触控热区校准",
-                subtitle = "满 3s 且学习资格有效后合入 EMA，按布局与握持分别保存",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.touchCalibOn) {
-                    overviewController.setTouchCalibOn(it)
-                },
-            ),
-        )
-        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
-        coreCard.addView(
-            ZeroClipComponents.createRow(
-                this,
-                theme,
-                title = "中文态高频英文白名单次选",
-                subtitle = "TNENW1 独立分支，不污染中文全覆盖默认候选",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.enWhitelistOn) {
-                    overviewController.setEnWhitelistOn(it)
-                },
-            ),
-        )
-        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
-        coreCard.addView(
-            ZeroClipComponents.createRow(
-                this,
-                theme,
-                title = "端侧异步神经精排",
-                subtitle = "精排池 Top-8 内外严格隔离；关闭时首轮独立输出",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.neuralRerankOn) {
-                    overviewController.setNeuralRerankOn(it)
-                    renderCurrentRoute()
-                },
-            ),
-        )
-        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
-        coreCard.addView(
             ZeroClipComponents.createVerticalBlock(this).apply {
-                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "音节筛选栏策略"))
+                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "音节筛选栏"))
                 addView(
                     ZeroClipComponents.createSegmentedControl(
                         this@SettingsActivity,
@@ -500,29 +593,74 @@ class SettingsActivity : AppCompatActivity() {
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "词库管理与个人自进化",
-                subtitle = String.format(
-                    Locale.ROOT,
-                    "总计 %.2f 万词 · 个人 %d 词 / %d 搭配 · 支持 .tnbak 加密迁移",
-                    st.totalDictWords / 10000.0,
-                    st.userUnigramCount,
-                    st.userBigramCount,
-                ),
-                trailing = ZeroClipComponents.createBadge(this, theme, "管理 ›", BadgeTone.BLUE),
-                onClick = { navigateTo(SettingsViewRoute.DICT_MANAGER) },
+                title = "符号智能联想",
+                subtitle = "输入 @ 或 . 时提示常见邮箱与域名后缀",
+                trailing = ZeroClipComponents.createSwitch(this, prefs.suffixSuggestOn, theme = theme) {
+                    overviewController.setSuffixSuggestOn(it)
+                },
+            ),
+        )
+        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
+        coreCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "英文 26 键句首自动大写",
+                subtitle = "按输入框规则自动切换大小写，密码与邮箱框自动关闭",
+                trailing = ZeroClipComponents.createSwitch(this, prefs.autoCapsOn, theme = theme) {
+                    overviewController.setAutoCapsOn(it)
+                },
+            ),
+        )
+        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
+        coreCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "分场景触控热区校准",
+                subtitle = "按布局与握持姿势自动微调按键热区",
+                trailing = ZeroClipComponents.createSwitch(this, prefs.touchCalibOn, theme = theme) {
+                    overviewController.setTouchCalibOn(it)
+                },
+            ),
+        )
+        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
+        coreCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "中文态高频英文白名单",
+                subtitle = "中文输入时保留常见英文词作为次选候选（如 OK / AI / PDF）",
+                trailing = ZeroClipComponents.createSwitch(this, prefs.enWhitelistOn, theme = theme) {
+                    overviewController.setEnWhitelistOn(it)
+                },
+            ),
+        )
+        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
+        coreCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "端侧异步神经精排",
+                subtitle = "在不阻塞首轮候选的情况下后台优化排序",
+                trailing = ZeroClipComponents.createSwitch(this, prefs.neuralRerankOn, theme = theme) {
+                    overviewController.setNeuralRerankOn(it)
+                    renderCurrentRoute()
+                },
             ),
         )
         container.addView(coreCard)
 
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "独立离线进程（:ai_worker · 严禁静默下载）"))
+        // 4. 离线引擎与外置模型包
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "离线引擎与外置模型包"))
         val workerCard = ZeroClipComponents.createCard(this, theme)
         workerCard.addView(
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "启用独立离线进程 (:ai_worker)",
-                subtitle = "主路径永不等待 :ai_worker，强杀或异常退出不影响正常打字",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.workerEnabled) {
+                title = "独立离线进程",
+                subtitle = "与打字主进程隔离，异常或释放内存不影响正常输入",
+                trailing = ZeroClipComponents.createSwitch(this, prefs.workerEnabled, theme = theme) {
                     overviewController.setWorkerEnabled(it)
                     renderCurrentRoute()
                 },
@@ -535,14 +673,14 @@ class SettingsActivity : AppCompatActivity() {
                     this,
                     theme,
                     title = pack.name,
-                    subtitle = "${pack.sizeLabel} · ${if (pack.downloaded) "已就绪" else "未下载"} · ${pack.policyNote}",
+                    subtitle = "${pack.sizeLabel} · ${if (pack.downloaded) "已就绪" else "未下载"} · 仅手动点击后下载",
                     trailing = ZeroClipComponents.createButton(
                         this,
                         theme,
                         text = when {
                             pack.downloading -> "${pack.progressPercent}%"
                             pack.downloaded -> "移除"
-                            else -> "主动下载"
+                            else -> "下载"
                         },
                         style = if (pack.downloaded) ButtonStyle.SECONDARY else ButtonStyle.PRIMARY,
                         enabled = !pack.downloading,
@@ -588,86 +726,84 @@ class SettingsActivity : AppCompatActivity() {
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "活动请求归零后自动回收",
-                subtitle = "无活动任务 3 分钟自动退出释放内存，也可立即释放",
+                title = "释放离线进程内存",
+                subtitle = "空闲 3 分钟后自动回收，也可手动立即释放",
                 trailing = ZeroClipComponents.createButton(this, theme, "立即释放", ButtonStyle.SECONDARY) {
                     overviewController.reclaimWorkerNow()
-                    showToast(":ai_worker 已销毁释放")
+                    showToast("离线进程已释放")
                     renderCurrentRoute()
                 },
             ),
         )
         container.addView(workerCard)
 
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "外观与交互"))
-        val uiCard = ZeroClipComponents.createCard(this, theme)
-        uiCard.addView(
+        // 5. 高级与运行诊断（默认折叠）
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "高级与运行诊断"))
+        val diagCard = ZeroClipComponents.createCard(this, theme)
+        diagCard.addView(
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "夜间模式",
-                subtitle = "主键盘、AI 面板与 4 视图设置页同步深色主题",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.darkMode) {
-                    overviewController.setDarkMode(it)
+                title = "性能指标与内存诊断",
+                subtitle = if (showDiagnosticsExpanded) "点击收起运行详情" else "查看语料目标、延迟口径与实时内存占用",
+                trailing = ZeroClipComponents.createBadge(
+                    this,
+                    theme,
+                    if (showDiagnosticsExpanded) "收起 ▴" else "展开 ▾",
+                    BadgeTone.MUTED,
+                ),
+                onClick = {
+                    showDiagnosticsExpanded = !showDiagnosticsExpanded
                     renderCurrentRoute()
                 },
             ),
         )
-        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
-        uiCard.addView(
-            ZeroClipComponents.createRow(
-                this,
-                theme,
-                title = "全局悬浮 AI 胶囊",
-                subtitle = "默认关闭 · 开启后按需申请悬浮窗权限，密码框自动隐藏",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.floatCapsuleOn) { desired ->
-                    if (desired && !Settings.canDrawOverlays(this)) {
-                        overviewController.setFloatCapsuleOn(false)
-                        showToast("请先授予“显示在其他应用上层”权限后再次开启")
-                        runCatching {
-                            startActivity(
-                                Intent(
-                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    Uri.parse("package:$packageName"),
-                                ),
-                            )
-                        }
-                        renderCurrentRoute()
-                    } else {
-                        overviewController.setFloatCapsuleOn(desired)
-                    }
-                },
-            ),
-        )
-        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
-        uiCard.addView(
-            ZeroClipComponents.createVerticalBlock(this).apply {
-                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "键盘高度"))
-                addView(
-                    ZeroClipComponents.createBodyText(
-                        this@SettingsActivity,
-                        theme,
-                        "总高统一含顶栏与底留白（240 / 268 / 296 dp）",
+        if (showDiagnosticsExpanded) {
+            diagCard.addView(ZeroClipComponents.createDivider(this, theme))
+            diagCard.addView(
+                ZeroClipComponents.createStatGrid(
+                    this,
+                    theme,
+                    listOf(
+                        StatItem(ref.corpusGoal, "语料目标", BadgeTone.BLUE),
+                        StatItem("无门槛", "模型体积策略", BadgeTone.OK),
+                        StatItem(if (prefs.neuralRerankOn) "异步精排" else "首轮独立", "排序模式", BadgeTone.WARN),
                     ),
-                )
-                addView(
-                    ZeroClipComponents.createSegmentedControl(
-                        this@SettingsActivity,
-                        theme,
-                        listOf(
-                            KeyboardHeightTier.COMPACT.name to "紧凑 240",
-                            KeyboardHeightTier.STANDARD.name to "标准 268",
-                            KeyboardHeightTier.TALL.name to "舒适 296",
+                ),
+            )
+            diagCard.addView(ZeroClipComponents.createDivider(this, theme))
+            diagCard.addView(
+                ZeroClipComponents.createVerticalBlock(this).apply {
+                    addView(
+                        ZeroClipComponents.createBodyText(
+                            this@SettingsActivity,
+                            theme,
+                            "目标延迟：帧 P99 ≤ ${ref.frameP99TargetMs}ms · 首轮 P95 ≤ ${ref.firstPassP95TargetMs}ms / P99 ≤ ${ref.firstPassP99TargetMs}ms · 精排 P95 ≤ ${ref.rerankP95TargetMs}ms / P99 ≤ ${ref.rerankP99TargetMs}ms",
                         ),
-                        prefs.heightTier.name,
-                    ) { key ->
-                        overviewController.setHeightTier(KeyboardHeightTier.valueOf(key))
-                        renderCurrentRoute()
-                    },
-                )
-            },
-        )
-        container.addView(uiCard)
+                    )
+                    addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 6))
+                    val mem = st.memorySummary
+                    val memLine = String.format(
+                        Locale.ROOT,
+                        "当前内存：PSS %.1f MB · Native Heap %.1f MB · 离线进程%s（空闲 %ds 回收）",
+                        mem.pssMb,
+                        mem.nativeHeapMb,
+                        if (mem.workerRunning) "运行中" else "未启动",
+                        mem.workerIdleAutoReclaimSec,
+                    )
+                    addView(ZeroClipComponents.createBodyText(this@SettingsActivity, theme, memLine))
+                    addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 4))
+                    addView(
+                        ZeroClipComponents.createBodyText(
+                            this@SettingsActivity,
+                            theme,
+                            "所有离线模型包仅在用户主动点击后才会开始下载。",
+                        ),
+                    )
+                },
+            )
+        }
+        container.addView(diagCard)
 
         st.statusMessage?.let { msg ->
             container.addView(ZeroClipComponents.createInfoBox(this, theme, msg, BadgeTone.BLUE))
@@ -683,7 +819,7 @@ class SettingsActivity : AppCompatActivity() {
             ZeroClipComponents.createSectionTitle(
                 this,
                 theme,
-                "3 场景独立路由（同时展示「已选」与「实际生效」及原因）",
+                "场景路由（同时展示已选与实际生效）",
             ),
         )
         val routeCard = ZeroClipComponents.createCard(this, theme)
@@ -741,7 +877,7 @@ class SettingsActivity : AppCompatActivity() {
                             ZeroClipComponents.createChip(
                                 this@SettingsActivity,
                                 theme,
-                                "仅离线 (OfflineOnly)",
+                                "仅离线",
                                 route.selectedBinding == RouteBinding.OfflineOnly,
                             ) {
                                 byokController.bindScene(AiScene.ONLINE_ASR, RouteBinding.OfflineOnly)
@@ -782,9 +918,9 @@ class SettingsActivity : AppCompatActivity() {
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "独立自动回退开关 (autoFallbackOn)",
-                subtitle = "关闭时失败或解绑严禁静默回落；即使开启，OfflineOnly 仍绝不越界至云端或系统",
-                trailing = ZeroClipComponents.createSwitch(this, st.autoFallbackOn) {
+                title = "允许自动回退",
+                subtitle = "关闭时失败或解绑不自动切换；选择“仅离线”时绝不访问云端",
+                trailing = ZeroClipComponents.createSwitch(this, st.autoFallbackOn, theme = theme) {
                     byokController.setAutoFallbackOn(it)
                     renderCurrentRoute()
                 },
@@ -832,13 +968,15 @@ class SettingsActivity : AppCompatActivity() {
                 )
                 else -> ZeroClipComponents.createBadge(this, theme, "未配置 ›", BadgeTone.MUTED)
             }
-            val asrPart = cfg.asrModelId?.takeIf { it.isNotBlank() }?.let { " · ASR: $it" } ?: ""
+            val asrPart = cfg.asrModelId?.takeIf { it.isNotBlank() }?.let { "ASR: $it" } ?: ""
+            val chatPart = cfg.chatModelId.takeIf { it.isNotBlank() }?.let { "对话模型：$it" } ?: "纯语音 ASR 引擎"
+            val modelLine = if (asrPart.isNotEmpty()) "$chatPart · $asrPart" else chatPart
             pCard.addView(
                 ZeroClipComponents.createRow(
                     this,
                     theme,
                     title = cfg.name,
-                    subtitle = "${cfg.baseUrl}\n对话模型：${cfg.chatModelId}$asrPart",
+                    subtitle = "${cfg.baseUrl}\n$modelLine",
                     trailing = badge,
                     onClick = {
                         editorController.openProvider(cfg.id)
@@ -954,14 +1092,51 @@ class SettingsActivity : AppCompatActivity() {
         card.addView(
             ZeroClipComponents.createVerticalBlock(this).apply {
                 addView(ZeroClipComponents.createFormLabelRow(this@SettingsActivity, theme, "可选 ASR 语音识别模型 ID"))
+                val asrHint = when (st.providerId) {
+                    "siliconflow" -> "推荐 FunAudioLLM/SenseVoiceSmall 或 TeleAI/TeleSpeechASR"
+                    "dashscope" -> "推荐 qwen3-asr-flash"
+                    "doubao_asr" -> "默认 volc.bigasr.auc_turbo（Key 支持单 Key 或 AppID:AccessKey）"
+                    "minimax" -> "默认 asr-1.0"
+                    else -> "例如：FunAudioLLM/SenseVoiceSmall / qwen3-asr-flash（留空表示不提供 ASR）"
+                }
                 val asrInput = ZeroClipComponents.createInput(
                     this@SettingsActivity,
                     theme,
-                    hint = "例如：glm-asr / whisper-1（留空表示不提供 ASR）",
+                    hint = asrHint,
                     initialValue = st.asrModelId,
                 )
                 asrInput.addTextChangedListener(SimpleTextWatcher { editorController.updateAsrModelId(it) })
                 addView(asrInput)
+                val asrPresets = when (st.providerId) {
+                    "siliconflow" -> listOf("FunAudioLLM/SenseVoiceSmall", "TeleAI/TeleSpeechASR")
+                    "dashscope" -> listOf("qwen3-asr-flash")
+                    "doubao_asr" -> listOf("volc.bigasr.auc_turbo")
+                    "minimax" -> listOf("asr-1.0")
+                    else -> emptyList()
+                }
+                if (asrPresets.isNotEmpty()) {
+                    val asrChips = ZeroClipComponents.createChipGroup(this@SettingsActivity)
+                    asrPresets.forEach { preset ->
+                        asrChips.addView(
+                            ZeroClipComponents.createChip(this@SettingsActivity, theme, preset, st.asrModelId == preset) {
+                                editorController.updateAsrModelId(preset)
+                                renderCurrentRoute()
+                            },
+                        )
+                    }
+                    addView(asrChips)
+                }
+                if (st.providerId == "doubao_asr") {
+                    addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 4))
+                    addView(
+                        ZeroClipComponents.createBodyText(
+                            this@SettingsActivity,
+                            theme,
+                            "提示：火山豆包极速 ASR 支持原生说话人分离，API Key 可直接填 X-Api-Key 或填写「AppID:AccessKey」。",
+                            color = theme.subText,
+                        ),
+                    )
+                }
             },
         )
         card.addView(ZeroClipComponents.createDivider(this, theme))
@@ -1050,18 +1225,20 @@ class SettingsActivity : AppCompatActivity() {
                         ZeroClipComponents.createBodyText(
                             this@SettingsActivity,
                             theme,
-                            "点击下方「分项测速」执行真实流式探测（汇报 chatOk、TTFT、tok/s、asrCapable、errorKind）。",
+                            "点击下方「分项测速」执行真实流式探测，检查连通性、首字延迟与生成速率。",
                         ),
                     )
                 } else {
-                    val ttftText = report.streamTtftMs?.let { "$it ms" } ?: "N/A"
-                    val tpsText = report.tokPerSec?.let { String.format(Locale.ROOT, "%.1f tok/s", it) } ?: "N/A"
+                    val ttftText = report.streamTtftMs?.let { "$it ms" } ?: "—"
+                    val tpsText = report.tokPerSec?.let { String.format(Locale.ROOT, "%.1f tok/s", it) } ?: "—"
                     val summary = buildString {
-                        appendLine("chatOk：${if (report.chatOk) "通过" else "失败"}")
-                        appendLine("streamTtftMs：$ttftText")
-                        appendLine("tokPerSec：$tpsText")
-                        appendLine("asrCapable：${if (report.asrCapable) "是" else "否"}")
-                        appendLine("errorKind：${report.errorKind}")
+                        appendLine("对话连通性：${if (report.chatOk) "通过" else "失败"}")
+                        appendLine("首字延迟：$ttftText")
+                        appendLine("生成速度：$tpsText")
+                        appendLine("语音识别支持：${if (report.asrCapable) "支持" else "不支持"}")
+                        if (report.errorKind != ProbeErrorKind.NONE) {
+                            appendLine("异常类型：${report.errorKind}")
+                        }
                         append("说明：${report.detail}")
                     }
                     val tone = if (report.chatOk && report.errorKind == ProbeErrorKind.NONE) BadgeTone.OK else BadgeTone.DANGER
@@ -1159,6 +1336,7 @@ class SettingsActivity : AppCompatActivity() {
     private fun renderDictManagerView(theme: ZeroClipTheme, container: LinearLayout) {
         val st = dictController.state.value
 
+        // 1. 词库总览
         container.addView(ZeroClipComponents.createSectionTitle(this, theme, "词库总览"))
         val ovCard = ZeroClipComponents.createCard(this, theme)
         ovCard.addView(
@@ -1174,15 +1352,128 @@ class SettingsActivity : AppCompatActivity() {
         )
         container.addView(ovCard)
 
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "个人自进化控制（写入与重排独立开关）"))
+        // 2. 导入外部词库
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "导入外部词库"))
+        val impCard = ZeroClipComponents.createCard(this, theme)
+        impCard.addView(
+            ZeroClipComponents.createVerticalBlock(this).apply {
+                addView(
+                    ZeroClipComponents.createBodyText(
+                        this@SettingsActivity,
+                        theme,
+                        "支持格式：.scel（搜狗细胞词库） / .dict.yaml（Rime） / .txt / .csv\n实验性支持：.bdict（百度词库）",
+                    ),
+                )
+                val pickBtn = ZeroClipComponents.createButton(
+                    this@SettingsActivity,
+                    theme,
+                    "📂 选择本地词库文件导入",
+                    ButtonStyle.PRIMARY,
+                ) {
+                    pickDictLauncher.launch(DictImportFilter.SAF_MIME_TYPES)
+                }
+                addView(ZeroClipComponents.createButtonRow(this@SettingsActivity, listOf(pickBtn)))
+            },
+        )
+        container.addView(impCard)
+
+        // 3. 本机生态词库分片（通讯录 / 本机应用）
+        val ecoShards = st.shards.filter { it.kind == DictShardKind.CONTACTS || it.kind == DictShardKind.APPS }
+        if (ecoShards.isNotEmpty()) {
+            container.addView(ZeroClipComponents.createSectionTitle(this, theme, "本机生态词库分片"))
+            val ecoCard = ZeroClipComponents.createCard(this, theme)
+            ecoShards.forEachIndexed { idx, shard ->
+                if (idx > 0) ecoCard.addView(ZeroClipComponents.createDivider(this, theme))
+                val triggerImport = {
+                    if (shard.kind == DictShardKind.CONTACTS) {
+                        promptContactsPrivacyAndSync()
+                    } else {
+                        syncLocalEcoInBackground(includeContacts = false, includeApps = true)
+                    }
+                }
+                val trailing: View = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(
+                        ZeroClipComponents.createButton(
+                            this@SettingsActivity,
+                            theme,
+                            if (shard.installed) "重扫" else "导入",
+                            if (shard.installed) ButtonStyle.SECONDARY else ButtonStyle.PRIMARY,
+                        ) { triggerImport() },
+                    )
+                    if (shard.installed) {
+                        addView(View(this@SettingsActivity).apply {
+                            layoutParams = LinearLayout.LayoutParams(ZeroClipComponents.dp(this@SettingsActivity, 6), 1)
+                        })
+                        addView(
+                            ZeroClipComponents.createButton(this@SettingsActivity, theme, "卸载", ButtonStyle.DANGER) {
+                                dictController.uninstallLocalShard(shard.kind)
+                                renderCurrentRoute()
+                            },
+                        )
+                    }
+                }
+                ecoCard.addView(
+                    ZeroClipComponents.createRow(
+                        this,
+                        theme,
+                        title = shard.name,
+                        subtitle = "${shard.sizeLabel} · ${shard.wordCount} 词 · ${shard.flowBadge}",
+                        trailing = trailing,
+                    ),
+                )
+            }
+            container.addView(ecoCard)
+        }
+
+        // 4. 分片管理
+        val otherShards = st.shards.filter { it.kind != DictShardKind.CONTACTS && it.kind != DictShardKind.APPS }
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "分片管理"))
+        val shardCard = ZeroClipComponents.createCard(this, theme)
+        otherShards.forEachIndexed { idx, shard ->
+            if (idx > 0) shardCard.addView(ZeroClipComponents.createDivider(this, theme))
+            val trailing: View = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                if (shard.kind == DictShardKind.IMPORTED_EXT) {
+                    addView(
+                        ZeroClipComponents.createButton(this@SettingsActivity, theme, "移除", ButtonStyle.DANGER) {
+                            dictController.removeImportedShard(shard.id)
+                            renderCurrentRoute()
+                        },
+                    )
+                    addView(ZeroClipComponents.createSwitch(this@SettingsActivity, shard.enabled, theme = theme) {
+                        dictController.toggleShardEnabled(shard.id, it)
+                        renderCurrentRoute()
+                    })
+                } else {
+                    addView(ZeroClipComponents.createBadge(this@SettingsActivity, theme, shard.flowBadge, BadgeTone.BLUE))
+                }
+            }
+            val expSuffix = if (shard.experimental) " · 实验性" else ""
+            shardCard.addView(
+                ZeroClipComponents.createRow(
+                    this,
+                    theme,
+                    title = shard.name,
+                    subtitle = "${shard.sizeLabel} · ${shard.wordCount} 词 · ${shard.flowBadge}$expSuffix",
+                    trailing = trailing,
+                ),
+            )
+        }
+        container.addView(shardCard)
+
+        // 5. 个人自进化控制
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "个人自进化控制"))
         val learnCard = ZeroClipComponents.createCard(this, theme)
         learnCard.addView(
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "记录本地输入习惯（learningWriteOn）",
-                subtitle = "仅控制新词/搭配写入；密码框与无痕模式由系统硬熔断",
-                trailing = ZeroClipComponents.createSwitch(this, st.learningWriteOn) {
+                title = "记录本地输入习惯",
+                subtitle = "仅控制新词与搭配写入；密码框与无痕模式会自动暂停",
+                trailing = ZeroClipComponents.createSwitch(this, st.learningWriteOn, theme = theme) {
                     dictController.setLearningWriteOn(it)
                     renderCurrentRoute()
                 },
@@ -1193,9 +1484,9 @@ class SettingsActivity : AppCompatActivity() {
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "启用个性化重排（personalRankingOn）",
-                subtitle = "仅控制个人词频读取与重排；关闭不影响已保存词库或学习写入",
-                trailing = ZeroClipComponents.createSwitch(this, st.personalRankingOn) {
+                title = "启用个性化重排",
+                subtitle = "仅控制个人词频读取与排序；关闭不影响已保存词库",
+                trailing = ZeroClipComponents.createSwitch(this, st.personalRankingOn, theme = theme) {
                     dictController.setPersonalRankingOn(it)
                     renderCurrentRoute()
                 },
@@ -1206,9 +1497,9 @@ class SettingsActivity : AppCompatActivity() {
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "热词反哺离线 ASR",
-                subtitle = "仅当实际作用域为 OFFLINE_SENSEVOICE 且通过 allowed_flows 过滤时生效",
-                trailing = ZeroClipComponents.createSwitch(this, st.hotwordToOfflineAsrOn) {
+                title = "热词反哺离线语音",
+                subtitle = "仅在使用离线语音识别时用于提升专有名词准确率",
+                trailing = ZeroClipComponents.createSwitch(this, st.hotwordToOfflineAsrOn, theme = theme) {
                     dictController.setHotwordToOfflineAsrOn(it)
                 },
             ),
@@ -1218,9 +1509,9 @@ class SettingsActivity : AppCompatActivity() {
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "热词反哺云端 ASR（默认关闭）",
-                subtitle = "通讯录姓名永久标记 LOCAL_ONLY，即使开启也不会发往云端",
-                trailing = ZeroClipComponents.createSwitch(this, st.hotwordToCloudAsrOn) {
+                title = "热词反哺云端语音（默认关闭）",
+                subtitle = "通讯录姓名仅限本地使用，即使开启也不会发往云端",
+                trailing = ZeroClipComponents.createSwitch(this, st.hotwordToCloudAsrOn, theme = theme) {
                     dictController.setHotwordToCloudAsrOn(it)
                 },
             ),
@@ -1228,7 +1519,7 @@ class SettingsActivity : AppCompatActivity() {
         container.addView(learnCard)
 
         // Paginated Unigrams / Bigrams / Staging CRUD
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "个人词条 / 二元搭配 / 观察池（分页 CRUD）"))
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "个人词条与搭配"))
         val crudCard = ZeroClipComponents.createCard(this, theme)
         crudCard.addView(
             ZeroClipComponents.createVerticalBlock(this).apply {
@@ -1274,8 +1565,8 @@ class SettingsActivity : AppCompatActivity() {
         )
         container.addView(crudCard)
 
-        // .tnbak Encrypted Backup & Restore
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, ".tnbak 加密备份与跨库原子恢复"))
+        // 6. .tnbak 加密备份与恢复
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, ".tnbak 加密备份与恢复"))
         val bakCard = ZeroClipComponents.createCard(this, theme)
         bakCard.addView(
             ZeroClipComponents.createVerticalBlock(this).apply {
@@ -1283,7 +1574,7 @@ class SettingsActivity : AppCompatActivity() {
                     ZeroClipComponents.createBodyText(
                         this@SettingsActivity,
                         theme,
-                        "采用 Argon2id + AES-256-GCM 与 active_restore.json 单提交点协议。恢复支持合并/覆盖，默认关闭跨设备触控校准导入。",
+                        "备份文件使用 Argon2id + AES-256-GCM 加密，不含任何 API Key。恢复支持合并或覆盖，默认不导入跨设备触控校准。",
                     ),
                 )
                 st.lastBackupSummary?.let { summary ->
@@ -1300,81 +1591,6 @@ class SettingsActivity : AppCompatActivity() {
             },
         )
         container.addView(bakCard)
-
-        // Shards & Independent Local Uninstall
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "分片管理（通讯录与本机应用支持独立卸载）"))
-        val shardCard = ZeroClipComponents.createCard(this, theme)
-        st.shards.forEachIndexed { idx, shard ->
-            if (idx > 0) shardCard.addView(ZeroClipComponents.createDivider(this, theme))
-            val trailing: View = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                if (shard.kind == DictShardKind.CONTACTS || shard.kind == DictShardKind.APPS) {
-                    if (shard.installed) {
-                        addView(
-                            ZeroClipComponents.createButton(this@SettingsActivity, theme, "卸载", ButtonStyle.DANGER) {
-                                dictController.uninstallLocalShard(shard.kind)
-                                renderCurrentRoute()
-                            },
-                        )
-                    } else {
-                        addView(
-                            ZeroClipComponents.createButton(this@SettingsActivity, theme, "导入", ButtonStyle.PRIMARY) {
-                                if (shard.kind == DictShardKind.CONTACTS) {
-                                    promptContactsPrivacyAndSync()
-                                } else {
-                                    syncLocalEcoInBackground(includeContacts = false, includeApps = true)
-                                }
-                            },
-                        )
-                    }
-                } else if (shard.kind == DictShardKind.IMPORTED_EXT) {
-                    addView(
-                        ZeroClipComponents.createButton(this@SettingsActivity, theme, "移除", ButtonStyle.DANGER) {
-                            dictController.removeImportedShard(shard.id)
-                            renderCurrentRoute()
-                        },
-                    )
-                    addView(ZeroClipComponents.createSwitch(this@SettingsActivity, shard.enabled) {
-                        dictController.toggleShardEnabled(shard.id, it)
-                        renderCurrentRoute()
-                    })
-                } else {
-                    addView(ZeroClipComponents.createBadge(this@SettingsActivity, theme, shard.flowBadge, BadgeTone.BLUE))
-                }
-            }
-            val expSuffix = if (shard.experimental) " · 实验性" else ""
-            shardCard.addView(
-                ZeroClipComponents.createRow(
-                    this,
-                    theme,
-                    title = shard.name,
-                    subtitle = "${shard.sizeLabel} · ${shard.wordCount} 词 · ${shard.flowBadge}$expSuffix",
-                    trailing = trailing,
-                ),
-            )
-        }
-        container.addView(shardCard)
-
-        // SAF External Import
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "SAF 导入外部词库"))
-        val impCard = ZeroClipComponents.createCard(this, theme)
-        impCard.addView(
-            ZeroClipComponents.createVerticalBlock(this).apply {
-                addView(
-                    ZeroClipComponents.createBodyText(
-                        this@SettingsActivity,
-                        theme,
-                        "核心支持：.scel / .dict.yaml / .txt / .csv\n实验性支持：.bdict（格式兼容因版本而异）",
-                    ),
-                )
-                val pickBtn = ZeroClipComponents.createButton(this@SettingsActivity, theme, "选择本地词库文件 (SAF)", ButtonStyle.PRIMARY) {
-                    pickDictLauncher.launch(DictImportFilter.SAF_MIME_TYPES)
-                }
-                addView(ZeroClipComponents.createButtonRow(this@SettingsActivity, listOf(pickBtn)))
-            },
-        )
-        container.addView(impCard)
 
         st.statusMessage?.let { msg ->
             container.addView(ZeroClipComponents.createInfoBox(this, theme, msg, BadgeTone.BLUE))

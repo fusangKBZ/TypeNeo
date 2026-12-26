@@ -9,7 +9,8 @@ Default domain mix (500,000 sentences, configurable to 2M / 5M):
 
 All sources verified ungated (HTTP 200) on HuggingFace with exact column schemas.
 
-Anti-leakage guarantees against eval_v2_stratified.json (dev + frozen final_eval):
+Anti-leakage guarantees against eval_v2_stratified.json and optional extra eval datasets
+(e.g. eval_v3_sentence.json, dev + frozen final_eval), including prev_word + text collocations:
 - Exact normalized SHA-256 hash exclusion
 - Exact 8-gram substring overlap exclusion
 - Length-indexed 4..7 char sliding substring containment exclusion (blocks short eval leaks)
@@ -21,10 +22,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
+from typing import Sequence
 
 _MINHASH_PRIME = (1 << 61) - 1
 _MINHASH_SEEDS = [(i * 2654435761 + 1013904223) % _MINHASH_PRIME for i in range(32)]
@@ -93,28 +97,48 @@ def _has_pii(text: str) -> bool:
     return any(p.search(text) for p in PII_PATTERNS)
 
 
-def build_forbidden_index(eval_dataset_path: Path):
-    ds = json.loads(eval_dataset_path.read_text(encoding="utf-8"))
+def _index_forbidden_text(
+    raw_text: str,
+    forb_sha: set[str],
+    forb_8g: set[str],
+    forb_sub_by_len: dict[int, set[str]],
+    forb_sigs: dict[str, list[tuple[int, ...]]],
+) -> None:
+    t = _norm(raw_text)
+    if not t:
+        return
+    forb_sha.add(hashlib.sha256(t.encode("utf-8")).hexdigest())
+    if len(t) >= 8:
+        for g in _char_ngrams(t, 8):
+            forb_8g.add(g)
+    elif len(t) >= 4:
+        forb_sub_by_len[len(t)].add(t)
+    if len(t) >= 5:
+        forb_sigs[t[:2]].append(_minhash_sig(t, 5))
+
+
+def build_forbidden_index(eval_dataset_path: Path | str | Sequence[Path | str]):
+    if isinstance(eval_dataset_path, (str, Path)):
+        paths = [Path(eval_dataset_path)]
+    else:
+        paths = [Path(p) for p in eval_dataset_path]
+
     forb_sha: set[str] = set()
     forb_8g: set[str] = set()
     forb_sub_by_len: dict[int, set[str]] = defaultdict(set)
     forb_sigs: dict[str, list[tuple[int, ...]]] = defaultdict(list)
 
-    for sp in ("dev", "final_eval"):
-        for it in ds["splits"].get(sp, []):
-            if it.get("is_en_whitelist", False):
-                continue
-            t = _norm(str(it["text"]))
-            if not t:
-                continue
-            forb_sha.add(hashlib.sha256(t.encode("utf-8")).hexdigest())
-            if len(t) >= 8:
-                for g in _char_ngrams(t, 8):
-                    forb_8g.add(g)
-            elif len(t) >= 4:
-                forb_sub_by_len[len(t)].add(t)
-            if len(t) >= 5:
-                forb_sigs[t[:2]].append(_minhash_sig(t, 5))
+    for p in paths:
+        ds = json.loads(p.read_text(encoding="utf-8"))
+        for sp in ("dev", "final_eval"):
+            for it in ds["splits"].get(sp, []):
+                if it.get("is_en_whitelist", False):
+                    continue
+                txt = str(it["text"])
+                _index_forbidden_text(txt, forb_sha, forb_8g, forb_sub_by_len, forb_sigs)
+                pw = str(it.get("prev_word") or "")
+                if pw.strip():
+                    _index_forbidden_text(pw + txt, forb_sha, forb_8g, forb_sub_by_len, forb_sigs)
     return forb_sha, forb_8g, dict(forb_sub_by_len), forb_sigs
 
 
@@ -154,7 +178,7 @@ def is_leaked(
 
 def collect_mixed_corpus(
     total_samples: int,
-    eval_dataset_path: Path,
+    eval_dataset_path: Path | Sequence[Path],
     *,
     min_len: int = 4,
     max_len: int = 48,
@@ -162,11 +186,13 @@ def collect_mixed_corpus(
     from datasets import load_dataset
 
     t0 = time.time()
-    forb_sha, forb_8g, forb_sub_by_len, forb_sigs = build_forbidden_index(eval_dataset_path)
+    eval_paths = [eval_dataset_path] if isinstance(eval_dataset_path, (str, Path)) else list(eval_dataset_path)
+    forb_sha, forb_8g, forb_sub_by_len, forb_sigs = build_forbidden_index(eval_paths)
     seen_global: set[str] = set()
     sentences: list[str] = []
     stats: dict[str, object] = {
         "total_target": total_samples,
+        "eval_datasets_excluded": [str(p) for p in eval_paths],
         "domain_weights": DOMAIN_WEIGHTS,
         "domain_collected": {},
         "domain_sources_used": {},
@@ -230,22 +256,48 @@ def collect_mixed_corpus(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build deduped P1 mixed-domain Chinese pretraining corpus")
+    parser = argparse.ArgumentParser(description="Build deduped P1/P4 mixed-domain Chinese pretraining corpus")
     parser.add_argument("--eval-dataset", type=Path, required=True)
+    parser.add_argument(
+        "--eval-dataset-extra",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional eval JSON datasets to exclude (repeatable, e.g. eval_v3_sentence.json)",
+    )
     parser.add_argument("--out-txt", type=Path, required=True)
     parser.add_argument("--out-stats", type=Path, required=True)
     parser.add_argument("--total-samples", type=int, default=500000)
+    parser.add_argument(
+        "--fast-exit",
+        action="store_true",
+        default=False,
+        help="Call os._exit(0) after flushing files/stdout to avoid pyarrow/jemalloc hang on Colab",
+    )
     args = parser.parse_args()
 
-    sents, stats = collect_mixed_corpus(args.total_samples, args.eval_dataset)
+    all_eval_paths = [args.eval_dataset, *args.eval_dataset_extra]
+    sents, stats = collect_mixed_corpus(args.total_samples, all_eval_paths)
     args.out_txt.parent.mkdir(parents=True, exist_ok=True)
-    args.out_txt.write_text("\n".join(sents) + "\n", encoding="utf-8")
-    args.out_stats.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+    args.out_stats.parent.mkdir(parents=True, exist_ok=True)
+    with args.out_txt.open("w", encoding="utf-8") as f:
+        f.write("\n".join(sents) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    with args.out_stats.open("w", encoding="utf-8") as f:
+        f.write(json.dumps(stats, ensure_ascii=False, indent=2))
+        f.flush()
+        os.fsync(f.fileno())
     print(
         f"Saved {len(sents):,} deduped sentences to {args.out_txt} "
-        f"(leaked filtered: {stats['filtered_leaked']:,}, dup: {stats['filtered_dup']:,}, pii: {stats['filtered_pii']:,})",
+        f"(excluded={len(all_eval_paths)}, leaked filtered: {stats['filtered_leaked']:,}, "
+        f"dup: {stats['filtered_dup']:,}, pii: {stats['filtered_pii']:,})",
         flush=True,
     )
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if args.fast_exit:
+        os._exit(0)
     return 0
 
 

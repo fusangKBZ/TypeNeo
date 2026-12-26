@@ -161,6 +161,10 @@ class SettingsAndAuditTest {
         controller.setDarkMode(true)
         controller.setFloatCapsuleOn(true)
         controller.setHeightTier(KeyboardHeightTier.TALL)
+        controller.setOpacity(0.82f)
+        controller.setKeyFontScale(1.12f)
+        controller.setSoundOn(false)
+        controller.setVibrateOn(false)
 
         val updated = prefs.prefs.value
         assertEquals(LayoutPref.LOW_CONFLICT_14, updated.layout)
@@ -171,6 +175,16 @@ class SettingsAndAuditTest {
         assertTrue(updated.darkMode)
         assertTrue(updated.floatCapsuleOn)
         assertEquals(KeyboardHeightTier.TALL, updated.heightTier)
+        assertEquals(0.82f, updated.opacity, 1e-4f)
+        assertEquals(1.12f, updated.keyFontScale, 1e-4f)
+        assertFalse(updated.soundOn)
+        assertFalse(updated.vibrateOn)
+
+        // Clamping invariants
+        controller.setOpacity(0.1f)
+        assertEquals(0.6f, prefs.prefs.value.opacity, 1e-4f)
+        controller.setKeyFontScale(5.0f)
+        assertEquals(1.3f, prefs.prefs.value.keyFontScale, 1e-4f)
 
         controller.reclaimWorkerNow()
         assertTrue(reclaimCalled)

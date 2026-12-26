@@ -196,22 +196,6 @@ class VoiceSessionController(
         val policy = dispatcher.currentPolicy()
         val snap = dispatcher.snapshot(target)
 
-        // Any prior uncommitted voice txn is strictly interrupted before starting a new one.
-        val priorInterrupt: Triple<VoiceTerminalEvent, Pair<Long, Long>?, Long?>? = synchronized(lock) {
-            val interrupted = if (activeTxn != null && activeTxn?.isTerminated == false) {
-                interruptLocked("NEW_VOICE_SESSION_STARTED")
-            } else {
-                null
-            }
-            lastManualKeep = null
-            interrupted
-        }
-        priorInterrupt?.let { (event, cancelAsr, cancelPostTxnId) ->
-            cancelAsr?.let { (vId, cId) -> asrRouter.cancelSession(vId, cId) }
-            cancelPostTxnId?.let { vId -> asrRouter.cancelVoicePostProcess(vId) }
-            observer.onTerminal(event)
-        }
-
         val origSel = snap.selection ?: Utf16Range(0, 0)
         val normStart = minOf(origSel.start, origSel.end)
         val normEnd = maxOf(origSel.start, origSel.end)
@@ -241,8 +225,22 @@ class VoiceSessionController(
             stage = VoiceSessionStage.RECORDING,
         )
 
-        synchronized(lock) {
+        // Any prior uncommitted voice txn is strictly interrupted and replaced atomically
+        // so synchronous observers (e.g. Dispatchers.Main.immediate) already see the new txn.
+        val priorInterrupt: Triple<VoiceTerminalEvent, Pair<Long, Long>?, Long?>? = synchronized(lock) {
+            val interrupted = if (activeTxn != null && activeTxn?.isTerminated == false) {
+                interruptLocked("NEW_VOICE_SESSION_STARTED")
+            } else {
+                null
+            }
+            lastManualKeep = null
             activeTxn = txn
+            interrupted
+        }
+        priorInterrupt?.let { (event, cancelAsr, cancelPostTxnId) ->
+            cancelAsr?.let { (vId, cId) -> asrRouter.cancelSession(vId, cId) }
+            cancelPostTxnId?.let { vId -> asrRouter.cancelVoicePostProcess(vId) }
+            observer.onTerminal(event)
         }
         observer.onStageChanged(txn)
 

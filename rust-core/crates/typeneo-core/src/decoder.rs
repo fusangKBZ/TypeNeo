@@ -29,7 +29,9 @@ use std::collections::{HashMap, HashSet};
 pub const BEAM_WIDTH: usize = 32;
 pub const MAX_WORD_SYLS: usize = 16;
 pub const MAX_EDGES_PER_SPAN: usize = 16;
+pub const MAX_LOCKED_EDGES_PER_SPAN: usize = 200;
 pub const MAX_CANDIDATES: usize = 48;
+pub const MAX_LOCKED_CANDIDATES: usize = 160;
 pub const RERANK_POOL_TOP_K: usize = 8;
 
 /// Scoring weights aligned with `contracts/asset_manifest.schema.json` (`scoring_reference`).
@@ -95,7 +97,7 @@ impl Default for ScoringWeights {
 }
 
 /// Exact unified-`ln` score decomposition for cross-end `< 1e-5` verification.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScoreBreakdown {
     pub touch_ln: f64,
     pub ngram_ln: f64,
@@ -433,6 +435,13 @@ pub fn decode_beam(
     }
 
     // 2. Build lattice edges grouped by start_slot via Trie-pruned DFS over syllable options.
+    let mut locked_prefix_len: usize = 0;
+    while locked_prefix_len < num_slots
+        && locked_syllables.contains_key(&(locked_prefix_len as u32))
+    {
+        locked_prefix_len += 1;
+    }
+
     let mut edges_by_start: Vec<Vec<LatticeEdge>> = vec![Vec::new(); num_slots];
     if num_slots > 0 {
         for start in 0..num_slots {
@@ -449,6 +458,7 @@ pub fn decode_beam(
                 code_buf: &mut String,
                 syl_buf: &mut Vec<String>,
                 slot_options: &[Vec<SlotOption>],
+                locked_syllables: &std::collections::BTreeMap<u32, String>,
                 config: &SessionConfig,
                 pinned_chars: &std::collections::BTreeMap<u32, String>,
                 overlay: &OverlayTrie,
@@ -507,7 +517,14 @@ pub fn decode_beam(
                                 (b.base_log_prob_ln + b.ext_bonus_ln)
                                     .total_cmp(&(a.base_log_prob_ln + a.ext_bonus_ln))
                             });
-                            span_edges.truncate(MAX_EDGES_PER_SPAN);
+                            let span_all_locked =
+                                (start..end_slot).all(|sl| locked_syllables.contains_key(&(sl as u32)));
+                            let edge_cap = if span_all_locked {
+                                MAX_LOCKED_EDGES_PER_SPAN
+                            } else {
+                                MAX_EDGES_PER_SPAN
+                            };
+                            span_edges.truncate(edge_cap);
                             out_edges.extend(span_edges);
                         }
 
@@ -520,6 +537,7 @@ pub fn decode_beam(
                             code_buf,
                             syl_buf,
                             slot_options,
+                            locked_syllables,
                             config,
                             pinned_chars,
                             overlay,
@@ -542,6 +560,7 @@ pub fn decode_beam(
                 &mut code_buf,
                 &mut syl_buf,
                 &slot_options,
+                locked_syllables,
                 config,
                 pinned_chars,
                 overlay,
@@ -789,6 +808,174 @@ pub fn decode_beam(
         }
     }
 
+    // 4b. When user has locked a prefix (including single-slot lock or mid-syllable lock),
+    // directly query ALL exact dictionary entries for the locked prefix (and single chars for slot 0)
+    // so beam pruning never drops valid multi-char prefix words (e.g. "悬浮" when locking "xuan fu")
+    // or rare single-char candidates.
+    let mut locked_prefix_texts: HashSet<String> = HashSet::new();
+    let mut locked_prefix_items: Vec<CandidateItem> = Vec::new();
+    let mut locked_single_items: Vec<CandidateItem> = Vec::new();
+    if locked_prefix_len > 0 {
+        let locked_syl_vec: Vec<String> = (0..locked_prefix_len)
+            .filter_map(|i| locked_syllables.get(&(i as u32)).cloned())
+            .collect();
+        let locked_code: String = locked_syl_vec.concat();
+        let locked_consumed = (locked_prefix_len * 2) as u32;
+        let locked_is_full = locked_prefix_len == num_slots;
+        let user_words = if config.readable_source_mask & crate::engine::SOURCE_USER != 0 {
+            personal.user_words_for_code(&locked_code)
+        } else {
+            Vec::new()
+        };
+        let mut exact_entries =
+            overlay.lookup_merged(&locked_code, config.readable_source_mask, &user_words);
+        exact_entries.sort_by(|a, b| {
+            let ua = if config.allow_personal_rank {
+                personal.unigram_freq(&a.text)
+            } else {
+                0.0
+            };
+            let ub = if config.allow_personal_rank {
+                personal.unigram_freq(&b.text)
+            } else {
+                0.0
+            };
+            let sa = a.base_log_prob_ln as f64
+                + a.ext_bonus_ln as f64
+                + if ua > 0.0 {
+                    (1.0 + ua).ln() * weights.user_unigram_scale_a
+                } else {
+                    0.0
+                };
+            let sb = b.base_log_prob_ln as f64
+                + b.ext_bonus_ln as f64
+                + if ub > 0.0 {
+                    (1.0 + ub).ln() * weights.user_unigram_scale_a
+                } else {
+                    0.0
+                };
+            sb.total_cmp(&sa)
+        });
+        for e in exact_entries.into_iter().take(MAX_LOCKED_CANDIDATES) {
+            if !edge_satisfies_pins(0, &e.text, pinned_chars) {
+                continue;
+            }
+            if e.text.chars().count() != locked_prefix_len {
+                continue;
+            }
+            locked_prefix_texts.insert(e.text.clone());
+            let key = (e.text.clone(), locked_consumed);
+            if dedup_idx.contains_key(&key) {
+                continue;
+            }
+            let cid = next_cand_id;
+            next_cand_id += 1;
+            dedup_idx.insert(key, usize::MAX);
+            let sf = e.source_flags;
+            let af = sanitize_entry_flows(e.source_flags, e.allowed_flows);
+            let score = e.base_log_prob_ln + e.ext_bonus_ln;
+            let item = CandidateItem {
+                candidate_id: cid,
+                text: e.text.clone(),
+                syllable_path: locked_syl_vec.clone(),
+                alt_paths: Vec::new(),
+                consumed_keys: KeyRange {
+                    start: 0,
+                    end: locked_consumed,
+                },
+                word_segments: vec![WordSeg {
+                    seg_idx: 0,
+                    slot_range: SlotRange {
+                        start: 0,
+                        end: locked_prefix_len as u32,
+                    },
+                    cand_utf16_range: Utf16Range {
+                        start: 0,
+                        end: e.text.encode_utf16().count() as u32,
+                    },
+                    host_utf16_range: None,
+                    text: e.text,
+                    code: locked_code.clone(),
+                    source_flags: sf,
+                    allowed_flows: af,
+                }],
+                is_full_coverage: locked_is_full,
+                is_en_whitelist: false,
+                source_flags: sf,
+                allowed_flows: af,
+                score,
+            };
+            breakdowns.insert(
+                cid,
+                ScoreBreakdown {
+                    ngram_ln: e.base_log_prob_ln as f64,
+                    ext_bonus_ln: e.ext_bonus_ln as f64,
+                    total_score: score as f64,
+                    ..ScoreBreakdown::default()
+                },
+            );
+            locked_prefix_items.push(item);
+        }
+
+        // When a multi-slot prefix is locked, also surface single-char entries for slot 0
+        // so the expanded panel always offers full single-char choices for locked syllables.
+        if locked_prefix_len > 1 {
+            if let Some(slot0_code) = locked_syllables.get(&0) {
+                let s0_user = if config.readable_source_mask & crate::engine::SOURCE_USER != 0 {
+                    personal.user_words_for_code(slot0_code)
+                } else {
+                    Vec::new()
+                };
+                let mut s0_entries =
+                    overlay.lookup_merged(slot0_code, config.readable_source_mask, &s0_user);
+                s0_entries.sort_by(|a, b| {
+                    (b.base_log_prob_ln + b.ext_bonus_ln)
+                        .total_cmp(&(a.base_log_prob_ln + a.ext_bonus_ln))
+                });
+                for e in s0_entries.into_iter().take(120) {
+                    if !edge_satisfies_pins(0, &e.text, pinned_chars) || e.text.chars().count() != 1 {
+                        continue;
+                    }
+                    let key = (e.text.clone(), 2u32);
+                    if dedup_idx.contains_key(&key) {
+                        continue;
+                    }
+                    let cid = next_cand_id;
+                    next_cand_id += 1;
+                    dedup_idx.insert(key, usize::MAX);
+                    let sf = e.source_flags;
+                    let af = sanitize_entry_flows(e.source_flags, e.allowed_flows);
+                    let score = e.base_log_prob_ln + e.ext_bonus_ln;
+                    locked_single_items.push(CandidateItem {
+                        candidate_id: cid,
+                        text: e.text.clone(),
+                        syllable_path: vec![slot0_code.clone()],
+                        alt_paths: Vec::new(),
+                        consumed_keys: KeyRange { start: 0, end: 2 },
+                        word_segments: vec![WordSeg {
+                            seg_idx: 0,
+                            slot_range: SlotRange { start: 0, end: 1 },
+                            cand_utf16_range: Utf16Range {
+                                start: 0,
+                                end: e.text.encode_utf16().count() as u32,
+                            },
+                            host_utf16_range: None,
+                            text: e.text,
+                            code: slot0_code.clone(),
+                            source_flags: sf,
+                            allowed_flows: af,
+                        }],
+                        is_full_coverage: false,
+                        is_en_whitelist: false,
+                        source_flags: sf,
+                        allowed_flows: af,
+                        score,
+                    });
+                }
+            }
+        }
+    }
+
     // Sort Chinese candidates: full-coverage first (invariant), then longest prefix, then highest score.
     items.sort_by(|a, b| {
         b.is_full_coverage
@@ -796,7 +983,56 @@ pub fn decode_beam(
             .then_with(|| b.consumed_keys.end.cmp(&a.consumed_keys.end))
             .then_with(|| b.score.total_cmp(&a.score))
     });
-    items.truncate(MAX_CANDIDATES);
+
+    if locked_prefix_len > 0 {
+        let locked_consumed = (locked_prefix_len * 2) as u32;
+        if locked_prefix_len < num_slots {
+            // Keep top-3 full-coverage Chinese candidates first (preserves default_candidate_id at 0),
+            // then immediately surface exact locked-prefix multi-char words (e.g. "悬浮" right in TopBar!),
+            // then remaining beam candidates + single-char fallback candidates.
+            let mut full_items = Vec::new();
+            let mut existing_prefix_exact = Vec::new();
+            let mut other_items = Vec::new();
+            for item in items {
+                if item.is_full_coverage {
+                    full_items.push(item);
+                } else if item.consumed_keys.end == locked_consumed
+                    && locked_prefix_texts.contains(&item.text)
+                {
+                    existing_prefix_exact.push(item);
+                } else {
+                    other_items.push(item);
+                }
+            }
+            existing_prefix_exact.extend(locked_prefix_items);
+            existing_prefix_exact.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+            let mut merged = Vec::with_capacity(
+                full_items.len()
+                    + existing_prefix_exact.len()
+                    + other_items.len()
+                    + locked_single_items.len(),
+            );
+            let head_full_count = full_items.len().min(3);
+            merged.extend(full_items.drain(0..head_full_count));
+            merged.extend(existing_prefix_exact);
+            merged.extend(full_items);
+            merged.extend(other_items);
+            merged.extend(locked_single_items);
+            items = merged;
+        } else {
+            items.extend(locked_prefix_items);
+            items.sort_by(|a, b| {
+                b.is_full_coverage
+                    .cmp(&a.is_full_coverage)
+                    .then_with(|| b.consumed_keys.end.cmp(&a.consumed_keys.end))
+                    .then_with(|| b.score.total_cmp(&a.score))
+            });
+        }
+        items.truncate(MAX_LOCKED_CANDIDATES);
+    } else {
+        items.truncate(MAX_CANDIDATES);
+    }
 
     // Default candidate invariant: MUST be full-coverage non-English Chinese, else None.
     let default_candidate_id = items
@@ -805,7 +1041,7 @@ pub fn decode_beam(
         .map(|c| c.candidate_id);
 
     // 5. Collect TNENW1 English whitelist secondary candidates (NEVER pollutes default_candidate_id).
-    // Policy (`en_whitelist_slot2_policy`): when total_keys >= 3 and an exact hit exists,
+    // Policy (`en_whitelist_slot2_policy`): when total_keys >= 2 and an exact hit exists,
     // pin top-scoring EN match strictly at Slot-2 (index 1) while keeping ZH Top-1 untouched.
     if config.allow_en_whitelist && total_keys >= 2 {
         if let Some(seq) = encode_keys_to_14key_seq(config.layout_id, keys) {
@@ -846,7 +1082,7 @@ pub fn decode_beam(
                 });
             }
             en_items.sort_by(|a, b| b.score.total_cmp(&a.score));
-            if total_keys >= 3 && !en_items.is_empty() && !items.is_empty() {
+            if total_keys >= 2 && !en_items.is_empty() && !items.is_empty() {
                 let top_en = en_items.remove(0);
                 items.insert(1, top_en);
             }
@@ -865,6 +1101,18 @@ pub fn decode_beam(
                     .collect()
             })
             .unwrap_or_default()
+    } else if num_slots > 0 {
+        (0..num_slots)
+            .map(|slot| {
+                if let Some(code) = locked_syllables.get(&(slot as u32)) {
+                    display_pinyin(code).unwrap_or(code).to_string()
+                } else if let Some(opt) = slot_options[slot].first() {
+                    display_pinyin(&opt.code).unwrap_or(&opt.code).to_string()
+                } else {
+                    format!("{}{}", key_label(&keys[slot * 2]), key_label(&keys[slot * 2 + 1]))
+                }
+            })
+            .collect()
     } else {
         Vec::new()
     };
@@ -1130,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn en_whitelist_slot2_policy_pins_only_at_len_ge_3() {
+    fn en_whitelist_slot2_policy_pins_at_len_ge_2() {
         use std::collections::BTreeMap;
         use crate::binary_format::{
             CommonHeader, TndatWordEntry, TnenwEntry, TnenwFile, TngmFile, TngmQuantMode,
@@ -1213,7 +1461,7 @@ mod tests {
             fn has_user_prefix(&self, _: &str) -> bool { false }
         }
 
-        // total_keys == 2 ("an") -> EN MUST NOT displace Slot-2 Chinese candidate!
+        // total_keys == 2 ("an") -> top EN hit pinned strictly at index 1 while ZH Top-1 untouched!
         let keys2 = [
             KeyInput::PhysicalKey { ch: "a".into(), monotonic_ts_ms: 1 },
             KeyInput::PhysicalKey { ch: "n".into(), monotonic_ts_ms: 2 },
@@ -1224,9 +1472,9 @@ mod tests {
         );
         assert!(out2.items.len() >= 4);
         assert!(!out2.items[0].is_en_whitelist);
-        assert!(!out2.items[1].is_en_whitelist, "total_keys == 2 must not pin EN at index 1");
-        assert!(out2.items.last().unwrap().is_en_whitelist);
-        assert_eq!(out2.items.last().unwrap().text, "an");
+        assert_eq!(out2.default_candidate_id, Some(out2.items[0].candidate_id));
+        assert!(out2.items[1].is_en_whitelist, "total_keys == 2 must pin EN at index 1");
+        assert_eq!(out2.items[1].text, "an");
 
         // total_keys == 3 ("pdf") -> "pdf" MUST be pinned strictly at index 1; ZH Top-1 untouched!
         let keys3 = [
@@ -1272,5 +1520,135 @@ mod tests {
         assert_eq!(out_multi.items.last().unwrap().text, "pdf", "remaining EN hit must append to tail");
         assert!(out_multi.items.last().unwrap().is_en_whitelist);
         assert!(!out_multi.items.iter().any(|c| c.text == "peg"), "non-matching EN must be filtered out");
+    }
+
+    #[test]
+    fn mid_syllable_lock_surfaces_locked_prefix_words_and_full_single_chars() {
+        use crate::binary_format::{
+            CommonHeader, TndatWordEntry, TngmFile, TngmQuantMode, TngmUnigram,
+            FORMAT_VERSION_V1, MAGIC_TNGM1, TNGM1_HEADER_SIZE,
+        };
+        use crate::overlay_trie::CoreDict;
+        use crate::xiaohe_table::xiaohe_table_sha256;
+        use crate::FLOW_ALL;
+        use std::collections::BTreeMap;
+
+        let special = vec![
+            TndatWordEntry { word_id: 0, text: "<unk>".into(), syllable_count: 0, base_log_prob_ln: -10.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 1, text: "<bos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 2, text: "<eos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+        ];
+        let mut next_id = 3u32;
+        let mut mk = |code: &str, text: &str, syls: u8, lp: f32| -> (String, TndatWordEntry) {
+            let id = next_id;
+            next_id += 1;
+            (
+                code.to_string(),
+                TndatWordEntry {
+                    word_id: id,
+                    text: text.to_string(),
+                    syllable_count: syls,
+                    base_log_prob_ln: lp,
+                    source_flags: SOURCE_CORE,
+                    allowed_flows: FLOW_ALL,
+                },
+            )
+        };
+        // Build synthetic dict with "xuan fu chuang" -> "悬浮窗", "xuan fu" -> "悬浮",
+        // and >20 single chars for "fu" so MAX_EDGES_PER_SPAN=16 truncation is tested.
+        let mut words: Vec<(String, TndatWordEntry)> = vec![
+            mk("xrfuil", "悬浮窗", 3, -1.0),
+            mk("xrfu", "悬浮", 2, -1.2),
+            mk("xr", "选", 1, -0.5),
+            mk("xr", "悬", 1, -0.8),
+            mk("il", "窗", 1, -0.6),
+        ];
+        // Add 22 single-char entries for "fu"
+        for (idx, ch) in "浮夫父福富府复副付负服妇附赴肤腐辐傅覆赋缚抚".chars().enumerate() {
+            words.push(mk("fu", &ch.to_string(), 1, -1.0 - (idx as f32) * 0.05));
+        }
+        let vocab_n = next_id as usize;
+        let tndat = CoreDict::build_tndat_file(special, words);
+        let core = CoreDict::from_bytes(&tndat.encode()).unwrap();
+        let overlay = OverlayTrie::new(core, None);
+        let lm = TngmLm::from_file(TngmFile {
+            common: CommonHeader {
+                magic: MAGIC_TNGM1.into(),
+                format_version: FORMAT_VERSION_V1,
+                header_size: TNGM1_HEADER_SIZE as u32,
+                flags: 0,
+                payload_size: 0,
+                xiaohe_table_sha256: xiaohe_table_sha256(),
+            },
+            order: 2,
+            quant_mode: TngmQuantMode::F32Ln,
+            vocab_size: vocab_n as u32,
+            unk_word_id: 0,
+            bos_word_id: 1,
+            eos_word_id: 2,
+            quant_params: vec![],
+            unigrams: (0..vocab_n)
+                .map(|_| TngmUnigram {
+                    prob_ln: -2.0,
+                    bow_ln: 0.0,
+                })
+                .collect(),
+            higher_orders: vec![vec![]],
+            higher_order_counts: vec![0],
+            higher_order_slot_counts: vec![0],
+        });
+        let touch = TouchModel::default();
+        let weights = ScoringWeights::default();
+        let config = SessionConfig::default();
+
+        struct NoPersonal;
+        impl PersonalLookup for NoPersonal {
+            fn unigram_freq(&self, _: &str) -> f64 { 0.0 }
+            fn bigram_freq(&self, _: &str, _: &str) -> f64 { 0.0 }
+            fn penalty_count(&self, _: &str) -> f64 { 0.0 }
+            fn user_words_for_code(&self, _: &str) -> Vec<(String, f32, u32, u32)> { Vec::new() }
+            fn has_user_prefix(&self, _: &str) -> bool { false }
+        }
+
+        // Case 1: 3 syllables typed ("xuan fu chuang"), first 2 locked ("xr", "fu")
+        let keys3 = [
+            KeyInput::PhysicalKey { ch: "x".into(), monotonic_ts_ms: 1 },
+            KeyInput::PhysicalKey { ch: "r".into(), monotonic_ts_ms: 2 },
+            KeyInput::PhysicalKey { ch: "f".into(), monotonic_ts_ms: 3 },
+            KeyInput::PhysicalKey { ch: "u".into(), monotonic_ts_ms: 4 },
+            KeyInput::PhysicalKey { ch: "i".into(), monotonic_ts_ms: 5 },
+            KeyInput::PhysicalKey { ch: "l".into(), monotonic_ts_ms: 6 },
+        ];
+        let mut locks = BTreeMap::new();
+        locks.insert(0u32, "xr".to_string());
+        locks.insert(1u32, "fu".to_string());
+        let out = decode_beam(
+            &keys3, &config, &locks, &BTreeMap::new(), None,
+            &overlay, &lm, &touch, &NoPersonal, &weights,
+        );
+        assert_eq!(out.items[0].text, "悬浮窗");
+        let xf_pos = out.items.iter().position(|c| c.text == "悬浮");
+        assert!(xf_pos.is_some(), "locked prefix '悬浮' must appear in candidates");
+        assert!(xf_pos.unwrap() < 6, "locked prefix '悬浮' must surface near top, got {:?}", xf_pos);
+        assert_eq!(out.items[xf_pos.unwrap()].consumed_keys.end, 4);
+
+        // Case 2: single syllable "fu" locked -> ALL 22 single-char entries surfaced (> 16!)
+        let keys1 = [
+            KeyInput::PhysicalKey { ch: "f".into(), monotonic_ts_ms: 1 },
+            KeyInput::PhysicalKey { ch: "u".into(), monotonic_ts_ms: 2 },
+        ];
+        let mut lock1 = BTreeMap::new();
+        lock1.insert(0u32, "fu".to_string());
+        let out1 = decode_beam(
+            &keys1, &config, &lock1, &BTreeMap::new(), None,
+            &overlay, &lm, &touch, &NoPersonal, &weights,
+        );
+        let single_chars: Vec<&str> = out1
+            .items
+            .iter()
+            .filter(|c| c.text.chars().count() == 1 && !c.is_en_whitelist)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(single_chars.len() >= 22, "expected all 22 single chars for locked 'fu', got {}", single_chars.len());
     }
 }

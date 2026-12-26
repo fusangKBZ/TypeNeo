@@ -18,7 +18,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -54,19 +54,11 @@ android {
 val debugRerankAssetsOutDir = layout.buildDirectory.dir("generated/debugRerankAssets")
 val syncDebugRerankAssets by tasks.registering(Sync::class) {
     into(debugRerankAssetsOutDir)
-    val backbone = rootProject.file("assets-prebuilt/rerank_v2_500k/rerank_fp16.onnx")
-    if (backbone.isFile) {
-        from(rootProject.file("assets-prebuilt/rerank_v2_500k")) {
-            include("rerank_fp16.onnx", "char_vocab.json")
-            into("models/rerank_v2_500k")
-        }
-        from(rootProject.file("assets-prebuilt/rerank_v2_fusion")) {
-            include(
-                "rerank_manifest.json",
-                "fusion_head_unified_pmi_mlp.onnx",
-                "fusion_head_unified_pmi_linear.json",
-            )
-            into("models/rerank_v2_fusion")
+    val v4Backbone = rootProject.file("assets-prebuilt/rerank_v4_2m/rerank_int8.onnx")
+    if (v4Backbone.isFile) {
+        from(rootProject.file("assets-prebuilt/rerank_v4_2m")) {
+            include("rerank_int8.onnx", "char_vocab.json", "rerank_manifest.json")
+            into("models/rerank_v4_2m")
         }
     }
 }

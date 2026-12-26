@@ -219,34 +219,59 @@ class SpaceGestureController(
 class BackspaceGestureController(
     private val leftClearPx: Float,
     private val rightCancelPx: Float,
+    private val upClearAllPx: Float = 96f,
     private val isComposingProvider: () -> Boolean,
     private val onBackspaceTap: () -> Unit,
     private val onClearComposing: () -> Unit,
     private val onUndoClear: () -> Unit,
     private val onIdleLeftSwipeBlocked: () -> Unit,
+    private val onClearAllPreviewChanged: (armed: Boolean) -> Unit = {},
+    private val onClearAllHostText: () -> Unit = {},
 ) {
     enum class Terminal {
         NONE,
         CLEARED,
         CANCELLED,
+        SWIPE_UP_ARMED,
+        REPEATING,
     }
 
     var terminal: Terminal = Terminal.NONE
         private set
 
     private var startX = 0f
+    private var startY = 0f
     private var active = false
+    private var previewArmed = false
 
-    fun onDown(x: Float) {
+    fun onDown(x: Float, y: Float = 0f) {
         active = true
         startX = x
+        startY = y
         terminal = Terminal.NONE
+        setPreviewArmed(false)
     }
 
-    fun onMove(x: Float) {
+    fun onMove(x: Float, y: Float = startY) {
         if (!active) return
         val dx = x - startX
-        if (dx < -leftClearPx && terminal == Terminal.NONE) {
+        val dy = y - startY
+        if (terminal == Terminal.REPEATING) {
+            return
+        }
+        if (terminal == Terminal.NONE && kotlin.math.abs(dy) > kotlin.math.abs(dx) && dy < -upClearAllPx) {
+            terminal = Terminal.SWIPE_UP_ARMED
+            setPreviewArmed(true)
+            return
+        }
+        if (terminal == Terminal.SWIPE_UP_ARMED) {
+            if (dy > -upClearAllPx * 0.5f) {
+                terminal = Terminal.NONE
+                setPreviewArmed(false)
+            }
+            return
+        }
+        if (dx < -leftClearPx && terminal == Terminal.NONE && kotlin.math.abs(dx) >= kotlin.math.abs(dy)) {
             if (isComposingProvider()) {
                 terminal = Terminal.CLEARED
                 onClearComposing()
@@ -260,17 +285,38 @@ class BackspaceGestureController(
         }
     }
 
+    fun onRepeatTick(): Boolean {
+        if (!active || terminal == Terminal.CLEARED || terminal == Terminal.CANCELLED || terminal == Terminal.SWIPE_UP_ARMED) {
+            return false
+        }
+        terminal = Terminal.REPEATING
+        onBackspaceTap()
+        return true
+    }
+
     fun onUp() {
         if (!active) return
         active = false
-        if (terminal == Terminal.NONE) {
-            onBackspaceTap()
+        val t = terminal
+        setPreviewArmed(false)
+        when (t) {
+            Terminal.NONE -> onBackspaceTap()
+            Terminal.SWIPE_UP_ARMED -> onClearAllHostText()
+            Terminal.CLEARED, Terminal.CANCELLED, Terminal.REPEATING -> Unit
         }
     }
 
     fun onCancel() {
         active = false
         terminal = Terminal.CANCELLED
+        setPreviewArmed(false)
+    }
+
+    private fun setPreviewArmed(armed: Boolean) {
+        if (previewArmed != armed) {
+            previewArmed = armed
+            onClearAllPreviewChanged(armed)
+        }
     }
 }
 
@@ -295,6 +341,7 @@ interface KeyboardEventListener {
     fun onBackspaceClearComposing()
     fun onBackspaceUndoClear()
     fun onIdleLeftSwipeBlocked()
+    fun onBackspaceClearAllHostText() {}
     fun onToggleLanguage()
     fun onOpenSubPanel(panelId: SubPanelId)
     fun onEnterOrResetKey()
@@ -317,7 +364,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
     sealed class KeyKind {
         data class Zh14Letter(val keyId: String, val left: String, val right: String, val swipeUp: String) : KeyKind()
         data class En26Letter(val ch: String, val swipeUp: String) : KeyKind()
-        data class Punct(val label: String) : KeyKind()
+        data class Punct(val label: String, val swipeUp: String? = null) : KeyKind()
         data object Shift : KeyKind()
         data object Backspace : KeyKind()
         data object Space : KeyKind()
@@ -437,6 +484,9 @@ class KeyboardCanvasView @JvmOverloads constructor(
     private var swipedUpSymbol: String? = null
     private var shiftLongPressRunnable: Runnable? = null
     private var spaceLongPressRunnable: Runnable? = null
+    private var backspaceRepeatRunnable: Runnable? = null
+    private var backspaceDownTsMs: Long = 0L
+    private var activeBackspaceKey: DrawnKey? = null
 
     private val spaceGesture by lazy {
         SpaceGestureController(
@@ -456,11 +506,21 @@ class KeyboardCanvasView @JvmOverloads constructor(
         BackspaceGestureController(
             leftClearPx = 28f * density,
             rightCancelPx = 10f * density,
+            upClearAllPx = 32f * density,
             isComposingProvider = { isComposing },
             onBackspaceTap = { listener?.onBackspaceTap() },
             onClearComposing = { listener?.onBackspaceClearComposing() },
             onUndoClear = { listener?.onBackspaceUndoClear() },
             onIdleLeftSwipeBlocked = { listener?.onIdleLeftSwipeBlocked() },
+            onClearAllPreviewChanged = { armed ->
+                val bk = activeBackspaceKey
+                if (armed && bk != null) {
+                    swipeBubbleOverlay?.showSwipeBubble("清空全部", bk.rect.centerX(), bk.rect.top)
+                } else {
+                    swipeBubbleOverlay?.hideSwipeBubble()
+                }
+            },
+            onClearAllHostText = { listener?.onBackspaceClearAllHostText() },
         )
     }
 
@@ -651,9 +711,9 @@ class KeyboardCanvasView @JvmOverloads constructor(
         return listOf(
             Triple(KeyKind.Panel("符", SubPanelId.SYMBOLS), 0.90f, true),
             Triple(KeyKind.Panel("123", SubPanelId.NUMPAD_123), 0.95f, true),
-            Triple(KeyKind.Punct(if (isEn) "," else "，"), 0.72f, false),
+            Triple(KeyKind.Punct(if (isEn) "," else "，", swipeUp = if (isEn) null else "；"), 0.72f, false),
             Triple(KeyKind.Space, 2.20f, false),
-            Triple(KeyKind.Punct(if (isEn) "." else "。"), 0.72f, false),
+            Triple(KeyKind.Punct(if (isEn) "." else "。", swipeUp = if (isEn) null else "."), 0.72f, false),
             Triple(KeyKind.LangToggle, 0.95f, true),
             Triple(KeyKind.Enter, 1.05f, true),
         )
@@ -792,9 +852,16 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 }
 
                 is KeyKind.Punct -> {
+                    if (kind.swipeUp != null) {
+                        subPaint.color = subColor
+                        subPaint.alpha = 200
+                        subPaint.textSize = 9.5f * density * keyFontScale
+                        canvas.drawText(kind.swipeUp, cx, rect.top + 11f * density, subPaint)
+                        subPaint.alpha = 255
+                    }
                     textPaint.color = textColor
                     textPaint.textSize = 16f * density * keyFontScale
-                    canvas.drawText(kind.label, cx, cy + 5.5f * density, textPaint)
+                    canvas.drawText(kind.label, cx, cy + (if (kind.swipeUp != null) 7.5f else 5.5f) * density, textPaint)
                 }
 
                 is KeyKind.Shift -> {
@@ -980,7 +1047,12 @@ class KeyboardCanvasView @JvmOverloads constructor(
                         mainHandler.postDelayed(r, SpaceGestureController_LONG_PRESS_MS)
                     }
 
-                    is KeyKind.Backspace -> backspaceGesture.onDown(x)
+                    is KeyKind.Backspace -> {
+                        activeBackspaceKey = hitKey
+                        backspaceDownTsMs = android.os.SystemClock.uptimeMillis()
+                        backspaceGesture.onDown(x, y)
+                        scheduleBackspaceRepeat(initialDelayMs = 380L)
+                    }
 
                     is KeyKind.Shift -> {
                         shiftController.onShiftDown()
@@ -1007,10 +1079,21 @@ class KeyboardCanvasView @JvmOverloads constructor(
                         if (moved) cancelSpaceTimer()
                     }
 
-                    is KeyKind.Backspace -> backspaceGesture.onMove(x)
+                    is KeyKind.Backspace -> {
+                        if (kotlin.math.hypot(x - downX, y - downY) > 14f * density) {
+                            cancelBackspaceTimer()
+                        }
+                        backspaceGesture.onMove(x, y)
+                        if (backspaceGesture.terminal != BackspaceGestureController.Terminal.NONE &&
+                            backspaceGesture.terminal != BackspaceGestureController.Terminal.REPEATING
+                        ) {
+                            cancelBackspaceTimer()
+                        }
+                    }
 
                     is KeyKind.Zh14Letter -> handleSwipeUpPreview(key, y, key.kind.swipeUp)
                     is KeyKind.En26Letter -> handleSwipeUpPreview(key, y, key.kind.swipeUp)
+                    is KeyKind.Punct -> key.kind.swipeUp?.let { handleSwipeUpPreview(key, y, it) }
                     else -> Unit
                 }
                 return true
@@ -1034,6 +1117,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
             MotionEvent.ACTION_CANCEL -> {
                 val key = activeKey
                 activeKey = null
+                activeBackspaceKey = null
                 activePointerId = -1
                 cancelTimers()
                 swipeBubbleOverlay?.hideSwipeBubble()
@@ -1094,7 +1178,11 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
             is KeyKind.Punct -> {
                 shiftController.onNonShiftKeyPressed()
-                listener?.onPunctuationKey(kind.label)
+                if (upSym != null) {
+                    listener?.onSwipeUpSymbol(upSym)
+                } else {
+                    listener?.onPunctuationKey(kind.label)
+                }
             }
 
             is KeyKind.Shift -> {
@@ -1102,7 +1190,11 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 listener?.onShiftStateChanged(next)
             }
 
-            is KeyKind.Backspace -> backspaceGesture.onUp()
+            is KeyKind.Backspace -> {
+                cancelBackspaceTimer()
+                backspaceGesture.onUp()
+                activeBackspaceKey = null
+            }
 
             is KeyKind.Space -> spaceGesture.onUp()
 
@@ -1135,8 +1227,29 @@ class KeyboardCanvasView @JvmOverloads constructor(
         spaceLongPressRunnable = null
     }
 
+    private fun cancelBackspaceTimer() {
+        backspaceRepeatRunnable?.let { mainHandler.removeCallbacks(it) }
+        backspaceRepeatRunnable = null
+    }
+
+    private fun scheduleBackspaceRepeat(initialDelayMs: Long) {
+        cancelBackspaceTimer()
+        val r = object : Runnable {
+            override fun run() {
+                if (activeKey?.kind !is KeyKind.Backspace) return
+                if (!backspaceGesture.onRepeatTick()) return
+                val elapsed = android.os.SystemClock.uptimeMillis() - backspaceDownTsMs
+                val nextDelay = if (elapsed > 1500L) 45L else 65L
+                mainHandler.postDelayed(this, nextDelay)
+            }
+        }
+        backspaceRepeatRunnable = r
+        mainHandler.postDelayed(r, initialDelayMs)
+    }
+
     private fun cancelTimers() {
         cancelSpaceTimer()
+        cancelBackspaceTimer()
         shiftLongPressRunnable?.let { mainHandler.removeCallbacks(it) }
         shiftLongPressRunnable = null
     }

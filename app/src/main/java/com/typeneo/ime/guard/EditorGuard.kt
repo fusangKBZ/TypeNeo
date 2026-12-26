@@ -204,6 +204,9 @@ interface EditorConnectionPort {
     fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean
     fun sendBackspaceKeyEvent(): Boolean
     fun sendMoveCursorKeyEvent(delta: Int, extendSelection: Boolean): Boolean
+    fun sendVerticalCursorKeyEvent(down: Boolean, extendSelection: Boolean): Boolean = false
+    fun sendBoundaryCursorKeyEvent(toEnd: Boolean, extendSelection: Boolean): Boolean = false
+    fun performContextMenuAction(actionId: Int): Boolean = false
     fun setSelection(start: Int, end: Int): Boolean
     fun getTextBeforeCursor(maxChars: Int, flags: Int): CharSequence?
     fun getTextAfterCursor(maxChars: Int, flags: Int): CharSequence?
@@ -243,7 +246,7 @@ class AndroidInputConnectionPort(
         if (delta == 0) return@withIc true
         val keyCode = if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         val meta = if (extendSelection) KeyEvent.META_SHIFT_ON else 0
-        val steps = kotlin.math.abs(delta)
+        val steps = kotlin.math.abs(delta).coerceAtMost(EditorGuard.MAX_CURSOR_STEP_EVENTS)
         var ok = true
         repeat(steps) {
             val down = KeyEvent(0L, 0L, KeyEvent.ACTION_DOWN, keyCode, 0, meta)
@@ -252,6 +255,25 @@ class AndroidInputConnectionPort(
         }
         ok
     }
+
+    override fun sendVerticalCursorKeyEvent(down: Boolean, extendSelection: Boolean): Boolean = withIc(false) { ic ->
+        val keyCode = if (down) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+        val meta = if (extendSelection) KeyEvent.META_SHIFT_ON else 0
+        val evDown = KeyEvent(0L, 0L, KeyEvent.ACTION_DOWN, keyCode, 0, meta)
+        val evUp = KeyEvent(0L, 0L, KeyEvent.ACTION_UP, keyCode, 0, meta)
+        ic.sendKeyEvent(evDown) && ic.sendKeyEvent(evUp)
+    }
+
+    override fun sendBoundaryCursorKeyEvent(toEnd: Boolean, extendSelection: Boolean): Boolean = withIc(false) { ic ->
+        val keyCode = if (toEnd) KeyEvent.KEYCODE_MOVE_END else KeyEvent.KEYCODE_MOVE_HOME
+        val meta = if (extendSelection) KeyEvent.META_SHIFT_ON else 0
+        val evDown = KeyEvent(0L, 0L, KeyEvent.ACTION_DOWN, keyCode, 0, meta)
+        val evUp = KeyEvent(0L, 0L, KeyEvent.ACTION_UP, keyCode, 0, meta)
+        ic.sendKeyEvent(evDown) && ic.sendKeyEvent(evUp)
+    }
+
+    override fun performContextMenuAction(actionId: Int): Boolean =
+        withIc(false) { it.performContextMenuAction(actionId) }
 
     override fun setSelection(start: Int, end: Int): Boolean =
         withIc(false) { it.setSelection(start, end) }
@@ -713,12 +735,15 @@ class EditorGuard(
         }
 
         val sel = hostSelection ?: return conn.sendMoveCursorKeyEvent(delta, extendSelection)
-        val probe = (kotlin.math.abs(delta) * 32).coerceIn(32, 256)
+        val clampedSteps = kotlin.math.abs(delta).coerceAtMost(MAX_CURSOR_STEP_EVENTS)
+        val probe = (clampedSteps * 32).coerceIn(32, 256)
         return if (delta < 0) {
             val before = conn.getTextBeforeCursor(probe, 0) ?: return conn.sendMoveCursorKeyEvent(delta, extendSelection)
             var pos = before.length
-            repeat(kotlin.math.abs(delta)) {
-                pos = GraphemeStepper.previousBoundary(before, pos)
+            repeat(clampedSteps) {
+                val prev = GraphemeStepper.previousBoundary(before, pos)
+                if (prev == pos) return@repeat
+                pos = prev
             }
             val shiftUtf16 = before.length - pos
             val newActive = (sel.end - shiftUtf16).coerceAtLeast(0)
@@ -729,8 +754,10 @@ class EditorGuard(
         } else {
             val after = conn.getTextAfterCursor(probe, 0) ?: return conn.sendMoveCursorKeyEvent(delta, extendSelection)
             var pos = 0
-            repeat(delta) {
-                pos = GraphemeStepper.nextBoundary(after, pos)
+            repeat(clampedSteps) {
+                val next = GraphemeStepper.nextBoundary(after, pos)
+                if (next == pos) return@repeat
+                pos = next
             }
             val newActive = sel.end + pos
             val newStart = if (extendSelection) sel.start else newActive
@@ -853,6 +880,169 @@ class EditorGuard(
         return commitText(InputTarget.HOST_EDITOR, text, 1)
     }
 
+    fun setSelection(target: InputTarget, start: Int, end: Int): Boolean {
+        val s = start.coerceAtLeast(0)
+        val e = end.coerceAtLeast(0)
+        if (target == InputTarget.ASK_PANEL) {
+            val buf = askBuffer ?: return false
+            val text = buf.currentText()
+            val len = text.length
+            if (s == 0 && e >= len) {
+                if (len == 0) return true
+                buf.moveCursorByGraphemes(-len, extendSelection = false)
+                buf.moveCursorByGraphemes(len, extendSelection = true)
+                return true
+            }
+            if (s == e) {
+                val targetPos = s.coerceIn(0, len)
+                buf.moveCursorByGraphemes(-len, extendSelection = false)
+                if (targetPos > 0) {
+                    var moved = 0
+                    while (moved < len && buf.currentSelection().end < targetPos) {
+                        val before = buf.currentSelection().end
+                        buf.moveCursorByGraphemes(1, extendSelection = false)
+                        if (buf.currentSelection().end == before) break
+                        moved++
+                    }
+                }
+                return true
+            }
+            return false
+        }
+        if (!hostPolicy.allowContextRead) return false
+        val conn = hostConnection ?: return false
+        val ok = conn.setSelection(s, e)
+        if (ok) {
+            hostSelection = normalizeRange(s, e)
+        }
+        return ok
+    }
+
+    fun selectAll(target: InputTarget): Boolean {
+        if (target == InputTarget.ASK_PANEL) {
+            val buf = askBuffer ?: return false
+            onExternalOrManualEdit(target, "select_all")
+            val len = buf.currentText().length
+            if (len == 0) return true
+            buf.moveCursorByGraphemes(-len, extendSelection = false)
+            buf.moveCursorByGraphemes(len, extendSelection = true)
+            return true
+        }
+        if (!hostPolicy.allowContextRead) return false
+        val conn = hostConnection ?: return false
+        onExternalOrManualEdit(target, "select_all")
+        if (conn.performContextMenuAction(android.R.id.selectAll)) {
+            val scope = getDraftWithScope(target)
+            if (scope is ScopedRead.FullText) {
+                hostSelection = Utf16Range(0, scope.text.length)
+            }
+            return true
+        }
+        val scope = getDraftWithScope(target)
+        if (scope is ScopedRead.FullText) {
+            val ok = conn.setSelection(0, scope.text.length)
+            if (ok) hostSelection = Utf16Range(0, scope.text.length)
+            return ok
+        }
+        return false
+    }
+
+    fun replaceFullText(target: InputTarget, text: String): WriteOutcome {
+        val now = clockMs()
+        if (target == InputTarget.ASK_PANEL) {
+            val buf = askBuffer ?: return WriteOutcome(WriteResult.FAILED, null, RangeConfidence.UNKNOWN, now)
+            buf.replaceAll(text, text.length)
+            askEditVersion++
+            return WriteOutcome(WriteResult.COMMITTED, Utf16Range(0, text.length), RangeConfidence.VERIFIED, now)
+        }
+        if (!hostPolicy.allowContextRead) {
+            return WriteOutcome(WriteResult.CANCELLED, null, RangeConfidence.UNKNOWN, now)
+        }
+        val scope = getDraftWithScope(target)
+        if (scope !is ScopedRead.FullText) {
+            return WriteOutcome(WriteResult.CANCELLED, null, RangeConfidence.UNKNOWN, now)
+        }
+        if (scope.text.isNotEmpty()) {
+            val selected = setSelection(target, 0, scope.text.length)
+            if (!selected) {
+                return WriteOutcome(WriteResult.FAILED, null, RangeConfidence.UNKNOWN, now)
+            }
+        } else {
+            setSelection(target, 0, 0)
+        }
+        return commitText(target, text, 1)
+    }
+
+    /**
+     * Clears all text in the active target. On password/PIN fields, deletes via raw
+     * `deleteSurroundingText` without reading text into snapshots or logs.
+     */
+    fun clearAllText(target: InputTarget): Boolean {
+        if (target == InputTarget.ASK_PANEL) {
+            val buf = askBuffer ?: return false
+            buf.clear()
+            askEditVersion++
+            return true
+        }
+        val conn = hostConnection ?: return false
+        conn.finishComposingText()
+        if (hostPolicy.isPasswordOrPin || !hostPolicy.allowContextRead) {
+            return conn.deleteSurroundingText(1000, 1000)
+        }
+        onExternalOrManualEdit(target, "clear_all")
+        if (conn.performContextMenuAction(android.R.id.selectAll)) {
+            val ok = conn.commitText("", 1)
+            if (ok) hostSelection = Utf16Range(0, 0)
+            return ok
+        }
+        val beforeLen = conn.getTextBeforeCursor(100_000, 0)?.length ?: 0
+        val afterLen = conn.getTextAfterCursor(100_000, 0)?.length ?: 0
+        if (beforeLen == 0 && afterLen == 0) return true
+        val ok = conn.deleteSurroundingText(beforeLen, afterLen)
+        if (ok) hostSelection = Utf16Range(0, 0)
+        return ok
+    }
+
+    fun moveCursorVertically(target: InputTarget, down: Boolean, extendSelection: Boolean): Boolean {
+        onExternalOrManualEdit(target, if (down) "cursor_down" else "cursor_up")
+        if (target == InputTarget.ASK_PANEL) return false
+        val conn = hostConnection ?: return false
+        return conn.sendVerticalCursorKeyEvent(down, extendSelection)
+    }
+
+    fun moveCursorToBoundary(target: InputTarget, toEnd: Boolean, extendSelection: Boolean): Boolean {
+        onExternalOrManualEdit(target, if (toEnd) "cursor_end" else "cursor_home")
+        if (target == InputTarget.ASK_PANEL) {
+            val buf = askBuffer ?: return false
+            val len = buf.currentText().length
+            return if (toEnd) {
+                buf.moveCursorByGraphemes(len, extendSelection)
+                true
+            } else {
+                buf.moveCursorByGraphemes(-len, extendSelection)
+                true
+            }
+        }
+        val conn = hostConnection ?: return false
+        if (conn.sendBoundaryCursorKeyEvent(toEnd, extendSelection)) {
+            return true
+        }
+        if (!hostPolicy.allowContextRead) return false
+        val scope = getDraftWithScope(target)
+        if (scope is ScopedRead.FullText) {
+            val dest = if (toEnd) scope.text.length else 0
+            val start = if (extendSelection) {
+                hostSelection?.start ?: dest
+            } else {
+                dest
+            }
+            val ok = conn.setSelection(start, dest)
+            if (ok) hostSelection = normalizeRange(start, dest)
+            return ok
+        }
+        return false
+    }
+
     private fun policyFor(target: InputTarget): InputCapabilityPolicy =
         if (target == InputTarget.HOST_EDITOR) hostPolicy else askPolicy
 
@@ -870,6 +1060,8 @@ class EditorGuard(
         if (target == InputTarget.HOST_EDITOR) hostSelection else askBuffer?.currentSelection()
 
     companion object {
+        const val MAX_CURSOR_STEP_EVENTS: Int = 256
+
         fun normalizeRange(start: Int, end: Int): Utf16Range =
             if (start <= end) Utf16Range(start, end) else Utf16Range(end, start)
 

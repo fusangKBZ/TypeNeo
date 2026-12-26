@@ -36,6 +36,9 @@ class ManifestPermissionAuditTest {
                 "android.permission.RECORD_AUDIO",
                 "android.permission.READ_CONTACTS",
                 "android.permission.SYSTEM_ALERT_WINDOW",
+                "android.permission.FOREGROUND_SERVICE",
+                "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+                "android.permission.POST_NOTIFICATIONS",
             ),
             permissions,
         )
@@ -43,15 +46,19 @@ class ManifestPermissionAuditTest {
         val services = doc.getElementsByTagName("service")
         var hasImeService = false
         var hasAiWorker = false
+        var hasMeetingService = false
         for (i in 0 until services.length) {
             val attrs = services.item(i).attributes
             val name = attrs.getNamedItem("android:name")?.nodeValue
             val proc = attrs.getNamedItem("android:process")?.nodeValue
+            val fgType = attrs.getNamedItem("android:foregroundServiceType")?.nodeValue
             if (name == "com.typeneo.ime.host.TypeNeoImeService") hasImeService = true
             if (name == "com.typeneo.worker.AiWorkerService" && proc == ":ai_worker") hasAiWorker = true
+            if (name == "com.typeneo.ime.meeting.MeetingForegroundService" && fgType == "microphone") hasMeetingService = true
         }
         assertTrue("Expected com.typeneo.ime.host.TypeNeoImeService", hasImeService)
         assertTrue("Expected com.typeneo.worker.AiWorkerService in :ai_worker", hasAiWorker)
+        assertTrue("Expected com.typeneo.ime.meeting.MeetingForegroundService with microphone foregroundServiceType", hasMeetingService)
     }
 
     private fun assertEqualsSet(expected: Set<String>, actual: Set<String>) {

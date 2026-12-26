@@ -2102,6 +2102,50 @@ impl EngineSession {
                 s.pinned_chars.remove(&slot);
             }
         }
+        // Auto-lock all preceding unlocked slots so locking a mid-sentence syllable
+        // freezes the prefix reading plan (e.g. locking slot 1 of "悬浮窗" locks slot 0 "xuan").
+        if slot > 0 {
+            let active_path: Option<Vec<String>> = s.recent_batches.last().and_then(|b| {
+                let def = b.default_candidate_id.and_then(|id| b.items.iter().find(|c| c.candidate_id == id));
+                def.or_else(|| b.items.iter().find(|c| !c.is_en_whitelist))
+                    .map(|c| c.syllable_path.clone())
+            });
+            let scene = crate::touch_model::TouchSceneKey {
+                layout_id: s.config.layout_id,
+                hand_mode: s.config.hand_mode,
+                keyboard_width_px: s.config.keyboard_width_px,
+            };
+            for prev_slot in 0..slot {
+                if s.locked_syllables.contains_key(&prev_slot) {
+                    continue;
+                }
+                let p_start = (prev_slot as usize) * 2;
+                let pk1 = &s.keys[p_start];
+                let pk2 = &s.keys[p_start + 1];
+                let valid_prev = enumerate_valid_syllables_for_key_pair(
+                    s.config.layout_id,
+                    &s.key_label(pk1),
+                    &s.key_label(pk2),
+                );
+                let chosen = active_path
+                    .as_ref()
+                    .and_then(|p| p.get(prev_slot as usize))
+                    .map(|c| c.to_ascii_lowercase())
+                    .filter(|c| valid_prev.contains(c))
+                    .or_else(|| {
+                        valid_prev.into_iter().max_by(|a, b| {
+                            let pa = st.touch_model.touch_log_prob_f64(scene, pk1, a.as_bytes()[0] as char)
+                                + st.touch_model.touch_log_prob_f64(scene, pk2, a.as_bytes()[1] as char);
+                            let pb = st.touch_model.touch_log_prob_f64(scene, pk1, b.as_bytes()[0] as char)
+                                + st.touch_model.touch_log_prob_f64(scene, pk2, b.as_bytes()[1] as char);
+                            pa.total_cmp(&pb)
+                        })
+                    });
+                if let Some(code_to_lock) = chosen {
+                    s.locked_syllables.insert(prev_slot, code_to_lock);
+                }
+            }
+        }
         s.locked_syllables.insert(slot, lower);
         Ok(s.decode(&st))
     }

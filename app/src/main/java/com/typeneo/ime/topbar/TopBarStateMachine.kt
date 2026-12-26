@@ -52,6 +52,8 @@ data class TopBarUiState(
     val activePanel: SubPanelId = SubPanelId.KEYBOARD,
     val subPanelTitle: String? = null,
     val subPanelTag: String? = null,
+    val subPanelActionTag: String? = null,
+    val subPanelCloseLabel: String = "返回",
     /** Partitioned right-aligned badge (`"无痕"` / `"密码模式"`), strictly separate from pinyin strip. */
     val badgeText: String? = null,
     val pinyinSegments: List<FloatingPinyinSegment> = emptyList(),
@@ -146,6 +148,8 @@ class TopBarStateMachine(
     private var activePanel: SubPanelId = SubPanelId.KEYBOARD
     private var subPanelTitle: String? = null
     private var subPanelTag: String? = null
+    private var subPanelActionTag: String? = null
+    private var subPanelCloseLabel: String = "返回"
 
     private val _uiState = MutableStateFlow(TopBarUiState())
     val uiState: StateFlow<TopBarUiState> = _uiState.asStateFlow()
@@ -208,14 +212,24 @@ class TopBarStateMachine(
         activePanel = SubPanelId.KEYBOARD
         subPanelTitle = null
         subPanelTag = null
+        subPanelActionTag = null
+        subPanelCloseLabel = "返回"
         suffixSuggester.onCommitBoundary()
         emitState()
     }
 
-    fun openSubPanelHeader(panelId: SubPanelId, title: String, tag: String? = null) {
+    fun openSubPanelHeader(
+        panelId: SubPanelId,
+        title: String,
+        tag: String? = null,
+        actionTag: String? = null,
+        closeLabel: String = "返回",
+    ) {
         activePanel = panelId
         subPanelTitle = if (panelId == SubPanelId.KEYBOARD) null else title
         subPanelTag = if (panelId == SubPanelId.KEYBOARD) null else tag
+        subPanelActionTag = if (panelId == SubPanelId.KEYBOARD) null else actionTag
+        subPanelCloseLabel = if (panelId == SubPanelId.KEYBOARD) "返回" else closeLabel
         emitState()
     }
 
@@ -223,6 +237,8 @@ class TopBarStateMachine(
         activePanel = SubPanelId.KEYBOARD
         subPanelTitle = null
         subPanelTag = null
+        subPanelActionTag = null
+        subPanelCloseLabel = "返回"
         emitState()
     }
 
@@ -711,9 +727,10 @@ class TopBarStateMachine(
         }
         st.currentBatch = batch
         st.pendingRerankBatch = null
-        st.hasKeys = batch.activeDisplayPath.isNotEmpty() || batch.hasOddTailKey
+        st.hasKeys = batch.activeDisplayPath.isNotEmpty() || batch.hasOddTailKey || batch.items.isNotEmpty()
         st.phase = if (st.hasKeys) ComposingPhase.COMPOSING else ComposingPhase.IDLE
         if (!st.hasKeys) {
+            st.currentBatch = null
             st.lockedSlots.clear()
             st.pinnedSlots.clear()
             st.spotEditSlot = null
@@ -916,7 +933,6 @@ class TopBarStateMachine(
 
     private fun buildBadgeText(policy: InputCapabilityPolicy?): String? = when {
         policy == null -> null
-        policy.isPasswordOrPin -> "密码模式"
         policy.isIncognito -> "无痕"
         else -> null
     }
@@ -957,10 +973,13 @@ class TopBarStateMachine(
             activePanel = SubPanelId.KEYBOARD
             subPanelTitle = null
             subPanelTag = null
+            subPanelActionTag = null
+            subPanelCloseLabel = "返回"
         }
         val suffix = if (activeTarget == InputTarget.HOST_EDITOR && !st.hasKeys) overrideSuffix else null
 
         val mode = when {
+            activePanel == SubPanelId.ASK_AI && st.hasKeys -> TopBarMode.CANDIDATE
             activePanel != SubPanelId.KEYBOARD && activePanel != SubPanelId.CANDIDATE_EXPANDED -> TopBarMode.SUB_PANEL_HEADER
             st.hasKeys -> TopBarMode.CANDIDATE
             suffix != null -> TopBarMode.SUFFIX_SUGGEST
@@ -990,6 +1009,8 @@ class TopBarStateMachine(
             activePanel = activePanel,
             subPanelTitle = subPanelTitle,
             subPanelTag = subPanelTag,
+            subPanelActionTag = subPanelActionTag,
+            subPanelCloseLabel = subPanelCloseLabel,
             badgeText = buildBadgeText(st.policy),
             pinyinSegments = if (st.hasKeys) buildPinyinSegments(st) else emptyList(),
             showTempSyllableBar = st.phase == ComposingPhase.SPOT_EDIT &&

@@ -855,4 +855,81 @@ class VoiceSessionAndOverlayTest {
         assertEquals(VoiceRect(0, 1600, 1080, 2400), closed.touchableBounds)
         assertEquals(VoiceRect(0, 0, 1080, 2400), open.touchableBounds)
     }
+
+    @Test
+    fun voiceOrbGeometry_bubbleBottomMarginClearsArcAndCompactBarAt340dp() {
+        val fullMargin = VoiceOrbGeometry.bubbleBottomMarginDp(isCompact = false)
+        assertEquals(
+            VoiceOrbGeometry.DEFAULT_ARC_HEIGHT_DP + VoiceOrbGeometry.DEFAULT_RELEASE_PAD_HEIGHT_DP,
+            fullMargin,
+            0.01f,
+        )
+        // At minimum expanded overlay height (340dp), bubble sits strictly above all 5 orbs.
+        val overlayHeightDp = 340f
+        val bubbleBottomY = overlayHeightDp - fullMargin
+        val geom = VoiceOrbGeometry.buildLayout(
+            widthPx = 360f,
+            heightPx = overlayHeightDp,
+            density = 1f,
+        )
+        assertFalse(geom.layout.isCompactBar)
+        assertTrue("expected >= 100dp headroom for bubble + hint above arc", bubbleBottomY >= 100f)
+        for (orb in geom.layout.orbs) {
+            assertTrue("orb ${orb.action} top overlaps bubble region", orb.cy - 28f >= bubbleBottomY)
+        }
+        assertTrue(VoiceOrbGeometry.bubbleBottomMarginDp(isCompact = true) >= 64f)
+    }
+
+    @Test
+    fun interruptingPriorSession_staleOnTerminalDoesNotStopOrHideNewSession() {
+        val dispatcher = FakeDispatcher(sessionId = 77L)
+        val router = FakeAsrRouter()
+        val observedTerminals = mutableListOf<VoiceTerminalEvent>()
+        val observedCurrentTxnIds = mutableListOf<Long?>()
+        var stopCalls = 0
+        var hideCalls = 0
+        lateinit var controller: VoiceSessionController
+
+        // Execute the exact guard from TypeNeoImeServiceDelegate synchronously inside onTerminal
+        // (matching Dispatchers.Main.immediate on Android's main thread).
+        val observer = object : VoiceSessionObserver {
+            override fun onTerminal(event: VoiceTerminalEvent) {
+                observedTerminals.add(event)
+                val activeTxn = controller.currentTxn
+                observedCurrentTxnIds.add(activeTxn?.voiceTxnId)
+                if (activeTxn == null || activeTxn.voiceTxnId == event.voiceTxnId) {
+                    stopCalls++
+                    hideCalls++
+                }
+            }
+        }
+        controller = VoiceSessionController(dispatcher, router, observer, FakeScheduler())
+
+        val txn1 = controller.startVoiceSession()
+        val txn2 = controller.startVoiceSession()
+
+        assertFalse(txn2.isTerminated)
+        assertNotEquals(txn1.voiceTxnId, txn2.voiceTxnId)
+        assertEquals(txn2.voiceTxnId, controller.currentTxn?.voiceTxnId)
+        assertEquals(1, observedTerminals.size)
+
+        val staleEvent = observedTerminals.single()
+        assertEquals(VoiceTerminalState.INTERRUPTED, staleEvent.terminalState)
+        assertEquals(txn1.voiceTxnId, staleEvent.voiceTxnId)
+        // At the exact instant onTerminal(txn1) fired synchronously, currentTxn was ALREADY txn2.
+        assertEquals(txn2.voiceTxnId, observedCurrentTxnIds.single())
+        assertNotEquals(observedCurrentTxnIds.single(), staleEvent.voiceTxnId)
+
+        // Prior interrupted event MUST NOT stop/hide txn2, whether handled synchronously or deferred.
+        assertEquals(0, stopCalls)
+        assertEquals(0, hideCalls)
+
+        // Cancelling the active txn2 MUST stop/hide txn2.
+        controller.cancel("USER_CANCEL")
+        assertEquals(2, observedTerminals.size)
+        assertEquals(txn2.voiceTxnId, observedTerminals.last().voiceTxnId)
+        assertEquals(txn2.voiceTxnId, observedCurrentTxnIds.last())
+        assertEquals(1, stopCalls)
+        assertEquals(1, hideCalls)
+    }
 }

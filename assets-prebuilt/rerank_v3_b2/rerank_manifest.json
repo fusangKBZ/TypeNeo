@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "model_id": "typeneo_char_causal_lm_6x384_v3_b2b_top2_reg",
+  "gamma_neural": 1.0,
+  "loss_mode": "joint_listwise",
+  "score_mode": "mean_calibrated",
+  "calib_scale": 0.0923876091837883,
+  "calib_len_beta": 0.1121721863746643,
+  "max_pool_size": 8,
+  "latency_guard_ms": 50.0,
+  "candidate_biases": {},
+  "runtime": "onnxruntime",
+  "file": "rerank_int8.onnx",
+  "sha256": "f46fed40090bb88dd262efe474178773633e32cd5003f9e66dea37c4d57bed9c",
+  "dtype": "int8",
+  "layers": 6,
+  "hidden_dim": 384,
+  "num_heads": 6,
+  "max_context_tokens": 64,
+  "pool_top_k_full_only": 8,
+  "pool_boundary_strict": true,
+  "size_bytes_trend_only": 19415737,
+  "tokenizer": {
+    "type": "char_level",
+    "file": "char_vocab.json",
+    "sha256": "f2a653e8410ecd634d5c5af2b54a1849b8a48948859668ea67479854a2268175",
+    "vocab_size": 4418,
+    "pad_id": 0,
+    "unk_id": 1,
+    "bos_id": 2,
+    "eos_id": 3
+  },
+  "variants": {
+    "fp32": {
+      "file": "rerank_fp32.onnx",
+      "sha256": "48e739ba5c185199eebdb2a8a8767b20a514e84e8ee3c69fbd1dbcffa98484e6",
+      "size_bytes": 56309589,
+      "dtype": "fp32",
+      "float_to_quant_max_abs_err_ln": 0.0,
+      "float_to_quant_mean_abs_err_ln": 0.0,
+      "top1_agreement_vs_fp32": 1.0,
+      "dev_delta_top1": 0.044444444444444446,
+      "dev_base_top1": 0.6888888888888889,
+      "dev_rerank_top1": 0.7333333333333333
+    },
+    "fp16": {
+      "file": "rerank_fp16.onnx",
+      "sha256": "770f12f5dada6501e90e6b99730cf3a660e2accbf799cefc0e1f1474bddc0f8a",
+      "size_bytes": 28203668,
+      "dtype": "fp16",
+      "float_to_quant_max_abs_err_ln": 0.0006971359252929688,
+      "float_to_quant_mean_abs_err_ln": 0.0001357414656215244,
+      "top1_agreement_vs_fp32": 1.0,
+      "dev_delta_top1": 0.044444444444444446,
+      "dev_base_top1": 0.6888888888888889,
+      "dev_rerank_top1": 0.7333333333333333
+    },
+    "int8": {
+      "file": "rerank_int8.onnx",
+      "sha256": "f46fed40090bb88dd262efe474178773633e32cd5003f9e66dea37c4d57bed9c",
+      "size_bytes": 19415737,
+      "dtype": "int8",
+      "float_to_quant_max_abs_err_ln": 0.03464984893798828,
+      "float_to_quant_mean_abs_err_ln": 0.005518246690432231,
+      "top1_agreement_vs_fp32": 0.9888888888888889,
+      "dev_delta_top1": 0.044444444444444446,
+      "dev_base_top1": 0.6888888888888889,
+      "dev_rerank_top1": 0.7333333333333333
+    }
+  }
+}

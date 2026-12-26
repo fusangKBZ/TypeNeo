@@ -650,6 +650,214 @@ class AndroidAsrTransportTest {
         return ParcelFileDescriptor(null)
     }
 
+    @Test
+    fun multiProviderCloudAsrDispatchesSiliconFlowDashScopeAndDoubaoWithSpeakers() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val baseUrl = server.url("/api").toString().trimEnd('/')
+            val gateway = ByokGateway()
+
+            // 1. SiliconFlow SenseVoice (multipart /audio/transcriptions)
+            gateway.saveProvider(
+                ProviderConfig(
+                    id = "siliconflow",
+                    name = "硅基流动 SenseVoice",
+                    isBuiltinPreset = true,
+                    baseUrl = baseUrl,
+                    authorizedBaseUrl = baseUrl,
+                    credRef = null,
+                    chatModelId = "Qwen/Qwen2.5-7B-Instruct",
+                    asrModelId = "FunAudioLLM/SenseVoiceSmall",
+                    presetModels = emptyList(),
+                ),
+                rawApiKeyUpdate = "sk-sf-test",
+            )
+            gateway.authorizeEndpointChange("siliconflow", baseUrl)
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"text":"硅基流动识别成功"}"""),
+            )
+            val transport = AndroidAsrSessionTransport(gateway = gateway)
+            val wav = AndroidAsrSessionTransport.buildWavBytes(ByteArray(320))
+            val sfRes = transport.transcribeWavWithSpeakers(wav, "siliconflow").getOrThrow()
+            assertEquals("硅基流动识别成功", sfRes.text)
+            val sfReq = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("/api/audio/transcriptions", sfReq.path)
+            assertTrue(sfReq.body.readUtf8().contains("FunAudioLLM/SenseVoiceSmall"))
+
+            // 2. DashScope Qwen3-ASR (input_audio Base64 JSON to /chat/completions)
+            gateway.saveProvider(
+                ProviderConfig(
+                    id = "dashscope",
+                    name = "阿里云百炼 Qwen3-ASR",
+                    isBuiltinPreset = true,
+                    baseUrl = baseUrl,
+                    authorizedBaseUrl = baseUrl,
+                    credRef = null,
+                    chatModelId = "qwen-plus",
+                    asrModelId = "qwen3-asr-flash",
+                    presetModels = emptyList(),
+                ),
+                rawApiKeyUpdate = "sk-ds-test",
+            )
+            gateway.authorizeEndpointChange("dashscope", baseUrl)
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"choices":[{"message":{"content":"百炼 Qwen3 识别成功"}}]}"""),
+            )
+            val dsRes = transport.transcribeWavWithSpeakers(wav, "dashscope").getOrThrow()
+            assertEquals("百炼 Qwen3 识别成功", dsRes.text)
+            val dsReq = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("/api/chat/completions", dsReq.path)
+            val dsBody = dsReq.body.readUtf8()
+            assertTrue(dsBody.contains("qwen3-asr-flash"))
+            assertTrue(dsBody.contains("input_audio"))
+
+            // 3. Volcengine Doubao Flash ASR (AppID:AccessKey + native speaker utterances)
+            gateway.saveProvider(
+                ProviderConfig(
+                    id = "doubao_asr",
+                    name = "火山豆包极速 ASR",
+                    isBuiltinPreset = true,
+                    baseUrl = baseUrl,
+                    authorizedBaseUrl = baseUrl,
+                    credRef = null,
+                    chatModelId = "",
+                    asrModelId = "volc.bigasr.auc_turbo",
+                    presetModels = emptyList(),
+                ),
+                rawApiKeyUpdate = "app123:access456",
+            )
+            gateway.authorizeEndpointChange("doubao_asr", baseUrl)
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody(
+                        """{"result":{"text":"大家好我是张三我是李四","utterances":[{"text":"大家好我是张三","start_time":0,"end_time":1200,"additions":{"speaker":"1"}},{"text":"我是李四","start_time":1300,"end_time":2400,"additions":{"speaker":"2"}}]}}""",
+                    ),
+            )
+            val dbRes = transport.transcribeWavWithSpeakers(wav, "doubao_asr").getOrThrow()
+            assertEquals(2, dbRes.segments.size)
+            assertEquals("发言人 1", dbRes.segments[0].speaker)
+            assertEquals("大家好我是张三", dbRes.segments[0].text)
+            assertEquals("发言人 2", dbRes.segments[1].speaker)
+            assertEquals("我是李四", dbRes.segments[1].text)
+            val dbReq = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("/api/recognize/flash", dbReq.path)
+            assertEquals("app123", dbReq.getHeader("X-Api-App-Key"))
+            assertEquals("access456", dbReq.getHeader("X-Api-Access-Key"))
+            assertEquals("volc.bigasr.auc_turbo", dbReq.getHeader("X-Api-Resource-Id"))
+            assertEquals("-1", dbReq.getHeader("X-Api-Sequence"))
+            assertTrue(dbReq.body.readUtf8().contains("\"enable_speaker_info\":true"))
+
+            transport.shutdown()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun minimaxCloudAsrUsesSpeechToTextEndpointWithResponseFormatAndNestedJsonParsing() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json")
+                    .setBody("""{"data":{"text":"MiniMax 语音转写成功"}}"""),
+            )
+            val baseUrl = server.url("/v1").toString().trimEnd('/')
+            val gateway = ByokGateway()
+            gateway.saveProvider(
+                ProviderConfig(
+                    id = "minimax",
+                    name = "MiniMax",
+                    isBuiltinPreset = true,
+                    baseUrl = baseUrl,
+                    authorizedBaseUrl = baseUrl,
+                    credRef = null,
+                    chatModelId = "MiniMax-M2.5",
+                    asrModelId = "asr-1.0",
+                    presetModels = listOf("MiniMax-M2.5"),
+                ),
+                rawApiKeyUpdate = "sk-mm-secret",
+            )
+            gateway.authorizeEndpointChange("minimax", baseUrl)
+
+            // Verify no double-append when baseUrl already ends with /speech_to_text
+            val (noDupEndpoint, isMm) = AndroidAsrSessionTransport.resolveCloudAsrEndpoint(
+                gateway.getProvider("minimax")!!.copy(baseUrl = "$baseUrl/speech_to_text"),
+                "asr-1.0",
+            )
+            assertTrue(isMm)
+            assertEquals("$baseUrl/speech_to_text", noDupEndpoint)
+
+            // Verify segments fallback parsing (top-level & nested data.segments) and empty top-level fallback
+            assertEquals(
+                "你好世界",
+                AndroidAsrSessionTransport.extractTranscriptText("""{"segments":[{"text":"你好"},{"text":"世界"}]}"""),
+            )
+            assertEquals(
+                "你好",
+                AndroidAsrSessionTransport.extractTranscriptText("""{"text":"","data":{"text":"你好"}}"""),
+            )
+            assertEquals(
+                "嵌套片段",
+                AndroidAsrSessionTransport.extractTranscriptText("""{"text":"","data":{"segments":[{"text":"嵌套"},{"text":"片段"}]}}"""),
+            )
+            assertEquals(
+                "",
+                AndroidAsrSessionTransport.extractTranscriptText("""{"text":""}"""),
+            )
+
+            val pcm = ByteArray(320) { 1 }
+            val transport = AndroidAsrSessionTransport(
+                gateway = gateway,
+                pipeStreamOpener = { ByteArrayInputStream(pcm) },
+                pipeCloser = {},
+            )
+            val latch = CountDownLatch(1)
+            val textRef = AtomicReference<String>()
+            transport.openCloudSession(
+                providerId = "minimax",
+                voiceTxnId = 80L,
+                captureId = 800L,
+                readPipeFd = allocateDummyPfd(),
+                hotwords = emptyList(),
+                listener = object : AsrStreamListener {
+                    override fun onPartial(voiceTxnId: Long, captureId: Long, text: String) = Unit
+                    override fun onFinal(voiceTxnId: Long, captureId: Long, finalText: String, readyMonotonicMs: Long) {
+                        textRef.set(finalText)
+                        latch.countDown()
+                    }
+                    override fun onIncompleteOrFailed(voiceTxnId: Long, captureId: Long, lastPartial: String?, reason: String) = Unit
+                },
+            )
+            assertTrue(latch.await(3, TimeUnit.SECONDS))
+            assertEquals("MiniMax 语音转写成功", textRef.get())
+
+            val req = server.takeRequest(2, TimeUnit.SECONDS)!!
+            assertEquals("/v1/speech_to_text", req.path)
+            assertEquals("Bearer sk-mm-secret", req.getHeader("Authorization"))
+            val body = req.body.readUtf8()
+            assertTrue(body.contains("name=\"response_format\""))
+            assertTrue(body.contains("json"))
+            assertTrue(body.contains("name=\"model\""))
+            assertTrue(body.contains("asr-1.0"))
+            assertTrue(body.contains("filename=\"audio.wav\""))
+            transport.shutdown()
+        } finally {
+            server.shutdown()
+        }
+    }
+
     private fun noopListener(): AsrStreamListener = object : AsrStreamListener {
         override fun onPartial(voiceTxnId: Long, captureId: Long, text: String) = Unit
         override fun onFinal(voiceTxnId: Long, captureId: Long, finalText: String, readyMonotonicMs: Long) = Unit

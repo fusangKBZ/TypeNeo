@@ -24,6 +24,7 @@ import com.typeneo.contracts.SubPanelHost
 import com.typeneo.contracts.ThemeTokens
 import com.typeneo.contracts.Utf16Range
 import com.typeneo.contracts.WriteResult
+import com.typeneo.ime.guard.EditorGuard
 import java.util.concurrent.atomic.AtomicLong
 
 enum class RewriteStyle(val id: String, val label: String) {
@@ -108,14 +109,18 @@ class RewritePanelController(
     private val subPanelHost: SubPanelHost,
     private val optionalRulesProvider: () -> Set<RedactionRuleKind> = { setOf(RedactionRuleKind.EMAIL) },
     private val txnIdGenerator: () -> Long = defaultTxnSeq::incrementAndGet,
+    private val selectRangeHandler: (target: InputTarget, start: Int, end: Int) -> Boolean = { _, _, _ -> false },
     private val onStateChanged: (RewriteUiState) -> Unit = {},
 ) {
+    @Volatile
     var uiState: RewriteUiState = RewriteUiState(originatingTarget = originatingTarget)
         private set
 
+    @Volatile
     var anchor: RewriteAnchor? = null
         private set
 
+    @Volatile
     private var activeTxnId: Long = -1L
 
     fun open(
@@ -168,16 +173,63 @@ class RewritePanelController(
             readScope = scope,
         )
 
+        if (rawText.isBlank()) {
+            updateState {
+                it.copy(
+                    style = style,
+                    isSelection = isSel,
+                    isStreaming = false,
+                    rawText = "",
+                    sanitizedPreview = "",
+                    redactions = emptyList(),
+                    disclaimer = "",
+                    cloudSanitizedOutput = "",
+                    restoredOutput = "",
+                    showSanitizedPreview = false,
+                    showDiff = false,
+                    stalePrompt = null,
+                    errorMessage = null,
+                )
+            }
+            return true
+        }
+
         runRewrite(rawText, style)
         return true
     }
 
+    fun rewriteExternalText(text: String, style: RewriteStyle = uiState.style): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) {
+            subPanelHost.showToast("剪贴板为空")
+            return false
+        }
+        val currentAnchor = anchor ?: run {
+            val snap = dispatcher.snapshot(originatingTarget)
+            RewriteAnchor(
+                target = originatingTarget,
+                sessionId = snap.sessionId,
+                editVersion = snap.editVersion,
+                policyRev = snap.policyRev,
+                isSelection = false,
+                selectionRange = snap.selection,
+                fullDraftHash = snap.fullDraftHash,
+                contextWindowHash = snap.contextWindowHash,
+                readScope = ScopedRead.Unreadable("clipboard_import"),
+            ).also { anchor = it }
+        }
+        anchor = currentAnchor.copy(isSelection = false)
+        runRewrite(trimmed, style)
+        return true
+    }
+
     fun selectStyle(style: RewriteStyle) {
-        if (uiState.rawText.isEmpty() && anchor == null) return
+        if (uiState.rawText.isBlank()) return
         runRewrite(uiState.rawText, style)
     }
 
     fun retry() {
+        if (uiState.rawText.isBlank()) return
         runRewrite(uiState.rawText, uiState.style)
     }
 
@@ -276,14 +328,28 @@ class RewritePanelController(
 
         val currentAnchor = anchor!!
         val snap = dispatcher.snapshot(originatingTarget)
-        val insertedAt = if (currentAnchor.isSelection && currentAnchor.selectionRange != null) {
-            currentAnchor.selectionRange.start
-        } else {
-            resolveCaretOffset(snap.selection, fallbackWhenNull = 0)
+        val fullScope = currentAnchor.readScope as? ScopedRead.FullText
+        val isFullDraftReplace = !currentAnchor.isSelection && fullScope != null
+        val insertedAt = when {
+            currentAnchor.isSelection && currentAnchor.selectionRange != null -> currentAnchor.selectionRange.start
+            isFullDraftReplace -> 0
+            else -> resolveCaretOffset(snap.selection, fallbackWhenNull = 0)
         }
 
         dispatcher.onExternalOrManualEdit(originatingTarget, "rewrite_replace")
-        val outcome = dispatcher.commitText(originatingTarget, output, 1)
+        val outcome = if (isFullDraftReplace && fullScope!!.text.isNotEmpty()) {
+            if (dispatcher is EditorGuard) {
+                dispatcher.replaceFullText(originatingTarget, output)
+            } else {
+                val selected = selectRangeHandler(originatingTarget, 0, fullScope.text.length)
+                if (!selected) {
+                    return RewriteApplyOutcome.Rejected("select_range_failed")
+                }
+                dispatcher.commitText(originatingTarget, output, 1)
+            }
+        } else {
+            dispatcher.commitText(originatingTarget, output, 1)
+        }
         if (outcome.result != WriteResult.COMMITTED) {
             return RewriteApplyOutcome.Rejected("commit_failed:${outcome.result}")
         }
@@ -315,6 +381,13 @@ class RewritePanelController(
         }
 
         dispatcher.onExternalOrManualEdit(originatingTarget, "rewrite_append")
+        if (currentAnchor.isSelection || currentAnchor.readScope is ScopedRead.FullText) {
+            if (dispatcher is EditorGuard) {
+                dispatcher.setSelection(originatingTarget, insertedAt, insertedAt)
+            } else {
+                selectRangeHandler(originatingTarget, insertedAt, insertedAt)
+            }
+        }
         val outcome = dispatcher.commitText(originatingTarget, output, 1)
         if (outcome.result != WriteResult.COMMITTED) {
             return RewriteApplyOutcome.Rejected("commit_failed:${outcome.result}")
@@ -500,10 +573,13 @@ class RewritePanelView(
     context: Context,
     private val controller: RewritePanelController,
     private val tokens: ThemeTokens,
+    private val onOpenByokSettings: (() -> Unit)? = null,
+    private val onReadClipboardText: (() -> String?)? = null,
 ) : LinearLayout(context) {
 
     private val pillsRow = LinearLayout(context).apply { orientation = HORIZONTAL }
     private val outputText = TextView(context)
+    private val actionCtaBtn = Button(context).apply { visibility = View.GONE }
     private val disclaimerText = TextView(context)
     private val privacyPill = Button(context)
     private val staleBar = LinearLayout(context).apply { orientation = VERTICAL; visibility = View.GONE }
@@ -537,9 +613,22 @@ class RewritePanelView(
         val outScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
-            addView(outputText.apply {
-                textSize = 13.5f
-                setTextColor(PanelTheme.text(tokens))
+            addView(LinearLayout(context).apply {
+                orientation = VERTICAL
+                addView(outputText.apply {
+                    textSize = 13.5f
+                    setTextColor(PanelTheme.text(tokens))
+                })
+                addView(actionCtaBtn.apply {
+                    PanelTheme.applyFlatStyle(this)
+                    textSize = 12f
+                    setTextColor(0xFFFFFFFF.toInt())
+                    background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 999f, d)
+                    setPadding(PanelTheme.dp(12, d), PanelTheme.dp(6, d), PanelTheme.dp(12, d), PanelTheme.dp(6, d))
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(32, d)).apply {
+                        topMargin = PanelTheme.dp(8, d)
+                    }
+                })
             })
         }
         card.addView(outScroll)
@@ -557,7 +646,7 @@ class RewritePanelView(
             layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
         }
         privacyPill.apply {
-            isAllCaps = false
+            PanelTheme.applyFlatStyle(this)
             textSize = 11f
             setTextColor(0xFF059669.toInt())
             background = PanelTheme.roundedBg(0x2410B981, 999f, d)
@@ -622,12 +711,13 @@ class RewritePanelView(
             render()
         })
         replaceBtn.apply {
+            PanelTheme.applyFlatStyle(this)
             text = "替换全文"
-            isAllCaps = false
-            textSize = 12.5f
+            textSize = 12f
+            maxLines = 1
             setTextColor(0xFFFFFFFF.toInt())
             background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 9f, d)
-            layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
+            layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1.45f)
             setOnClickListener {
                 controller.applyReplace()
                 render()
@@ -644,44 +734,75 @@ class RewritePanelView(
         pillsRow.removeAllViews()
         RewriteStyle.entries.forEach { st ->
             val active = st == state.style
-            pillsRow.addView(Button(context).apply {
-                text = st.label
-                isAllCaps = false
-                textSize = 12f
-                setTextColor(if (active) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens))
-                background = PanelTheme.roundedBg(
-                    if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
-                    999f,
-                    d,
-                )
-                setPadding(PanelTheme.dp(10, d), PanelTheme.dp(4, d), PanelTheme.dp(10, d), PanelTheme.dp(4, d))
+            pillsRow.addView(PanelTheme.flatButton(
+                context = context,
+                label = st.label,
+                textColor = if (active) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens),
+                bgColor = if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
+                radiusDp = 999f,
+                density = d,
+                textSizeSp = 12f,
+                padHDp = 10,
+                padVDp = 2,
+            ) {
+                controller.selectStyle(st)
+                render()
+            }.apply {
                 layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
                     marginEnd = PanelTheme.dp(5, d)
-                }
-                setOnClickListener {
-                    controller.selectStyle(st)
-                    render()
                 }
             })
         }
 
+        val err = state.errorMessage
+        val isUnconfigured = err != null && err.contains("UNCONFIGURED", ignoreCase = true)
         when {
-            state.errorMessage != null -> {
+            err != null -> {
                 outputText.typeface = Typeface.DEFAULT
-                outputText.text = state.errorMessage
+                outputText.text = if (isUnconfigured) {
+                    "尚未配置 AI 推理模型（BYOK），请前往设置配置后重试。"
+                } else {
+                    err
+                }
+                if (isUnconfigured && onOpenByokSettings != null) {
+                    actionCtaBtn.visibility = View.VISIBLE
+                    actionCtaBtn.text = "前往配置 BYOK 网关 ›"
+                    actionCtaBtn.setOnClickListener { onOpenByokSettings.invoke() }
+                } else {
+                    actionCtaBtn.visibility = View.GONE
+                }
+            }
+
+            state.rawText.isBlank() && !state.isStreaming && state.restoredOutput.isEmpty() -> {
+                outputText.typeface = Typeface.DEFAULT
+                outputText.text = "当前输入框为空，请先输入/选中文本，或点击下方导入剪贴板文本"
+                if (onReadClipboardText != null) {
+                    actionCtaBtn.visibility = View.VISIBLE
+                    actionCtaBtn.text = "改写剪贴板文本"
+                    actionCtaBtn.setOnClickListener {
+                        val clip = onReadClipboardText.invoke().orEmpty()
+                        controller.rewriteExternalText(clip)
+                        render()
+                    }
+                } else {
+                    actionCtaBtn.visibility = View.GONE
+                }
             }
 
             state.showSanitizedPreview -> {
+                actionCtaBtn.visibility = View.GONE
                 outputText.typeface = Typeface.MONOSPACE
                 outputText.text = "【脱敏请求预览】\n${state.sanitizedPreview}"
             }
 
             state.showDiff -> {
+                actionCtaBtn.visibility = View.GONE
                 outputText.typeface = Typeface.DEFAULT
                 outputText.text = "原文：${state.rawText}\n\n改写：${state.restoredOutput}"
             }
 
             else -> {
+                actionCtaBtn.visibility = View.GONE
                 outputText.typeface = Typeface.DEFAULT
                 outputText.text = state.restoredOutput.ifEmpty { if (state.isStreaming) "正在改写..." else "" }
             }
@@ -711,19 +832,20 @@ class RewritePanelView(
     }
 
     private fun makeBtn(label: String, primary: Boolean, d: Float, onClick: () -> Unit): Button =
-        Button(context).apply {
-            text = label
-            isAllCaps = false
-            textSize = 12f
-            setTextColor(if (primary) 0xFFFFFFFF.toInt() else PanelTheme.text(tokens))
-            background = PanelTheme.roundedBg(
-                if (primary) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
-                9f,
-                d,
-            )
+        PanelTheme.flatButton(
+            context = context,
+            label = label,
+            textColor = if (primary) 0xFFFFFFFF.toInt() else PanelTheme.text(tokens),
+            bgColor = if (primary) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
+            radiusDp = 9f,
+            density = d,
+            textSizeSp = 12f,
+            strokeColor = if (primary) null else PanelTheme.border(tokens),
+            strokeWidthDp = 0.75f,
+            onClick = onClick,
+        ).apply {
             layoutParams = LayoutParams(0, PanelTheme.dp(32, d), 1f).apply {
                 marginEnd = PanelTheme.dp(5, d)
             }
-            setOnClickListener { onClick() }
         }
 }

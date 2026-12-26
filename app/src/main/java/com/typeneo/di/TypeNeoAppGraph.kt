@@ -29,6 +29,7 @@ import com.typeneo.contracts.BackupResult
 import com.typeneo.contracts.ClipboardStorePort
 import com.typeneo.contracts.PhraseStorePort
 import com.typeneo.contracts.PrefStorePort
+import com.typeneo.contracts.RouteBinding
 import com.typeneo.contracts.TypeNeoPrefs
 import com.typeneo.contracts.worker.IAiWorkerService
 import com.typeneo.dict.HanziXiaoheEncoder
@@ -220,6 +221,7 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         },
         legacyRevocationStore = revocationStore,
         stateStore = byokStateStore,
+        defaultAsrBinding = RouteBinding.SystemNativeAsr,
     )
 
     val privacySanitizer: PrivacySanitizer = PrivacySanitizer()
@@ -281,6 +283,47 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         InMemoryPersonalDictRepository()
     }
 
+    @Volatile
+    private var recordingIndicatorCallback: ((Boolean) -> Unit)? = null
+
+    val meetingRecorderController: com.typeneo.ime.meeting.MeetingRecorderController by lazy {
+        com.typeneo.ime.meeting.MeetingRecorderController(
+            context = appCtx,
+            byokGateway = byokGateway,
+            asrTransport = asrTransport,
+            aiTextClient = aiTextClient,
+            onRecordingStateChanged = { active ->
+                recordingIndicatorCallback?.invoke(active)
+                meetingFloatController.setRecordingState(active)
+            },
+        )
+    }
+
+    val meetingOverlayPanel: com.typeneo.ime.meeting.MeetingOverlayPanel by lazy {
+        com.typeneo.ime.meeting.MeetingOverlayPanel(
+            context = appCtx,
+            controller = meetingRecorderController,
+            onMinimize = { syncMeetingFloatCapsule(suppressForSensitiveInput = false) },
+        )
+    }
+
+    val meetingFloatController: com.typeneo.ime.capsule.FloatCapsuleController by lazy {
+        com.typeneo.ime.capsule.FloatCapsuleController(
+            prefStore = prefStore,
+            permissionProxy = com.typeneo.ime.host.PermissionProxyActivity.AndroidPermissionProxy(appCtx),
+            overlayHost = com.typeneo.ime.capsule.AndroidFloatOverlayHost(appCtx),
+            onCapsuleClick = { meetingOverlayPanel.toggle() },
+        )
+    }
+
+    fun syncMeetingFloatCapsule(suppressForSensitiveInput: Boolean = false) {
+        meetingFloatController.sync(suppressForSensitiveInput = suppressForSensitiveInput)
+    }
+
+    fun setMeetingRecordingIndicatorCallback(cb: ((Boolean) -> Unit)?) {
+        recordingIndicatorCallback = cb
+    }
+
     init {
         runCatching { backupCoordinator.reconcileOnStartup() }
             .onFailure { t -> Log.w("TypeNeo", "Startup restore reconciliation failed", t) }
@@ -322,41 +365,46 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         }
 
         return@synchronized runCatching {
-            val manifestFile = ensureBundledP35RerankExtracted()
+            val manifestFile = ensureBundledRerankExtracted()
+                ?: File(modelsDir, "rerank_v4_2m/rerank_manifest.json").takeIf { it.isFile }
+                ?: File(modelsDir, "rerank_v3_b2/rerank_manifest.json").takeIf { it.isFile }
                 ?: File(modelsDir, "rerank_v2_fusion/rerank_manifest.json").takeIf { it.isFile }
             if (manifestFile == null) {
                 neuralRerankLoaded = false
-                Log.w("TypeNeo", "P3.5 neural rerank pack not found; staying on pure L1 first-pass")
+                Log.w("TypeNeo", "Neural rerank pack not found; staying on pure L1 first-pass")
                 return@runCatching false
             }
             val t0 = System.nanoTime()
             core.loadRerankModel(manifestFile.absolutePath)
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
             neuralRerankLoaded = true
+            val tag = when (manifestFile.parentFile?.name) {
+                "rerank_v4_2m" -> "v4_2m"
+                "rerank_v3_b2" -> "v3_b2"
+                else -> "legacy"
+            }
             Log.i(
                 "TypeNeo",
-                "Loaded P3.5 neural rerank model from ${manifestFile.absolutePath} in ${"%.2f".format(elapsedMs)}ms",
+                "Loaded neural rerank model ($tag) from ${manifestFile.absolutePath} in ${"%.2f".format(elapsedMs)}ms",
             )
             true
         }.onFailure { t ->
             neuralRerankLoaded = false
-            Log.w("TypeNeo", "Failed to load P3.5 neural rerank model; falling back to L1", t)
+            Log.w("TypeNeo", "Failed to load neural rerank model; falling back to L1", t)
         }.getOrDefault(false)
     }
 
-    private fun ensureBundledP35RerankExtracted(): File? {
+    private fun ensureBundledRerankExtracted(): File? {
         val bundledFiles = listOf(
-            "rerank_v2_500k/rerank_fp16.onnx",
-            "rerank_v2_500k/char_vocab.json",
-            "rerank_v2_fusion/rerank_manifest.json",
-            "rerank_v2_fusion/fusion_head_unified_pmi_mlp.onnx",
-            "rerank_v2_fusion/fusion_head_unified_pmi_linear.json",
+            "rerank_v4_2m/rerank_int8.onnx",
+            "rerank_v4_2m/char_vocab.json",
+            "rerank_v4_2m/rerank_manifest.json",
         )
         val manifestBytes = runCatching {
-            appCtx.assets.open("models/rerank_v2_fusion/rerank_manifest.json").use { it.readBytes() }
+            appCtx.assets.open("models/rerank_v4_2m/rerank_manifest.json").use { it.readBytes() }
         }.getOrNull() ?: return null
 
-        val stampFile = File(modelsDir, ".p35_manifest_stamp")
+        val stampFile = File(modelsDir, ".v4_2m_manifest_stamp")
         val stamp = manifestBytes.contentHashCode().toString() + ":" + manifestBytes.size
         val upToDate = stampFile.isFile &&
             runCatching { stampFile.readText(Charsets.UTF_8) }.getOrNull() == stamp &&
@@ -385,8 +433,14 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
                 check(tmpFile.renameTo(outFile)) { "Failed to rename $tmpFile -> $outFile" }
             }
             stampFile.writeText(stamp, Charsets.UTF_8)
+            // Remove stale v3/v2 extracted directories so device storage stays lean.
+            runCatching { File(modelsDir, "rerank_v3_b2").deleteRecursively() }
+            runCatching { File(modelsDir, "rerank_v2_500k").deleteRecursively() }
+            runCatching { File(modelsDir, "rerank_v2_fusion").deleteRecursively() }
+            runCatching { File(modelsDir, ".v3_b2_manifest_stamp").delete() }
+            runCatching { File(modelsDir, ".p35_manifest_stamp").delete() }
         }
-        return File(modelsDir, "rerank_v2_fusion/rerank_manifest.json")
+        return File(modelsDir, "rerank_v4_2m/rerank_manifest.json")
     }
 
     /**

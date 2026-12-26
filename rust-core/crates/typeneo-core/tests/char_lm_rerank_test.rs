@@ -1368,3 +1368,153 @@ print(json.dumps({"ids": ids, "mask": mask, "f_iso": f_iso.tolist(), "f_ctx": f_
 
     let _ = std::fs::remove_dir_all(tmp_dir);
 }
+
+#[test]
+fn p4_v3_b2_load_parity_and_skip_iso_short() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../assets-prebuilt/rerank_v3_b2");
+    let manifest_path = base.join("rerank_manifest.json");
+    let int8_path = base.join("rerank_int8.onnx");
+    let fp32_path = base.join("rerank_fp32.onnx");
+    let vocab_path = base.join("char_vocab.json");
+    let ref_path = base.join("float_reference.json");
+    if !manifest_path.is_file() || !int8_path.is_file() || !vocab_path.is_file() {
+        eprintln!("SKIP: rerank_v3_b2 assets absent at {}", base.display());
+        return;
+    }
+
+    // 1. Load untouched Window-2 manifest (primary file is SHA-verified rerank_int8.onnx)
+    let mut sched = RerankScheduler::new();
+    let t_load = Instant::now();
+    sched
+        .load_from_manifest_path(&manifest_path)
+        .expect("rerank_v3_b2 manifest must load rerank_int8.onnx cleanly");
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    assert!(sched.is_loaded());
+    println!("V3_B2_MANIFEST_LOAD_OK (int8): {load_ms:.2}ms");
+
+    // 2. Numeric parity against float_reference.json for BOTH int8 (bundled) and fp32 (exact ref)
+    if ref_path.is_file() {
+        let ref_data: FloatRefFile =
+            serde_json::from_str(&std::fs::read_to_string(&ref_path).unwrap()).unwrap();
+        let int8_backend = CharLmOnnxBackend::from_files(&int8_path, None, &vocab_path, None, Some(64))
+            .expect("direct int8 load");
+        let mut int8_max_err = 0.0f64;
+        let mut checked = 0usize;
+        for case in ref_data.cases.iter().take(12) {
+            let prev = if case.context_prev.is_empty() {
+                None
+            } else {
+                Some(case.context_prev.as_str())
+            };
+            for c in case.candidates.iter().filter(|x| x.in_rerank_pool) {
+                let Some(expected) = c.neural_ln else { continue };
+                let err = (int8_backend.score_text(&c.text, prev).unwrap() - expected).abs();
+                if err > int8_max_err { int8_max_err = err; }
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+        assert!(
+            int8_max_err < 0.15,
+            "v3_b2 int8 tract-onnx vs float_reference max_err={int8_max_err}"
+        );
+        println!("V3_B2_INT8_PARITY_OK: checked={checked} max_err={int8_max_err:.6}");
+
+        if fp32_path.is_file() {
+            let fp32_backend = CharLmOnnxBackend::from_files(&fp32_path, None, &vocab_path, None, Some(64))
+                .expect("direct fp32 load");
+            let mut fp32_max_err = 0.0f64;
+            for case in ref_data.cases.iter().take(6) {
+                let prev = if case.context_prev.is_empty() {
+                    None
+                } else {
+                    Some(case.context_prev.as_str())
+                };
+                for c in case.candidates.iter().filter(|x| x.in_rerank_pool) {
+                    let Some(expected) = c.neural_ln else { continue };
+                    let err = (fp32_backend.score_text(&c.text, prev).unwrap() - expected).abs();
+                    if err > fp32_max_err { fp32_max_err = err; }
+                }
+            }
+            assert!(
+                fp32_max_err < 1e-4,
+                "v3_b2 fp32 tract-onnx vs float_reference max_err={fp32_max_err}"
+            );
+            println!("V3_B2_FP32_PARITY_OK: max_err={fp32_max_err:.6}");
+        }
+    }
+
+    // 3. Verify skip_iso_short gate enabled by score_mode == "mean_calibrated"
+    // Use generous latency_guard_ms in a temp manifest copy so unoptimized debug test never trips 50ms guard.
+    let tmp_dir = unique_temp_dir("v3b2_gate");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mut mj: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    mj["file"] = serde_json::json!(int8_path.to_string_lossy().to_string());
+    mj["tokenizer"]["file"] = serde_json::json!(vocab_path.to_string_lossy().to_string());
+    mj["latency_guard_ms"] = serde_json::json!(5000.0);
+    let gate_manifest = tmp_dir.join("rerank_manifest.json");
+    std::fs::write(&gate_manifest, mj.to_string()).unwrap();
+
+    let mut gate_sched = RerankScheduler::new();
+    gate_sched
+        .load_from_manifest_path(&gate_manifest)
+        .expect("gate manifest load");
+
+    let mk_batch = |rev: u64, top1: &str, top2: &str| CandidateBatch {
+        target: InputTarget::HostEditor,
+        session_id: 1,
+        input_rev: rev,
+        batch_id: rev,
+        is_reranked: false,
+        default_candidate_id: Some(1),
+        items: vec![make_cand(1, top1, -1.0, true, false), make_cand(2, top2, -1.2, true, false)],
+        active_display_path: vec!["ce".into(), "ui".into()],
+        has_odd_tail_key: false,
+        odd_tail_display: None,
+    };
+
+    // (a) No prev_word + short Top-1 (2 chars) => skipped (None)
+    gate_sched.submit(RerankRequest {
+        target: InputTarget::HostEditor,
+        session_id: 1,
+        input_rev: 1,
+        prev_word: None,
+        first_pass_batch: mk_batch(1, "测试", "册是"),
+        first_pass_breakdowns: Default::default(),
+    });
+    assert!(
+        gate_sched.execute_next(InputTarget::HostEditor, 2, None).is_none(),
+        "isolated short word must be skipped by skip_iso_short"
+    );
+
+    // (b) With prev_word + short Top-1 (2 chars) => reranked!
+    gate_sched.submit(RerankRequest {
+        target: InputTarget::HostEditor,
+        session_id: 1,
+        input_rev: 2,
+        prev_word: Some("今天".into()),
+        first_pass_batch: mk_batch(2, "测试", "册是"),
+        first_pass_breakdowns: Default::default(),
+    });
+    let r_ctx = gate_sched
+        .execute_next(InputTarget::HostEditor, 3, None)
+        .expect("contextual short word must run rerank");
+    assert!(r_ctx.is_reranked);
+
+    // (c) No prev_word + long Top-1 (3 chars) => reranked!
+    gate_sched.submit(RerankRequest {
+        target: InputTarget::HostEditor,
+        session_id: 1,
+        input_rev: 3,
+        prev_word: None,
+        first_pass_batch: mk_batch(3, "计算机", "计算及"),
+        first_pass_breakdowns: Default::default(),
+    });
+    let r_long = gate_sched
+        .execute_next(InputTarget::HostEditor, 4, None)
+        .expect("isolated 3-char word must run rerank");
+    assert!(r_long.is_reranked);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

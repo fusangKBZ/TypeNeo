@@ -1,12 +1,21 @@
 package com.typeneo.ime.panels
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.RippleDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -141,22 +150,26 @@ class InMemoryAskBuffer : AskBufferPort {
             var pos = if (delta < 0) minOf(selStart, selEnd) else maxOf(selStart, selEnd)
             pos = pos.coerceIn(0, buffer.length)
             repeat(steps) {
-                pos = if (delta < 0) {
+                val next = if (delta < 0) {
                     GraphemeStepper.previousBoundary(buffer, pos)
                 } else {
                     GraphemeStepper.nextBoundary(buffer, pos)
                 }
+                if (next == pos) return@repeat
+                pos = next
             }
             selStart = pos
             selEnd = pos
         } else {
             var endPos = selEnd.coerceIn(0, buffer.length)
             repeat(steps) {
-                endPos = if (delta < 0) {
+                val next = if (delta < 0) {
                     GraphemeStepper.previousBoundary(buffer, endPos)
                 } else {
                     GraphemeStepper.nextBoundary(buffer, endPos)
                 }
+                if (next == endPos) return@repeat
+                endPos = next
             }
             selEnd = endPos
         }
@@ -251,11 +264,16 @@ class AskAiPanelController(
     private val txnIdGenerator: () -> Long = defaultTxnSeq::incrementAndGet,
     private val onStateChanged: (AskUiState) -> Unit = {},
 ) {
+    private val stateLock = Any()
     private val conversationSeq = AtomicLong(1L)
+    @Volatile
     private var activeHostSessionId: Long = 0L
+    private var lastAutoAskedHostText: String? = null
+    @Volatile
     private var activeAiTxnId: Long = -1L
     private val mutableTurns = mutableListOf<AskTurn>()
 
+    @Volatile
     var uiState: AskUiState = AskUiState(conversationId = conversationSeq.get())
         private set
 
@@ -304,15 +322,16 @@ class AskAiPanelController(
 
         if (initialPrompt != null && initialPrompt.isNotBlank()) {
             sendPrompt(initialPrompt, sourceLabel ?: "外部传入")
-        } else if (!policy.askDefaultEmptyPrompt && mutableTurns.isEmpty()) {
-            // Only auto-attach host context when policy does NOT require an empty prompt.
+        } else if (!wasOpenBefore && !policy.askDefaultEmptyPrompt) {
+            // Auto-submit host input text whenever non-empty and new/changed vs last auto-asked text.
             val scope = contextProvider.readForAsk(InputTarget.HOST_EDITOR, policy)
             val autoText = when (scope) {
                 is ScopedRead.FullText -> scope.text.trim()
                 is ScopedRead.PartialSnippet -> scope.selectedText.trim()
                 is ScopedRead.Unreadable -> ""
             }
-            if (autoText.isNotEmpty()) {
+            if (autoText.isNotEmpty() && (mutableTurns.isEmpty() || autoText != lastAutoAskedHostText)) {
+                lastAutoAskedHostText = autoText
                 sendPrompt(autoText, sourceLabel ?: "来自输入框")
             }
         }
@@ -320,23 +339,19 @@ class AskAiPanelController(
     }
 
     fun setExpanded(expanded: Boolean) {
-        subPanelHost.setAskPanelExpanded(expanded)
-        var docked = uiState.isKeyboardDocked
-        if (!expanded && docked) {
-            docked = false
+        val wasDocked = uiState.isKeyboardDocked
+        val nextDocked = if (!expanded) false else wasDocked
+        updateState { it.copy(isExpanded = expanded, isKeyboardDocked = nextDocked) }
+        if (wasDocked && !nextDocked) {
             subPanelHost.setAskKeyboardDocked(false)
             onTargetChanged(InputTarget.HOST_EDITOR)
         }
-        updateState { it.copy(isExpanded = expanded, isKeyboardDocked = docked) }
+        subPanelHost.setAskPanelExpanded(expanded)
     }
 
     fun setKeyboardDocked(docked: Boolean) {
         if (docked) {
-            onTargetChanged(InputTarget.ASK_PANEL)
-            subPanelHost.setAskPanelExpanded(true)
-            subPanelHost.setAskKeyboardDocked(true)
             val count = uiState.recomputeRequestCount + 1
-            onBatchRecomputeRequested(InputTarget.ASK_PANEL, uiState.conversationId)
             updateState {
                 it.copy(
                     isExpanded = true,
@@ -347,10 +362,14 @@ class AskAiPanelController(
                     draftComposing = askBuffer.composingRange(),
                 )
             }
+            onTargetChanged(InputTarget.ASK_PANEL)
+            subPanelHost.setAskPanelExpanded(true)
+            subPanelHost.setAskKeyboardDocked(true)
+            onBatchRecomputeRequested(InputTarget.ASK_PANEL, uiState.conversationId)
         } else {
+            updateState { it.copy(isKeyboardDocked = false) }
             onTargetChanged(InputTarget.HOST_EDITOR)
             subPanelHost.setAskKeyboardDocked(false)
-            updateState { it.copy(isKeyboardDocked = false) }
         }
     }
 
@@ -370,7 +389,10 @@ class AskAiPanelController(
         if (uiState.isIncognitoSingleTurn) {
             cancelActiveStream()
             val freshConvId = conversationSeq.incrementAndGet()
-            mutableTurns.clear()
+            synchronized(stateLock) {
+                mutableTurns.clear()
+                lastAutoAskedHostText = null
+            }
             askBuffer.clear()
             updateState {
                 it.copy(
@@ -385,12 +407,13 @@ class AskAiPanelController(
                 )
             }
         } else {
+            val snapshot = synchronized(stateLock) { mutableTurns.toList() }
             updateState {
                 it.copy(
                     isOpen = false,
                     isExpanded = false,
                     isKeyboardDocked = false,
-                    turns = mutableTurns.toList(),
+                    turns = snapshot,
                 )
             }
         }
@@ -404,7 +427,10 @@ class AskAiPanelController(
     fun startNewChat() {
         cancelActiveStream()
         val freshConvId = conversationSeq.incrementAndGet()
-        mutableTurns.clear()
+        synchronized(stateLock) {
+            mutableTurns.clear()
+            lastAutoAskedHostText = null
+        }
         askBuffer.clear()
         val count = if (uiState.isKeyboardDocked) {
             onBatchRecomputeRequested(InputTarget.ASK_PANEL, freshConvId)
@@ -527,33 +553,45 @@ class AskAiPanelController(
             txn = txn,
             historyPairs = historyPairs,
             onDelta = { id, chunk ->
-                if (!isCallbackCurrent(id, myConvId, mySessionId)) return@streamAsk
-                sb.append(chunk)
-                val san = sb.toString()
-                mutableTurns[turnIndex] = mutableTurns[turnIndex].copy(
-                    answerSanitized = san,
-                    answerRestored = sanitizer.restore(san, redactions),
-                    isStreaming = true,
-                )
-                updateState { it.copy(turns = mutableTurns.toList()) }
+                val snapshot = synchronized(stateLock) {
+                    if (!isCallbackCurrent(id, myConvId, mySessionId)) return@streamAsk
+                    if (turnIndex !in mutableTurns.indices) return@streamAsk
+                    sb.append(chunk)
+                    val san = sb.toString()
+                    mutableTurns[turnIndex] = mutableTurns[turnIndex].copy(
+                        answerSanitized = san,
+                        answerRestored = sanitizer.restore(san, redactions),
+                        isStreaming = true,
+                    )
+                    mutableTurns.toList()
+                }
+                updateState { it.copy(turns = snapshot) }
             },
             onComplete = { id, fullSanitized ->
-                if (!isCallbackCurrent(id, myConvId, mySessionId)) return@streamAsk
-                val san = if (fullSanitized.isNotEmpty()) fullSanitized else sb.toString()
-                mutableTurns[turnIndex] = mutableTurns[turnIndex].copy(
-                    answerSanitized = san,
-                    answerRestored = sanitizer.restore(san, redactions),
-                    isStreaming = false,
-                )
-                updateState { it.copy(turns = mutableTurns.toList()) }
+                val snapshot = synchronized(stateLock) {
+                    if (!isCallbackCurrent(id, myConvId, mySessionId)) return@streamAsk
+                    if (turnIndex !in mutableTurns.indices) return@streamAsk
+                    val san = if (fullSanitized.isNotEmpty()) fullSanitized else sb.toString()
+                    mutableTurns[turnIndex] = mutableTurns[turnIndex].copy(
+                        answerSanitized = san,
+                        answerRestored = sanitizer.restore(san, redactions),
+                        isStreaming = false,
+                    )
+                    mutableTurns.toList()
+                }
+                updateState { it.copy(turns = snapshot) }
             },
             onError = { id, errorKind: ProbeErrorKind, msg ->
-                if (!isCallbackCurrent(id, myConvId, mySessionId)) return@streamAsk
-                mutableTurns[turnIndex] = mutableTurns[turnIndex].copy(
-                    isStreaming = false,
-                    errorMessage = "$errorKind: $msg",
-                )
-                updateState { it.copy(turns = mutableTurns.toList()) }
+                val snapshot = synchronized(stateLock) {
+                    if (!isCallbackCurrent(id, myConvId, mySessionId)) return@streamAsk
+                    if (turnIndex !in mutableTurns.indices) return@streamAsk
+                    mutableTurns[turnIndex] = mutableTurns[turnIndex].copy(
+                        isStreaming = false,
+                        errorMessage = "$errorKind: $msg",
+                    )
+                    mutableTurns.toList()
+                }
+                updateState { it.copy(turns = snapshot) }
             },
         )
         return true
@@ -612,7 +650,10 @@ class AskAiPanelController(
         cancelActiveStream()
         activeHostSessionId = newHostSessionId
         val freshConvId = conversationSeq.incrementAndGet()
-        mutableTurns.clear()
+        synchronized(stateLock) {
+            mutableTurns.clear()
+            lastAutoAskedHostText = null
+        }
         askBuffer.clear()
         updateState {
             it.copy(
@@ -741,12 +782,21 @@ class AskAiPanelView(
     context: Context,
     private val controller: AskAiPanelController,
     private val tokens: ThemeTokens,
+    private val byokConfiguredProvider: (() -> Boolean)? = null,
+    private val onOpenByokSettings: (() -> Unit)? = null,
+    private val onVoiceClick: (() -> Unit)? = null,
 ) : LinearLayout(context) {
 
+    private val streamScroll = ScrollView(context)
     private val streamContainer = LinearLayout(context).apply { orientation = VERTICAL }
     private val promptCanvas = AskPromptCanvasView(context, controller.askBuffer, tokens)
-    private val dockBtn = Button(context)
-    private val newChatBtn = Button(context)
+    private val density = resources.displayMetrics.density
+    private val dockIcon = AskDockIconDrawable(AskDockIconKind.KEYBOARD, PanelTheme.sub(tokens), density)
+    private val voiceIcon = AskDockIconDrawable(AskDockIconKind.MIC, PanelTheme.sub(tokens), density)
+    private val sendIcon = AskDockIconDrawable(AskDockIconKind.SEND_UP, 0xFFFFFFFF.toInt(), density)
+    private val dockBtn = ImageView(context)
+    private val voiceBtn = ImageView(context)
+    private val newChatBtn: Button? = null
 
     init {
         val d = resources.displayMetrics.density
@@ -758,7 +808,7 @@ class AskAiPanelView(
         val headerRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(26, d))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(24, d))
         }
         val grab = View(context).apply {
             background = PanelTheme.roundedBg(PanelTheme.sub(tokens), 999f, d)
@@ -774,26 +824,18 @@ class AskAiPanelView(
             }
             addView(grab)
         }
-        newChatBtn.apply {
-            text = "新对话"
-            isAllCaps = false
-            textSize = 11f
-            setTextColor(PanelTheme.accent(tokens))
-            background = PanelTheme.roundedBg(PanelTheme.accentSoft(tokens), 999f, d)
-            setPadding(PanelTheme.dp(8, d), 0, PanelTheme.dp(8, d), 0)
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(22, d))
-            setOnClickListener {
-                controller.startNewChat()
-                render()
-            }
-        }
         headerRow.addView(grabWrap)
-        headerRow.addView(newChatBtn)
         addView(headerRow)
 
-        val streamScroll = ScrollView(context).apply {
+        streamScroll.apply {
             isVerticalScrollBarEnabled = false
-            background = PanelTheme.roundedBg(PanelTheme.surface(tokens), 12f, d)
+            background = PanelTheme.roundedBg(
+                PanelTheme.surface(tokens),
+                12f,
+                d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.6f,
+            )
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
                 bottomMargin = PanelTheme.dp(6, d)
             }
@@ -806,34 +848,82 @@ class AskAiPanelView(
         val dockBar = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = PanelTheme.roundedBg(PanelTheme.surface(tokens), 999f, d)
-            setPadding(PanelTheme.dp(6, d), PanelTheme.dp(4, d), PanelTheme.dp(6, d), PanelTheme.dp(4, d))
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(36, d))
+            background = PanelTheme.roundedBg(
+                PanelTheme.surface(tokens),
+                999f,
+                d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.75f,
+            )
+            setPadding(PanelTheme.dp(4, d), PanelTheme.dp(4, d), PanelTheme.dp(4, d), PanelTheme.dp(4, d))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(40, d))
         }
+        val iconPad = PanelTheme.dp(6, d)
+        val iconRippleColor = if (tokens.isDark) 0x33FFFFFF else 0x1F000000
         dockBtn.apply {
-            text = "⌨"
-            isAllCaps = false
-            textSize = 14f
-            setTextColor(PanelTheme.sub(tokens))
-            setBackgroundColor(0x00000000)
-            layoutParams = LayoutParams(PanelTheme.dp(32, d), PanelTheme.dp(28, d))
+            setImageDrawable(dockIcon)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(iconPad, iconPad, iconPad, iconPad)
+            background = RippleDrawable(
+                ColorStateList.valueOf(iconRippleColor),
+                null,
+                PanelTheme.roundedBg(0xFFFFFFFF.toInt(), 999f, d),
+            )
+            isClickable = true
+            isFocusable = true
+            contentDescription = "停靠键盘"
+            layoutParams = LayoutParams(PanelTheme.dp(32, d), PanelTheme.dp(32, d))
             setOnClickListener {
                 controller.setKeyboardDocked(!controller.uiState.isKeyboardDocked)
                 render()
             }
         }
-        promptCanvas.layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-            marginStart = PanelTheme.dp(4, d)
-            marginEnd = PanelTheme.dp(4, d)
+        promptCanvas.apply {
+            layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+                marginStart = PanelTheme.dp(4, d)
+                marginEnd = PanelTheme.dp(4, d)
+            }
+            isClickable = true
+            setOnClickListener {
+                if (!controller.uiState.isKeyboardDocked) {
+                    controller.setKeyboardDocked(true)
+                    render()
+                }
+            }
         }
-        val sendBtn = Button(context).apply {
-            text = "发送"
-            isAllCaps = false
-            textSize = 11.5f
-            setTextColor(0xFFFFFFFF.toInt())
-            background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 999f, d)
-            setPadding(PanelTheme.dp(10, d), 0, PanelTheme.dp(10, d), 0)
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d))
+        voiceBtn.apply {
+            setImageDrawable(voiceIcon)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(iconPad, iconPad, iconPad, iconPad)
+            background = RippleDrawable(
+                ColorStateList.valueOf(iconRippleColor),
+                null,
+                PanelTheme.roundedBg(0xFFFFFFFF.toInt(), 999f, d),
+            )
+            isClickable = true
+            isFocusable = true
+            contentDescription = "语音输入"
+            layoutParams = LayoutParams(PanelTheme.dp(32, d), PanelTheme.dp(32, d)).apply {
+                marginEnd = PanelTheme.dp(4, d)
+            }
+            setOnClickListener {
+                onVoiceClick?.invoke()
+            }
+        }
+        val sendPad = PanelTheme.dp(7, d)
+        val sendBtn = ImageView(context).apply {
+            setImageDrawable(sendIcon)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(sendPad, sendPad, sendPad, sendPad)
+            background = RippleDrawable(
+                ColorStateList.valueOf(0x40FFFFFF),
+                PanelTheme.roundedBg(PanelTheme.accent(tokens), 999f, d),
+                PanelTheme.roundedBg(0xFFFFFFFF.toInt(), 999f, d),
+            )
+            isClickable = true
+            isFocusable = true
+            contentDescription = "发送"
+            layoutParams = LayoutParams(PanelTheme.dp(32, d), PanelTheme.dp(32, d))
             setOnClickListener {
                 controller.sendPrompt()
                 render()
@@ -841,6 +931,9 @@ class AskAiPanelView(
         }
         dockBar.addView(dockBtn)
         dockBar.addView(promptCanvas)
+        if (onVoiceClick != null) {
+            dockBar.addView(voiceBtn)
+        }
         dockBar.addView(sendBtn)
         addView(dockBar)
 
@@ -849,34 +942,91 @@ class AskAiPanelView(
 
     fun render(state: AskUiState = controller.uiState) {
         val d = resources.displayMetrics.density
-        dockBtn.setTextColor(if (state.isKeyboardDocked) PanelTheme.accent(tokens) else PanelTheme.sub(tokens))
+        dockIcon.iconColor = if (state.isKeyboardDocked) PanelTheme.accent(tokens) else PanelTheme.sub(tokens)
+        dockBtn.contentDescription = if (state.isKeyboardDocked) "收起停靠键盘" else "停靠键盘"
+        voiceBtn.isEnabled = state.voiceEnabled
+        voiceBtn.alpha = if (state.voiceEnabled) 1f else 0.35f
+        val docked = state.isKeyboardDocked
+        val streamPadH = PanelTheme.dp(10, d)
+        val streamPadV = PanelTheme.dp(if (docked) 7 else 10, d)
+        streamContainer.setPadding(streamPadH, streamPadV, streamPadH, streamPadV)
         streamContainer.removeAllViews()
+
+        val hasUnconfiguredError = state.turns.any {
+            it.errorMessage?.contains("UNCONFIGURED", ignoreCase = true) == true
+        }
+        val byokMissing = byokConfiguredProvider?.invoke() == false
+
+        if ((byokMissing || hasUnconfiguredError) && onOpenByokSettings != null) {
+            val card = LinearLayout(context).apply {
+                orientation = VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                background = PanelTheme.roundedBg(PanelTheme.accentSoft(tokens), 10f, d)
+                setPadding(
+                    PanelTheme.dp(12, d),
+                    PanelTheme.dp(if (docked) 7 else 10, d),
+                    PanelTheme.dp(12, d),
+                    PanelTheme.dp(if (docked) 7 else 10, d),
+                )
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = PanelTheme.dp(if (docked) 6 else 8, d)
+                }
+            }
+            card.addView(TextView(context).apply {
+                text = "尚未配置 AI 推理模型"
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                setTextColor(PanelTheme.text(tokens))
+            })
+            card.addView(PanelTheme.flatButton(
+                context = context,
+                label = "前往配置 BYOK 网关 ›",
+                textColor = 0xFFFFFFFF.toInt(),
+                bgColor = PanelTheme.accent(tokens),
+                radiusDp = 999f,
+                density = d,
+                textSizeSp = 11.5f,
+                padHDp = 12,
+                padVDp = 4,
+            ) { onOpenByokSettings.invoke() }.apply {
+                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(if (docked) 26 else 28, d)).apply {
+                    topMargin = PanelTheme.dp(if (docked) 5 else 6, d)
+                }
+            })
+            streamContainer.addView(card)
+        }
 
         if (state.turns.isEmpty()) {
             streamContainer.addView(TextView(context).apply {
-                text = if (state.isEmailOrUriEmptyDefault) {
-                    "当前为邮箱/网址框，默认打开空追问框（不自动附带宿主文本）"
-                } else {
-                    "点击左下角 ⌨ 可停靠完整 14/26 键连续追问"
+                text = when {
+                    state.isEmailOrUriEmptyDefault ->
+                        "当前为邮箱/网址框，默认打开空追问框（不自动附带宿主文本）"
+                    docked ->
+                        "已停靠键盘，直接输入即可连续追问"
+                    else ->
+                        "点击输入框或左下角 ⌨ 可停靠键盘连续追问"
                 }
-                textSize = 12.5f
+                textSize = if (docked) 12f else 12.5f
                 gravity = Gravity.CENTER
                 setTextColor(PanelTheme.sub(tokens))
-                setPadding(0, PanelTheme.dp(16, d), 0, PanelTheme.dp(8, d))
+                setPadding(0, PanelTheme.dp(if (docked) 4 else 12, d), 0, PanelTheme.dp(if (docked) 2 else 8, d))
             })
             if (state.isEmailOrUriEmptyDefault) {
-                streamContainer.addView(Button(context).apply {
-                    text = "+ 主动附带当前宿主文本提问"
-                    isAllCaps = false
-                    textSize = 11.5f
-                    setTextColor(PanelTheme.accent(tokens))
-                    background = PanelTheme.roundedBg(PanelTheme.accentSoft(tokens), 999f, d)
+                streamContainer.addView(PanelTheme.flatButton(
+                    context = context,
+                    label = "+ 主动附带当前宿主文本提问",
+                    textColor = PanelTheme.accent(tokens),
+                    bgColor = PanelTheme.accentSoft(tokens),
+                    radiusDp = 999f,
+                    density = d,
+                    textSizeSp = 11.5f,
+                    padHDp = 12,
+                ) {
+                    controller.attachHostTextAndSend()
+                    render()
+                }.apply {
                     layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
                         gravity = Gravity.CENTER_HORIZONTAL
-                    }
-                    setOnClickListener {
-                        controller.attachHostTextAndSend()
-                        render()
                     }
                 })
             }
@@ -901,38 +1051,166 @@ class AskAiPanelView(
                 textSize = 13f
                 setTextColor(PanelTheme.text(tokens))
             })
-            turnView.addView(TextView(context).apply {
-                text = turn.errorMessage ?: turn.answerRestored.ifEmpty { if (turn.isStreaming) "思考中..." else "" }
-                textSize = 13f
-                setTextColor(PanelTheme.text(tokens))
-            })
-            val links = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = PanelTheme.dp(3, d)
-                }
+            val err = turn.errorMessage
+            val displayAnswer = when {
+                err != null && err.contains("UNCONFIGURED", ignoreCase = true) -> "未配置 AI 推理模型，请先配置 BYOK 网关"
+                err != null -> err
+                else -> turn.answerRestored.ifEmpty { if (turn.isStreaming) "思考中..." else "" }
             }
-            links.addView(Button(context).apply {
-                text = "上屏到宿主"
-                isAllCaps = false
-                textSize = 11.5f
-                setTextColor(PanelTheme.accent(tokens))
-                setBackgroundColor(0x00000000)
-                setPadding(0, 0, PanelTheme.dp(12, d), 0)
-                setOnClickListener { controller.commitTurnToHost(idx) }
+            turnView.addView(TextView(context).apply {
+                text = displayAnswer
+                textSize = 13f
+                setTextColor(if (err != null) 0xFFDC2626.toInt() else PanelTheme.text(tokens))
             })
-            links.addView(Button(context).apply {
-                text = "复制"
-                isAllCaps = false
-                textSize = 11.5f
-                setTextColor(PanelTheme.accent(tokens))
-                setBackgroundColor(0x00000000)
-                setPadding(0, 0, 0, 0)
-                setOnClickListener { controller.copyTurn(idx) }
-            })
-            turnView.addView(links)
+            if (turn.answerRestored.isNotEmpty()) {
+                val links = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = PanelTheme.dp(4, d)
+                    }
+                }
+                links.addView(PanelTheme.flatButton(
+                    context = context,
+                    label = "上屏到宿主",
+                    textColor = PanelTheme.accent(tokens),
+                    bgColor = 0x00000000,
+                    radiusDp = 6f,
+                    density = d,
+                    textSizeSp = 11.5f,
+                    padHDp = 4,
+                ) { controller.commitTurnToHost(idx) }.apply {
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(24, d)).apply {
+                        marginEnd = PanelTheme.dp(10, d)
+                    }
+                })
+                links.addView(PanelTheme.flatButton(
+                    context = context,
+                    label = "复制",
+                    textColor = PanelTheme.accent(tokens),
+                    bgColor = 0x00000000,
+                    radiusDp = 6f,
+                    density = d,
+                    textSizeSp = 11.5f,
+                    padHDp = 4,
+                ) { controller.copyTurn(idx) }.apply {
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(24, d))
+                })
+                turnView.addView(links)
+            }
             streamContainer.addView(turnView)
         }
         promptCanvas.invalidate()
+        streamScroll.post { streamScroll.fullScroll(View.FOCUS_DOWN) }
     }
+}
+
+private enum class AskDockIconKind {
+    KEYBOARD,
+    MIC,
+    SEND_UP,
+}
+
+private class AskDockIconDrawable(
+    private val kind: AskDockIconKind,
+    initialColor: Int,
+    private val density: Float,
+) : Drawable() {
+
+    var iconColor: Int = initialColor
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidateSelf()
+            }
+        }
+
+    private var iconAlpha: Int = 255
+
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = initialColor
+    }
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = initialColor
+    }
+
+    private val path = Path()
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val size = minOf(w, h)
+        val scale = size / 24f
+        val ox = b.left + (w - size) * 0.5f
+        val oy = b.top + (h - size) * 0.5f
+
+        val effectiveAlpha = ((Color.alpha(iconColor) * iconAlpha) / 255).coerceIn(0, 255)
+        strokePaint.color = iconColor
+        strokePaint.alpha = effectiveAlpha
+        fillPaint.color = iconColor
+        fillPaint.alpha = effectiveAlpha
+        strokePaint.strokeWidth = if (kind == AskDockIconKind.SEND_UP) 2.3f else 1.85f
+
+        canvas.save()
+        canvas.translate(ox, oy)
+        canvas.scale(scale, scale)
+
+        when (kind) {
+            AskDockIconKind.KEYBOARD -> {
+                canvas.drawRoundRect(RectF(2.5f, 5.5f, 21.5f, 18.5f), 2.2f, 2.2f, strokePaint)
+                canvas.drawCircle(6.5f, 9.2f, 0.9f, fillPaint)
+                canvas.drawCircle(10.17f, 9.2f, 0.9f, fillPaint)
+                canvas.drawCircle(13.83f, 9.2f, 0.9f, fillPaint)
+                canvas.drawCircle(17.5f, 9.2f, 0.9f, fillPaint)
+                canvas.drawCircle(7.8f, 12.2f, 0.9f, fillPaint)
+                canvas.drawCircle(12.0f, 12.2f, 0.9f, fillPaint)
+                canvas.drawCircle(16.2f, 12.2f, 0.9f, fillPaint)
+                canvas.drawLine(7.5f, 15.3f, 16.5f, 15.3f, strokePaint)
+            }
+
+            AskDockIconKind.MIC -> {
+                canvas.drawRoundRect(RectF(9f, 3f, 15f, 13.5f), 3f, 3f, strokePaint)
+                path.reset()
+                path.arcTo(RectF(6f, 4.5f, 18f, 16.5f), 0f, 180f, true)
+                canvas.drawPath(path, strokePaint)
+                canvas.drawLine(12f, 16.5f, 12f, 20.5f, strokePaint)
+                canvas.drawLine(8.5f, 20.5f, 15.5f, 20.5f, strokePaint)
+            }
+
+            AskDockIconKind.SEND_UP -> {
+                canvas.drawLine(12f, 18.5f, 12f, 5.5f, strokePaint)
+                path.reset()
+                path.moveTo(6.5f, 11f)
+                path.lineTo(12f, 5.5f)
+                path.lineTo(17.5f, 11f)
+                canvas.drawPath(path, strokePaint)
+            }
+        }
+
+        canvas.restore()
+    }
+
+    override fun setAlpha(alpha: Int) {
+        iconAlpha = alpha.coerceIn(0, 255)
+        invalidateSelf()
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        strokePaint.colorFilter = colorFilter
+        fillPaint.colorFilter = colorFilter
+        invalidateSelf()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+
+    override fun getIntrinsicWidth(): Int = (20f * density + 0.5f).toInt()
+    override fun getIntrinsicHeight(): Int = (20f * density + 0.5f).toInt()
 }

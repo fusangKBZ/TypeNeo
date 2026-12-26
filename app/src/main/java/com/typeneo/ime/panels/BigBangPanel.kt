@@ -564,8 +564,8 @@ class BigBangPanelView(
             }
         }
         modeCharBtn.apply {
+            PanelTheme.applyFlatStyle(this)
             text = BigBangMode.CHAR.label
-            isAllCaps = false
             textSize = 11.5f
             setOnClickListener {
                 controller.setMode(BigBangMode.CHAR)
@@ -573,8 +573,8 @@ class BigBangPanelView(
             }
         }
         modeWordBtn.apply {
+            PanelTheme.applyFlatStyle(this)
             text = BigBangMode.WORD.label
-            isAllCaps = false
             textSize = 11.5f
             setOnClickListener {
                 controller.setMode(BigBangMode.WORD)
@@ -701,6 +701,17 @@ class BigBangPanelView(
 
         flow.removeAllViews()
         tokenViews.clear()
+        if (controller.tokens.isEmpty()) {
+            flow.addView(TextView(context).apply {
+                text = "暂无可炸词文本，请先复制或输入内容"
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                setTextColor(PanelTheme.sub(tokens))
+                setPadding(PanelTheme.dp(8, density), PanelTheme.dp(28, density), PanelTheme.dp(8, density), PanelTheme.dp(28, density))
+            })
+            syncSelectionVisuals()
+            return
+        }
         controller.tokens.forEach { tok ->
             val tv = TextView(context).apply {
                 text = tok.display
@@ -753,19 +764,20 @@ class BigBangPanelView(
     }
 
     private fun makeFooterBtn(label: String, primary: Boolean, onClick: () -> Unit): Button =
-        Button(context).apply {
-            text = label
-            isAllCaps = false
-            textSize = 12.5f
-            setTextColor(if (primary) 0xFFFFFFFF.toInt() else PanelTheme.text(tokens))
-            background = PanelTheme.roundedBg(
-                if (primary) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
-                9f,
-                density,
-            )
+        PanelTheme.flatButton(
+            context = context,
+            label = label,
+            textColor = if (primary) 0xFFFFFFFF.toInt() else PanelTheme.text(tokens),
+            bgColor = if (primary) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
+            radiusDp = 9f,
+            density = density,
+            textSizeSp = 12.5f,
+            strokeColor = if (primary) null else PanelTheme.border(tokens),
+            strokeWidthDp = 0.75f,
+            onClick = onClick,
+        ).apply {
             layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
                 marginEnd = PanelTheme.dp(5, density)
             }
-            setOnClickListener { onClick() }
         }
 }

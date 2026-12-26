@@ -64,6 +64,16 @@ pub struct RerankTokenizerSpec {
     pub eos_id: i64,
 }
 
+/// Variant artifact entry inside `variants` (e.g. `fp16`, `fp32`, `int8`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct RerankVariantSpec {
+    pub file: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub dtype: Option<String>,
+}
+
 /// Manifest JSON schema for optional rerank model loading.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RerankModelManifest {
@@ -91,6 +101,12 @@ pub struct RerankModelManifest {
     pub candidate_biases: HashMap<String, f64>,
     #[serde(default)]
     pub p35_unified_fusion: Option<P35UnifiedFusionSpec>,
+    #[serde(default)]
+    pub variants: HashMap<String, RerankVariantSpec>,
+    #[serde(default)]
+    pub score_mode: Option<String>,
+    #[serde(default)]
+    pub skip_iso_short: Option<bool>,
 }
 
 fn default_input_dim() -> usize {
@@ -1166,6 +1182,7 @@ pub struct RerankJob {
     gamma_neural: f64,
     max_pool_size: usize,
     latency_guard_ms: f64,
+    skip_iso_short: bool,
 }
 
 /// Result produced by [`run_rerank_job`], applied back to [`RerankScheduler`] under a brief lock.
@@ -1205,6 +1222,34 @@ pub fn run_rerank_job(job: RerankJob) -> RerankJobOutcome {
             default_candidate_id: None,
             first_pass_batch,
         };
+    }
+
+    // Lightweight `skip_iso_short` gate for calibrated single-pass char-LM models (e.g. v3_b2):
+    // when there is no preceding context and L1 Top-1 is a short word (<= 2 chars), keep L1 unchanged.
+    if job.p35_runtime.is_none() && job.skip_iso_short {
+        let no_prev = job
+            .req
+            .prev_word
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
+        let top1_is_short = pool
+            .first()
+            .map(|c| c.text.chars().count() <= 2)
+            .unwrap_or(false);
+        if no_prev && top1_is_short {
+            return RerankJobOutcome {
+                target,
+                session_id,
+                input_rev,
+                elapsed_ms: 0.0,
+                tripped_guard: false,
+                items: None,
+                default_candidate_id: None,
+                first_pass_batch,
+            };
+        }
     }
 
     let t0 = Instant::now();
@@ -1321,6 +1366,7 @@ pub struct RerankScheduler {
     gamma_neural: f64,
     max_pool_size: usize,
     latency_guard_ms: f64,
+    skip_iso_short: bool,
     paused_for_latency: bool,
     last_latency_ms: f64,
     pending_by_target: HashMap<InputTarget, RerankRequest>,
@@ -1340,6 +1386,7 @@ impl RerankScheduler {
             gamma_neural: 1.0,
             max_pool_size: RERANK_POOL_TOP_K,
             latency_guard_ms: DEFAULT_LATENCY_GUARD_MS,
+            skip_iso_short: false,
             paused_for_latency: false,
             last_latency_ms: 0.0,
             pending_by_target: HashMap::new(),
@@ -1392,23 +1439,53 @@ impl RerankScheduler {
             }
             let model_path = resolve_manifest_rel_path(path, model_file);
             let vocab_path = resolve_manifest_rel_path(path, tok_file);
-            let char_lm = Arc::new(CharLmOnnxBackend::from_files(
-                &model_path,
-                manifest.sha256.as_deref(),
+            let vocab = Arc::new(CharVocab::from_file(
                 &vocab_path,
                 tok.sha256.as_deref(),
                 manifest.max_context_tokens,
             )?);
-            if tok.vocab_size > 0 && char_lm.vocab().vocab_size() != tok.vocab_size {
+            if tok.vocab_size > 0 && vocab.vocab_size() != tok.vocab_size {
                 return Err(ImeCoreError::ShardLoadFailed);
             }
-            if char_lm.vocab().pad_id != tok.pad_id
-                || char_lm.vocab().unk_id != tok.unk_id
-                || char_lm.vocab().bos_id != tok.bos_id
-                || char_lm.vocab().eos_id != tok.eos_id
+            if vocab.pad_id != tok.pad_id
+                || vocab.unk_id != tok.unk_id
+                || vocab.bos_id != tok.bos_id
+                || vocab.eos_id != tok.eos_id
             {
                 return Err(ImeCoreError::ShardLoadFailed);
             }
+
+            // Try primary `file` first (strict SHA-256 verification if present; never bypass mismatch).
+            // If primary is absent or unsupported by `tract-onnx` (e.g. INT8 DynamicQuantizeLinear),
+            // fall back cleanly to SHA-verified `variants.fp16` -> `variants.fp32`.
+            let mut loaded_lm: Option<CharLmOnnxBackend> = None;
+            if model_path.is_file() {
+                let bytes = read_verified_file(&model_path, manifest.sha256.as_deref())?;
+                if let Ok(lm) = CharLmOnnxBackend::from_onnx_bytes(&bytes, vocab.clone()) {
+                    loaded_lm = Some(lm);
+                }
+            }
+            if loaded_lm.is_none() {
+                for key in ["fp16", "fp32"] {
+                    let Some(spec) = manifest.variants.get(key) else {
+                        continue;
+                    };
+                    let vfile = spec.file.trim();
+                    if vfile.is_empty() {
+                        continue;
+                    }
+                    let vpath = resolve_manifest_rel_path(path, vfile);
+                    if vpath == model_path || !vpath.is_file() {
+                        continue;
+                    }
+                    let bytes = read_verified_file(&vpath, spec.sha256.as_deref())?;
+                    if let Ok(lm) = CharLmOnnxBackend::from_onnx_bytes(&bytes, vocab.clone()) {
+                        loaded_lm = Some(lm);
+                        break;
+                    }
+                }
+            }
+            let char_lm = Arc::new(loaded_lm.ok_or(ImeCoreError::ShardLoadFailed)?);
             if let Some(ref p35) = manifest.p35_unified_fusion {
                 if p35.feature_count != 0 && p35.feature_count != P35_FEATURE_COUNT {
                     return Err(ImeCoreError::ShardLoadFailed);
@@ -1489,6 +1566,9 @@ impl RerankScheduler {
         self.gamma_neural = manifest.gamma_neural;
         self.max_pool_size = manifest.max_pool_size.clamp(1, RERANK_POOL_TOP_K);
         self.latency_guard_ms = manifest.latency_guard_ms.max(1.0);
+        self.skip_iso_short = manifest
+            .skip_iso_short
+            .unwrap_or_else(|| manifest.score_mode.as_deref() == Some("mean_calibrated"));
         self.paused_for_latency = false;
         self.last_latency_ms = 0.0;
         Ok(())
@@ -1505,12 +1585,14 @@ impl RerankScheduler {
         self.gamma_neural = gamma_neural;
         self.max_pool_size = RERANK_POOL_TOP_K;
         self.latency_guard_ms = latency_guard_ms.max(1.0);
+        self.skip_iso_short = false;
         self.paused_for_latency = false;
         self.last_latency_ms = 0.0;
     }
 
     pub fn unload(&mut self) {
         self.p35_runtime = None;
+        self.skip_iso_short = false;
         if let Some(b) = self.backend.take() {
             b.release_cache();
         }
@@ -1570,6 +1652,7 @@ impl RerankScheduler {
             gamma_neural: self.gamma_neural,
             max_pool_size: self.max_pool_size,
             latency_guard_ms: self.latency_guard_ms,
+            skip_iso_short: self.skip_iso_short,
         })
     }
 

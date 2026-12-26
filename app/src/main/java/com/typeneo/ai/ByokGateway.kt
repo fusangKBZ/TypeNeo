@@ -463,6 +463,7 @@ class ByokGateway(
     private val legacyRevocationStore: LegacyRevocationStore = InMemoryLegacyRevocationStore(),
     private val stateStore: ByokStateStore? = null,
     seedBuiltinPresets: Boolean = true,
+    defaultAsrBinding: RouteBinding = RouteBinding.Unconfigured,
 ) : ByokGatewayPort {
 
     private val lock = Any()
@@ -475,12 +476,31 @@ class ByokGateway(
                 providers[preset.id] = preset
             }
         }
-        stateStore?.load()?.let { restored ->
+        val restored = stateStore?.load()
+        if (restored != null) {
+            var migratedAny = false
             if (restored.providers.isNotEmpty()) {
                 providers.clear()
-                restored.providers.forEach { providers[it.id] = it }
+                restored.providers.forEach { raw ->
+                    val migrated = migrateLegacyMiniMaxIfNeeded(raw)
+                    if (migrated != raw) migratedAny = true
+                    providers[migrated.id] = migrated
+                }
+                if (seedBuiltinPresets) {
+                    BUILTIN_PRESETS.forEach { preset ->
+                        if (!providers.containsKey(preset.id)) {
+                            providers[preset.id] = preset
+                            migratedAny = true
+                        }
+                    }
+                }
             }
             bindings.putAll(restored.bindings)
+            if (migratedAny) {
+                persistStateLocked()
+            }
+        } else if (defaultAsrBinding != RouteBinding.Unconfigured) {
+            bindings[AiScene.ONLINE_ASR] = defaultAsrBinding
         }
     }
 
@@ -999,14 +1019,107 @@ class ByokGateway(
                 id = "minimax",
                 name = "MiniMax",
                 isBuiltinPreset = true,
-                baseUrl = "https://api.minimax.chat/v1",
-                authorizedBaseUrl = "https://api.minimax.chat/v1",
+                baseUrl = "https://api.minimaxi.com/v1",
+                authorizedBaseUrl = "https://api.minimaxi.com/v1",
                 credRef = null,
-                chatModelId = "MiniMax-Text-01",
-                asrModelId = null,
-                presetModels = listOf("MiniMax-Text-01", "abab6.5s-chat"),
+                chatModelId = "MiniMax-M2.5",
+                asrModelId = "asr-1.0",
+                presetModels = listOf(
+                    "MiniMax-M2.5",
+                    "MiniMax-M2.5-highspeed",
+                    "MiniMax-M3.1-Flash",
+                    "MiniMax-M4",
+                ),
+            ),
+            ProviderConfig(
+                id = "siliconflow",
+                name = "硅基流动 SenseVoice",
+                isBuiltinPreset = true,
+                baseUrl = "https://api.siliconflow.cn/v1",
+                authorizedBaseUrl = "https://api.siliconflow.cn/v1",
+                credRef = null,
+                chatModelId = "Qwen/Qwen2.5-7B-Instruct",
+                asrModelId = "FunAudioLLM/SenseVoiceSmall",
+                presetModels = listOf(
+                    "Qwen/Qwen2.5-7B-Instruct",
+                    "deepseek-ai/DeepSeek-V3",
+                ),
+            ),
+            ProviderConfig(
+                id = "dashscope",
+                name = "阿里云百炼 Qwen3-ASR",
+                isBuiltinPreset = true,
+                baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                authorizedBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                credRef = null,
+                chatModelId = "qwen-plus",
+                asrModelId = "qwen3-asr-flash",
+                presetModels = listOf(
+                    "qwen-plus",
+                    "qwen-turbo",
+                    "qwen-max",
+                ),
+            ),
+            ProviderConfig(
+                id = "doubao_asr",
+                name = "火山豆包极速 ASR",
+                isBuiltinPreset = true,
+                baseUrl = "https://openspeech.bytedance.com/api/v3/auc/bigmodel",
+                authorizedBaseUrl = "https://openspeech.bytedance.com/api/v3/auc/bigmodel",
+                credRef = null,
+                chatModelId = "",
+                asrModelId = "volc.bigasr.auc_turbo",
+                presetModels = emptyList(),
             ),
         )
+
+        private const val LEGACY_MINIMAX_BASE_URL = "https://api.minimax.chat/v1"
+        private const val MINIMAX_BASE_URL = "https://api.minimaxi.com/v1"
+        private const val LEGACY_MINIMAX_CHAT_MODEL = "MiniMax-Text-01"
+        private const val MINIMAX_DEFAULT_CHAT_MODEL = "MiniMax-M2.5"
+        private const val MINIMAX_DEFAULT_ASR_MODEL = "asr-1.0"
+        private val MINIMAX_PRESET_MODELS = listOf(
+            "MiniMax-M2.5",
+            "MiniMax-M2.5-highspeed",
+            "MiniMax-M3.1-Flash",
+            "MiniMax-M4",
+        )
+
+        internal fun migrateLegacyMiniMaxIfNeeded(config: ProviderConfig): ProviderConfig {
+            if (config.id != "minimax" || !config.isBuiltinPreset) return config
+            val normBase = normalizeBaseUrl(config.baseUrl)
+            val normAuth = config.authorizedBaseUrl?.let(::normalizeBaseUrl)
+            val isLegacyOrEmptyBase = normBase.isEmpty() ||
+                normBase.equals(LEGACY_MINIMAX_BASE_URL, ignoreCase = true)
+            val updatedBase = if (isLegacyOrEmptyBase) MINIMAX_BASE_URL else config.baseUrl
+            val updatedAuth = if (isLegacyOrEmptyBase &&
+                normAuth != null &&
+                normAuth.equals(LEGACY_MINIMAX_BASE_URL, ignoreCase = true)
+            ) {
+                MINIMAX_BASE_URL
+            } else {
+                config.authorizedBaseUrl
+            }
+            val updatedChatModel = if (config.chatModelId.isBlank() ||
+                config.chatModelId == LEGACY_MINIMAX_CHAT_MODEL
+            ) {
+                MINIMAX_DEFAULT_CHAT_MODEL
+            } else {
+                config.chatModelId
+            }
+            val updatedAsrModel = if (config.asrModelId.isNullOrBlank()) {
+                MINIMAX_DEFAULT_ASR_MODEL
+            } else {
+                config.asrModelId
+            }
+            return config.copy(
+                baseUrl = updatedBase,
+                authorizedBaseUrl = updatedAuth,
+                chatModelId = updatedChatModel,
+                asrModelId = updatedAsrModel,
+                presetModels = MINIMAX_PRESET_MODELS,
+            )
+        }
 
         fun normalizeBaseUrl(url: String): String = url.trim().trimEnd('/')
 

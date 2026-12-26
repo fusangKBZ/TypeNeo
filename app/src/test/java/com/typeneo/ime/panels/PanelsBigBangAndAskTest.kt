@@ -377,6 +377,52 @@ class PanelsBigBangAndAskTest {
     }
 
     @Test
+    fun symbolsAndEmojiCatalogsAreExpandedAndAskAiAutoAnswersChangedHostText() {
+        val totalSymbols = SymbolsPanelController.CATEGORIES.values.sumOf { it.size }
+        assertTrue("Symbols catalog should hold >= 250 items, got $totalSymbols", totalSymbols >= 250)
+        assertEquals(9, SymbolsPanelController.CATEGORIES.size)
+
+        val totalEmojis = EmojiPanelController.CATEGORIES.values.sumOf { it.size }
+        assertTrue("Emoji catalog should hold >= 280 items, got $totalEmojis", totalEmojis >= 280)
+        assertEquals(8, EmojiPanelController.CATEGORIES.size)
+
+        val dispatcher = FakeDispatcher(
+            policy = defaultPolicy(askDefaultEmptyPrompt = false),
+            hostText = "第一段待提问文本",
+            hostSelection = Utf16Range(8, 8),
+        )
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        val ask = AskAiPanelController(
+            dispatcher = dispatcher,
+            askBuffer = dispatcher.askBuffer,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = FakeSystemClipboard(),
+            clipboardStore = InMemoryClipboardStore(),
+            subPanelHost = FakeSubPanelHost(),
+        )
+        // First open auto-submits host text
+        assertTrue(ask.open())
+        assertEquals(1, ai.askCalls.size)
+        assertEquals("第一段待提问文本", ask.uiState.turns[0].question)
+        ai.askCalls[0].onComplete(ai.askCalls[0].txn.aiTxnId, "回答1")
+        ask.collapse()
+
+        // Reopen with UNCHANGED host text does NOT duplicate-send
+        assertTrue(ask.open())
+        assertEquals(1, ai.askCalls.size)
+        ask.collapse()
+
+        // Reopen with CHANGED host text immediately auto-submits the new text!
+        dispatcher.hostText = "第二段新问题"
+        assertTrue(ask.open())
+        assertEquals(2, ai.askCalls.size)
+        assertEquals("第二段新问题", ask.uiState.turns[1].question)
+    }
+
+    @Test
     fun askPanelIncognitoEnforcesSingleTurnZeroHistoryAndNewChatInvalidatesStaleStream() {
         val dispatcher = FakeDispatcher(
             policy = defaultPolicy(askSingleTurnOnly = true, askDefaultEmptyPrompt = true),
@@ -421,6 +467,68 @@ class PanelsBigBangAndAskTest {
         ask.sendPrompt("第三问")
         ask.collapse()
         assertTrue(ask.uiState.turns.isEmpty())
+    }
+
+    @Test
+    fun askPanelSetExpandedFalseWhileDockedUpdatesStateBeforeNotifyingHost() {
+        val dispatcher = FakeDispatcher(policy = defaultPolicy(askDefaultEmptyPrompt = true))
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        val observed = mutableListOf<String>()
+        lateinit var ask: AskAiPanelController
+        val host = object : SubPanelHost {
+            override fun openPanel(panelId: SubPanelId, preserveTarget: Boolean) {}
+            override fun closeToActiveKeyboard() {}
+            override fun setAskPanelExpanded(expanded: Boolean) {
+                observed.add("expanded($expanded):stateExpanded=${ask.uiState.isExpanded},stateDocked=${ask.uiState.isKeyboardDocked}")
+            }
+            override fun setAskKeyboardDocked(docked: Boolean) {
+                observed.add("docked($docked):stateExpanded=${ask.uiState.isExpanded},stateDocked=${ask.uiState.isKeyboardDocked}")
+            }
+            override fun showToast(message: String) {}
+        }
+        ask = AskAiPanelController(
+            dispatcher = dispatcher,
+            askBuffer = dispatcher.askBuffer,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = FakeSystemClipboard(),
+            clipboardStore = InMemoryClipboardStore(),
+            subPanelHost = host,
+            onTargetChanged = { dispatcher.activeTarget = it },
+        )
+
+        assertTrue(ask.open())
+        ask.setKeyboardDocked(true)
+        assertTrue(ask.uiState.isExpanded)
+        assertTrue(ask.uiState.isKeyboardDocked)
+        observed.clear()
+
+        // Mirrors TypeNeoImeServiceDelegate reading askController.uiState.isExpanded inside setAskKeyboardDocked(false)
+        ask.setExpanded(false)
+
+        assertFalse(ask.uiState.isExpanded)
+        assertFalse(ask.uiState.isKeyboardDocked)
+        assertEquals(InputTarget.HOST_EDITOR, dispatcher.activeTarget)
+        assertEquals(
+            listOf(
+                "docked(false):stateExpanded=false,stateDocked=false",
+                "expanded(false):stateExpanded=false,stateDocked=false",
+            ),
+            observed,
+        )
+
+        // Undocking while expanded must preserve isExpanded = true before notifying host
+        ask.setKeyboardDocked(true)
+        observed.clear()
+        ask.setKeyboardDocked(false)
+        assertTrue(ask.uiState.isExpanded)
+        assertFalse(ask.uiState.isKeyboardDocked)
+        assertEquals(
+            listOf("docked(false):stateExpanded=true,stateDocked=false"),
+            observed,
+        )
     }
 
     @Test
@@ -812,6 +920,332 @@ class PanelsBigBangAndAskTest {
         capsule.onDragTo(120, 340)
         assertEquals(120, overlayHost.lastX)
         assertEquals(340, overlayHost.lastY)
+    }
+
+    // ==================== Wave Fix Regression Tests ====================
+
+    @Test
+    fun quickMenuRoutesAllSubPanelsAndByokCallback() {
+        val prefStore = InMemoryPrefStore()
+        val phraseStore = InMemoryPhraseStore()
+        val dispatcher = FakeDispatcher()
+        val host = FakeSubPanelHost()
+        val openedSubs = mutableListOf<Pair<QuickMenuItemId, String>>()
+        var byokOpened = false
+        var settingsOpened = false
+        var capsuleToggle: Boolean? = null
+
+        val menu = QuickMenuController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            prefStore = prefStore,
+            phraseStore = phraseStore,
+            dispatcher = dispatcher,
+            subPanelHost = host,
+            feedbackController = KeyFeedbackController(
+                prefStore = prefStore,
+                driver = object : KeyFeedbackDriver {
+                    override fun playClickSound() = Unit
+                    override fun performClickHaptic() = Unit
+                },
+            ),
+            callbacks = object : QuickMenuCallbacks {
+                override fun onOpenSettings() {
+                    settingsOpened = true
+                }
+
+                override fun onOpenByokSettings() {
+                    byokOpened = true
+                }
+
+                override fun onOpenQuickSub(itemId: QuickMenuItemId, label: String) {
+                    openedSubs.add(itemId to label)
+                }
+
+                override fun onToggleFloatCapsule(desiredEnabled: Boolean) {
+                    capsuleToggle = desiredEnabled
+                }
+            },
+        )
+
+        assertEquals(12, QuickMenuItemId.entries.size)
+        val subItems = listOf(
+            QuickMenuItemId.SIZE,
+            QuickMenuItemId.SOUND,
+            QuickMenuItemId.FONT,
+            QuickMenuItemId.TOOLBAR,
+            QuickMenuItemId.PRIVACY,
+            QuickMenuItemId.VOICE_CFG,
+            QuickMenuItemId.MODE,
+            QuickMenuItemId.PHRASES,
+        )
+        subItems.forEach { menu.onTileClick(it) }
+        assertEquals(subItems.map { it to it.label }, openedSubs)
+        assertEquals(subItems.size, host.openedPanels.count { it.first == SubPanelId.QUICK_SUB && it.second })
+
+        menu.onTileClick(QuickMenuItemId.BYOK)
+        assertTrue(byokOpened)
+        menu.onTileClick(QuickMenuItemId.SETTINGS)
+        assertTrue(settingsOpened)
+        menu.onTileClick(QuickMenuItemId.CAPSULE)
+        assertEquals(true, capsuleToggle)
+    }
+
+    @Test
+    fun systemClipboardPortSupportsSensitiveFlagAndListenerDefaults() {
+        val clip = object : SystemClipboardPort {
+            var sensitive = true
+            var content: String? = "s3cr3t"
+            override fun setText(text: String) {
+                content = text
+            }
+
+            override fun getText(): String? = content
+            override fun isCurrentClipSensitive(): Boolean = sensitive
+        }
+        assertTrue(clip.isCurrentClipSensitive())
+        clip.sensitive = false
+        assertFalse(clip.isCurrentClipSensitive())
+        // Default no-op listener methods work on plain fakes
+        val plain = FakeSystemClipboard()
+        assertFalse(plain.isCurrentClipSensitive())
+        plain.addOnPrimaryClipChangedListener {}
+        plain.removeOnPrimaryClipChangedListener {}
+    }
+
+    @Test
+    fun askAiExpandedHostNeverRecursesAndEmitsLiveStateUpdates() {
+        val dispatcher = FakeDispatcher(hostText = "问题上下文", hostSelection = Utf16Range(5, 5))
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        val states = mutableListOf<AskUiState>()
+        lateinit var ask: AskAiPanelController
+
+        // Host updates ONLY height/visibility and MUST NOT re-enter ask.setExpanded()
+        val nonRecursiveHost = object : SubPanelHost {
+            var expandCalls = 0
+            var lastExpanded = false
+            var lastDocked = false
+            override fun openPanel(panelId: SubPanelId, preserveTarget: Boolean) = Unit
+            override fun closeToActiveKeyboard() = Unit
+            override fun setAskPanelExpanded(expanded: Boolean) {
+                expandCalls++
+                lastExpanded = expanded
+            }
+
+            override fun setAskKeyboardDocked(docked: Boolean) {
+                lastDocked = docked
+            }
+
+            override fun showToast(message: String) = Unit
+        }
+
+        ask = AskAiPanelController(
+            dispatcher = dispatcher,
+            askBuffer = dispatcher.askBuffer,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = FakeSystemClipboard(),
+            clipboardStore = InMemoryClipboardStore(),
+            subPanelHost = nonRecursiveHost,
+            onStateChanged = { states.add(it) },
+        )
+
+        assertTrue(ask.open())
+        ask.setExpanded(true)
+        assertEquals(1, nonRecursiveHost.expandCalls)
+        assertTrue(nonRecursiveHost.lastExpanded)
+        assertTrue(ask.uiState.isExpanded)
+
+        // Streaming deltas emit live updates through onStateChanged
+        val call = ai.askCalls.single()
+        call.onDelta(call.txn.aiTxnId, "第一段")
+        call.onComplete(call.txn.aiTxnId, "第一段完整回答")
+        assertTrue(states.any { it.turns.firstOrNull()?.answerRestored == "第一段" })
+        assertTrue(states.any { it.turns.firstOrNull()?.answerRestored == "第一段完整回答" && !it.turns.first().isStreaming })
+
+        // Collapsing while docked resets expanded & docked cleanly
+        ask.setKeyboardDocked(true)
+        assertTrue(nonRecursiveHost.lastDocked)
+        ask.setExpanded(false)
+        assertFalse(nonRecursiveHost.lastExpanded)
+        assertFalse(nonRecursiveHost.lastDocked)
+    }
+
+    @Test
+    fun rewriteSkipsEmptyPromptEmitsLiveUpdatesAndReplacesFullDraft() {
+        val dispatcher = FakeDispatcher(hostText = "", hostSelection = Utf16Range(0, 0))
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        val states = mutableListOf<RewriteUiState>()
+
+        val emptyRewrite = RewritePanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = dispatcher,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = FakeSystemClipboard(),
+            clipboardStore = InMemoryClipboardStore(),
+            subPanelHost = FakeSubPanelHost(),
+            onStateChanged = { states.add(it) },
+        )
+        assertTrue(emptyRewrite.open())
+        assertTrue("Empty draft MUST NOT send AI request", ai.rewriteCalls.isEmpty())
+        assertEquals("", emptyRewrite.uiState.rawText)
+
+        // Now test full-draft replace (caret at end, no selection!)
+        val draftDispatcher = FakeDispatcher(
+            hostText = "原稿内容需要润色",
+            hostSelection = Utf16Range(8, 8),
+        )
+        val draftStates = mutableListOf<RewriteUiState>()
+        val rewrite = RewritePanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = draftDispatcher,
+            aiClient = ai,
+            contextProvider = ContextProvider(draftDispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = FakeSystemClipboard(),
+            clipboardStore = InMemoryClipboardStore(),
+            subPanelHost = FakeSubPanelHost(),
+            selectRangeHandler = { target, start, end ->
+                if (target == InputTarget.HOST_EDITOR) {
+                    draftDispatcher.hostSelection = Utf16Range(start, end)
+                    true
+                } else {
+                    false
+                }
+            },
+            onStateChanged = { draftStates.add(it) },
+        )
+
+        assertTrue(rewrite.open())
+        val call = ai.rewriteCalls.single()
+        call.onDelta(call.txn.aiTxnId, "润色后")
+        call.onComplete(call.txn.aiTxnId, "润色后的完整文案")
+        assertTrue(draftStates.any { it.restoredOutput == "润色后" })
+        assertTrue(draftStates.any { it.restoredOutput == "润色后的完整文案" && !it.isStreaming })
+
+        val applied = rewrite.applyReplace()
+        assertTrue(applied is RewriteApplyOutcome.Applied)
+        assertEquals("润色后的完整文案", draftDispatcher.hostText)
+        assertEquals(0, (applied as RewriteApplyOutcome.Applied).insertedAt)
+    }
+
+    @Test
+    fun cursorPanelUsesVerticalHandlerAndFallsBackHonestly() {
+        val dispatcher = FakeDispatcher(hostText = "line1\nline2", hostSelection = Utf16Range(5, 5))
+        val host = FakeSubPanelHost()
+        val verticalCalls = mutableListOf<Pair<Boolean, Boolean>>()
+
+        val supported = CursorPanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = dispatcher,
+            clipboardStore = InMemoryClipboardStore(),
+            systemClipboard = FakeSystemClipboard(),
+            subPanelHost = host,
+            moveVerticalHandler = { _, down, extend ->
+                verticalCalls.add(down to extend)
+                true
+            },
+        )
+        supported.perform(CursorEditAction.SELECT_TOGGLE)
+        supported.perform(CursorEditAction.UP)
+        supported.perform(CursorEditAction.DOWN)
+        assertEquals(listOf(false to true, true to true), verticalCalls)
+        assertTrue(host.toasts.isEmpty())
+
+        val unsupportedHost = FakeSubPanelHost()
+        val unsupported = CursorPanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = dispatcher,
+            clipboardStore = InMemoryClipboardStore(),
+            systemClipboard = FakeSystemClipboard(),
+            subPanelHost = unsupportedHost,
+        )
+        unsupported.perform(CursorEditAction.UP)
+        assertTrue(unsupportedHost.toasts.any { it.contains("文首") })
+
+        // Verify fallback boundary move delta is bounded (never Int.MAX_VALUE / 2 ANR!)
+        var maxObservedDelta = 0
+        val recordingDispatcher = object : InputActionDispatcher by dispatcher {
+            override fun moveCursorByGraphemes(target: InputTarget, delta: Int, extendSelection: Boolean): Boolean {
+                maxObservedDelta = maxOf(maxObservedDelta, kotlin.math.abs(delta))
+                return true
+            }
+        }
+        val bounded = CursorPanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = recordingDispatcher,
+            clipboardStore = InMemoryClipboardStore(),
+            systemClipboard = FakeSystemClipboard(),
+            subPanelHost = FakeSubPanelHost(),
+        )
+        bounded.perform(CursorEditAction.END)
+        assertTrue("Expected bounded cursor delta <= 256, got $maxObservedDelta", maxObservedDelta in 1..256)
+    }
+
+    @Test
+    fun askAiResumeDoesNotReAutoAttachAndStaleCallbacksNeverCrash() {
+        val dispatcher = FakeDispatcher(hostText = "宿主文本", hostSelection = Utf16Range(4, 4))
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        val ask = AskAiPanelController(
+            dispatcher = dispatcher,
+            askBuffer = dispatcher.askBuffer,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = FakeSystemClipboard(),
+            clipboardStore = InMemoryClipboardStore(),
+            subPanelHost = FakeSubPanelHost(),
+        )
+
+        assertTrue(ask.open())
+        assertEquals(1, ai.askCalls.size)
+        val firstCall = ai.askCalls.single()
+
+        // Start new chat clears turns; late delta from previous stream MUST NOT crash or resurrect turn
+        ask.startNewChat()
+        firstCall.onDelta(firstCall.txn.aiTxnId, "stale")
+        firstCall.onComplete(firstCall.txn.aiTxnId, "stale full")
+        assertTrue(ask.uiState.turns.isEmpty())
+
+        // Re-entering open() while already open (e.g. returning from Emoji sub-panel) MUST NOT auto-attach
+        assertTrue(ask.open())
+        assertEquals(1, ai.askCalls.size)
+        assertTrue(ask.uiState.turns.isEmpty())
+    }
+
+    @Test
+    fun rewriteApplyAppendMovesCaretToEndForFullDraft() {
+        val dispatcher = FakeDispatcher(hostText = "开头内容", hostSelection = Utf16Range(0, 0))
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        var lastSelectedRange: Pair<Int, Int>? = null
+        val rewrite = RewritePanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = dispatcher,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = FakeSystemClipboard(),
+            clipboardStore = InMemoryClipboardStore(),
+            subPanelHost = FakeSubPanelHost(),
+            selectRangeHandler = { _, start, end ->
+                lastSelectedRange = start to end
+                dispatcher.hostSelection = Utf16Range(start, end)
+                true
+            },
+        )
+        assertTrue(rewrite.open())
+        val call = ai.rewriteCalls.single()
+        call.onComplete(call.txn.aiTxnId, "追加尾巴")
+        val applied = rewrite.applyAppend()
+        assertTrue(applied is RewriteApplyOutcome.Applied)
+        assertEquals(4 to 4, lastSelectedRange)
+        assertEquals("开头内容追加尾巴", dispatcher.hostText)
     }
 
     private companion object {

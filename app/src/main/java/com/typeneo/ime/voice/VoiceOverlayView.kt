@@ -168,7 +168,12 @@ class VoiceOrbGeometry(
         const val CANCEL_PRIORITY_BIAS_DP: Float = 6f
         const val MIN_ARC_OVERLAY_HEIGHT_DP: Float = 280f
         const val DEFAULT_ARC_HEIGHT_DP: Float = 126f
+        const val DEFAULT_RELEASE_PAD_HEIGHT_DP: Float = 98f
+        const val DEFAULT_COMPACT_BAR_CLEARANCE_DP: Float = 68f
         const val DEFAULT_ACTIVE_ZONE_TOP_GUARD_DP: Float = 80f
+
+        fun bubbleBottomMarginDp(isCompact: Boolean): Float =
+            if (isCompact) DEFAULT_COMPACT_BAR_CLEARANCE_DP else DEFAULT_ARC_HEIGHT_DP + DEFAULT_RELEASE_PAD_HEIGHT_DP
 
         fun shouldUseCompactBar(overlayHeightPx: Float, density: Float = 1f): Boolean =
             overlayHeightPx < MIN_ARC_OVERLAY_HEIGHT_DP * density
@@ -319,6 +324,7 @@ class VoiceOverlayView @JvmOverloads constructor(
     var onOverlayStateChanged: ((isOpen: Boolean) -> Unit)? = null
     var onActionSelected: ((action: VoiceOrbAction?) -> Unit)? = null
 
+    private val centerColumn: LinearLayout
     private val statusBubble: LinearLayout
     private val liveTextView: TextView
     private val hintView: TextView
@@ -335,17 +341,17 @@ class VoiceOverlayView @JvmOverloads constructor(
         isClickable = true
         isFocusable = false
 
-        // Center live-transcript bubble + plain-language hint
-        val centerColumn = LinearLayout(context).apply {
+        // Live-transcript bubble + plain-language hint anchored cleanly above the 5-orb arc (or compact bar).
+        centerColumn = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(20), dp(20), dp(20), dp(20))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
         }
 
         statusBubble = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(18), dp(14), dp(18), dp(14))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
             background = bubbleDrawable(isCancel = false)
             minimumWidth = dp(188)
         }
@@ -363,13 +369,19 @@ class VoiceOverlayView @JvmOverloads constructor(
             textSize = 12f
             gravity = Gravity.CENTER
             setTextColor(0xEBFFFFFF.toInt())
-            setPadding(dp(12), dp(10), dp(12), 0)
+            setPadding(dp(10), dp(6), dp(10), 0)
         }
         centerColumn.addView(hintView)
 
         addView(
             centerColumn,
-            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+            LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                bottomMargin = dp(VoiceOrbGeometry.bubbleBottomMarginDp(isCompact = geometry.layout.isCompactBar).roundToInt())
+            },
         )
 
         // Full 5-bubble arc container
@@ -402,6 +414,7 @@ class VoiceOverlayView @JvmOverloads constructor(
             val padLabel = TextView(context).apply {
                 text = "松手保留文字上屏（离开操作区自动取消）"
                 textSize = 12f
+                gravity = Gravity.CENTER
                 setTextColor(0xFF2B303A.toInt())
             }
             addView(padLabel)
@@ -483,17 +496,31 @@ class VoiceOverlayView @JvmOverloads constructor(
         rebuildGeometry(width.toFloat(), height.toFloat())
     }
 
-    fun showOverlay() {
+    fun showOverlay(minHeightPx: Int = dp(320), hostKeyboardHeightPx: Int = 0) {
         isOverlayOpen = true
         activeAction = null
+        val targetHeight = maxOf(hostKeyboardHeightPx + dp(120), dp(340), minHeightPx)
+        minimumHeight = minHeightPx
+        val lp = layoutParams
+        if (lp != null && lp.height != targetHeight) {
+            lp.height = targetHeight
+            layoutParams = lp
+        }
         visibility = View.VISIBLE
         applyHighlight(null, leftZone = false)
+        requestLayout()
         onOverlayStateChanged?.invoke(true)
     }
 
     fun hideOverlay() {
         isOverlayOpen = false
         activeAction = null
+        minimumHeight = 0
+        val lp = layoutParams
+        if (lp != null && lp.height != ViewGroup.LayoutParams.MATCH_PARENT) {
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+            layoutParams = lp
+        }
         visibility = View.GONE
         onOverlayStateChanged?.invoke(false)
     }
@@ -550,6 +577,12 @@ class VoiceOverlayView @JvmOverloads constructor(
         isCompactRendered = geometry.layout.isCompactBar
         arcContainer.visibility = if (isCompactRendered) View.GONE else View.VISIBLE
         compactBar.visibility = if (isCompactRendered) View.VISIBLE else View.GONE
+        val desiredBubbleBottom = dp(VoiceOrbGeometry.bubbleBottomMarginDp(isCompact = isCompactRendered).roundToInt())
+        val bubbleLp = centerColumn.layoutParams as? LayoutParams
+        if (bubbleLp != null && bubbleLp.bottomMargin != desiredBubbleBottom) {
+            bubbleLp.bottomMargin = desiredBubbleBottom
+            centerColumn.layoutParams = bubbleLp
+        }
 
         if (!isCompactRendered) {
             val arcTop = (safeH - dp(126) - dp(98)).coerceAtLeast(0f)

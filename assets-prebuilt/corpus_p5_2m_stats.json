@@ -1,0 +1,46 @@
+{
+  "total_target": 2000000,
+  "eval_datasets_excluded": [
+    "/content/drive/MyDrive/TypeNeo_Colab/eval_v2_stratified.json",
+    "/content/drive/MyDrive/TypeNeo_Colab/eval_v3_sentence.json"
+  ],
+  "domain_weights": {
+    "wiki": 0.35,
+    "colloquial": 0.3,
+    "tech_web": 0.25,
+    "news": 0.1
+  },
+  "domain_collected": {
+    "wiki": 700000,
+    "colloquial": 600000,
+    "tech_web": 500000,
+    "news": 200000
+  },
+  "domain_sources_used": {
+    "wiki": [
+      "wikimedia/wikipedia:20231101.zh"
+    ],
+    "colloquial": [
+      "BelleGroup/train_0.5M_CN"
+    ],
+    "tech_web": [
+      "Congliu/Chinese-DeepSeek-R1-Distill-data-110k"
+    ],
+    "news": [
+      "opencsg/chinese-fineweb-edu-v2"
+    ]
+  },
+  "filtered_leaked": 37853,
+  "filtered_pii": 0,
+  "filtered_dup": 283206,
+  "forbidden_short_sub_buckets": {
+    "4": 1584,
+    "5": 246,
+    "6": 138,
+    "7": 7
+  },
+  "forbidden_8gram_count": 8,
+  "forbidden_sha_count": 5127,
+  "total_collected": 2000000,
+  "elapsed_sec": 77.85
+}

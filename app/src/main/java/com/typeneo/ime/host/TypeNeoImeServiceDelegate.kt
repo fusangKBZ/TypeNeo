@@ -6,6 +6,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.SystemClock
+import android.speech.SpeechRecognizer
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
@@ -25,20 +26,28 @@ import com.typeneo.ai.AsrRouter
 import com.typeneo.ai.ByokGateway
 import com.typeneo.ai.ContextProvider
 import com.typeneo.ai.PrivacySanitizer
+import com.typeneo.contracts.AiScene
 import com.typeneo.contracts.AsrScopeTag
+import com.typeneo.contracts.ClipboardBucket
 import com.typeneo.contracts.ClipboardStorePort
 import com.typeneo.contracts.DefaultKeyboardKind
 import com.typeneo.contracts.GraphemeCount
+import com.typeneo.contracts.HandModePref
 import com.typeneo.contracts.InputCapabilityPolicy
 import com.typeneo.contracts.InputTarget
 import com.typeneo.contracts.PendingIntentKind
 import com.typeneo.contracts.PhraseStorePort
 import com.typeneo.contracts.PrefStorePort
+import com.typeneo.contracts.RedactionRuleKind
+import com.typeneo.contracts.RouteBinding
+import com.typeneo.contracts.RuntimePermissionKind
+import com.typeneo.contracts.ScopedRead
 import com.typeneo.contracts.SubPanelHost
 import com.typeneo.contracts.SubPanelId
 import com.typeneo.contracts.SylRailPolicy
 import com.typeneo.contracts.ThemeTokens
 import com.typeneo.contracts.TypeNeoPrefs
+import com.typeneo.contracts.VoiceTerminalState
 import com.typeneo.di.PolicySynthesizer
 import com.typeneo.di.TypeNeoAppGraph
 import com.typeneo.ime.capsule.AndroidFloatOverlayHost
@@ -67,9 +76,12 @@ import com.typeneo.ime.panels.InMemoryAskBuffer
 import com.typeneo.ime.panels.KeyFeedbackController
 import com.typeneo.ime.panels.Numpad123Controller
 import com.typeneo.ime.panels.Numpad123PanelView
+import com.typeneo.ime.panels.QuickByokProviderOption
 import com.typeneo.ime.panels.QuickMenuCallbacks
 import com.typeneo.ime.panels.QuickMenuController
+import com.typeneo.ime.panels.QuickMenuItemId
 import com.typeneo.ime.panels.QuickMenuPanelView
+import com.typeneo.ime.panels.QuickSubPanelView
 import com.typeneo.ime.panels.RewritePanelController
 import com.typeneo.ime.panels.RewritePanelView
 import com.typeneo.ime.panels.SymbolsPanelController
@@ -88,6 +100,7 @@ import com.typeneo.ime.voice.VoiceSessionObserver
 import com.typeneo.ime.voice.VoiceSessionTxn
 import com.typeneo.ime.voice.VoiceTerminalEvent
 import com.typeneo.settings.SettingsActivity
+import com.typeneo.settings.SettingsViewRoute
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -158,14 +171,32 @@ class TypeNeoImeServiceDelegate(
             asrRouter = asrRouter,
             observer = object : VoiceSessionObserver {
                 override fun onPartialPreview(voiceTxnId: Long, captureId: Long, text: String, hostSupportsComposing: Boolean) {
-                    scope.launch { voiceOverlayView?.updateLiveText(text) }
+                    scope.launch {
+                        val activeTxn = voiceController.currentTxn
+                        if (activeTxn != null && activeTxn.voiceTxnId == voiceTxnId && !activeTxn.isTerminated) {
+                            voiceOverlayView?.updateLiveText(text)
+                        }
+                    }
                 }
 
                 override fun onTerminal(event: VoiceTerminalEvent) {
                     scope.launch {
-                        pcmRecorder.stop()
-                        voiceOverlayView?.hideOverlay()
-                        event.notice?.let { Toast.makeText(service, it, Toast.LENGTH_SHORT).show() }
+                        val activeTxn = voiceController.currentTxn
+                        if (activeTxn == null || activeTxn.voiceTxnId == event.voiceTxnId) {
+                            pcmRecorder.stop()
+                            voiceOverlayView?.hideOverlay()
+                        }
+                        if (activeSubPanel == SubPanelId.ASK_AI) {
+                            askController?.syncBufferSnapshot()
+                        }
+                        val toastMsg = event.notice?.takeIf { it.isNotBlank() } ?: when (event.terminalState) {
+                            VoiceTerminalState.ASR_INCOMPLETE_NO_AUTO_COMMIT ->
+                                "语音识别未完成（${event.reason}），请重试"
+                            VoiceTerminalState.POST_PROCESS_FALLBACK_RAW ->
+                                "语音后处理失败，已保留原始转写"
+                            else -> null
+                        }
+                        toastMsg?.let { Toast.makeText(service, it, Toast.LENGTH_SHORT).show() }
                     }
                 }
             },
@@ -195,13 +226,19 @@ class TypeNeoImeServiceDelegate(
                 askController?.uiState?.isOpen == true
             if (shouldReturnToAsk) {
                 returnToAskOnClose = false
-                topBarMachine.openSubPanelHeader(SubPanelId.ASK_AI, panelLabel(SubPanelId.ASK_AI))
+                openAskHeader(askController)
                 showSubPanel(SubPanelId.ASK_AI, InputTarget.ASK_PANEL)
                 return
             }
             returnToAskOnClose = false
             val wasAsk = activeSubPanel == SubPanelId.ASK_AI
             candidateExpandedView = null
+            activeQuickMenuView = null
+            activeQuickSubView = null
+            activeClipboardView = null
+            activeRewriteView = null
+            activeAskView = null
+            activeQuickSubId = null
             subPanelContainer?.removeAllViews()
             subPanelContainer?.visibility = View.GONE
             keyboardView?.visibility = View.VISIBLE
@@ -214,11 +251,22 @@ class TypeNeoImeServiceDelegate(
         }
 
         override fun setAskPanelExpanded(expanded: Boolean) {
-            askController?.setExpanded(expanded)
+            applySubPanelHeight(
+                panelId = SubPanelId.ASK_AI,
+                expandedOverride = expanded,
+                dockedOverride = if (!expanded) false else askController?.uiState?.isKeyboardDocked,
+            )
         }
 
         override fun setAskKeyboardDocked(docked: Boolean) {
             keyboardView?.visibility = if (docked) View.VISIBLE else View.GONE
+            if (activeSubPanel == SubPanelId.ASK_AI) {
+                applySubPanelHeight(
+                    panelId = SubPanelId.ASK_AI,
+                    expandedOverride = if (docked) true else askController?.uiState?.isExpanded,
+                    dockedOverride = docked,
+                )
+            }
         }
 
         override fun showToast(message: String) {
@@ -243,7 +291,11 @@ class TypeNeoImeServiceDelegate(
         }
 
         override fun onOpenSubPanel(target: InputTarget, panelId: SubPanelId) {
-            topBarMachine.openSubPanelHeader(panelId, panelLabel(panelId))
+            if (panelId == SubPanelId.ASK_AI) {
+                openAskHeader(askController)
+            } else {
+                topBarMachine.openSubPanelHeader(panelId, panelLabel(panelId))
+            }
             showSubPanel(panelId, target)
         }
 
@@ -286,23 +338,24 @@ class TypeNeoImeServiceDelegate(
     private var keyboardView: KeyboardCanvasView? = null
     private var subPanelContainer: FrameLayout? = null
     private var candidateExpandedView: CandidateExpandedPanelView? = null
+    private var activeQuickMenuView: QuickMenuPanelView? = null
+    private var activeQuickSubView: QuickSubPanelView? = null
+    private var activeQuickSubId: QuickMenuItemId? = null
+    private var activeClipboardView: ClipboardPanelView? = null
+    private var activeRewriteView: RewritePanelView? = null
+    private var activeAskView: AskAiPanelView? = null
     private var voiceOverlayView: VoiceOverlayView? = null
     private var activeSubPanel: SubPanelId = SubPanelId.KEYBOARD
     private var returnToAskOnClose: Boolean = false
     private var askController: AskAiPanelController? = null
+    private var lastSyncedClipText: String? = null
+    private var clipListenerRegistered: Boolean = false
+    private val clipChangedListener: () -> Unit = {
+        scope.launch { syncSystemClipboardToStore() }
+    }
 
     private val floatCapsuleController: FloatCapsuleController? by lazy {
-        runCatching {
-            FloatCapsuleController(
-                prefStore = prefStore,
-                permissionProxy = PermissionProxyActivity.AndroidPermissionProxy(service),
-                overlayHost = AndroidFloatOverlayHost(service),
-                onCapsuleClick = {
-                    topBarMachine.openSubPanelHeader(SubPanelId.ASK_AI, panelLabel(SubPanelId.ASK_AI))
-                    showSubPanel(SubPanelId.ASK_AI, InputTarget.HOST_EDITOR)
-                },
-            )
-        }.getOrNull()
+        TypeNeoAppGraph.get(service).meetingFloatController
     }
 
     private var currentEditorInfo: EditorInfo? = null
@@ -327,7 +380,7 @@ class TypeNeoImeServiceDelegate(
 
     private fun syncFloatCapsule(forceSuppress: Boolean = false) {
         val suppress = forceSuppress || currentPolicy.isPasswordOrPin || currentPolicy.isIncognito
-        floatCapsuleController?.sync(suppressForSensitiveInput = suppress)
+        TypeNeoAppGraph.get(service).syncMeetingFloatCapsule(suppressForSensitiveInput = suppress)
     }
 
     fun onCreate() {
@@ -528,9 +581,23 @@ class TypeNeoImeServiceDelegate(
                 override fun showSwipeBubble(text: String, anchorCenterX: Float, anchorTopY: Float) {
                     val bubble = swipeBubbleView ?: return
                     val kbdTop = keyboardView?.top ?: dp(KeyboardCanvasView.HAIRLINE_HEIGHT_DP + KeyboardCanvasView.TOP_BAR_HEIGHT_DP, density)
+                    val isClearAll = text == "清空全部"
                     bubble.text = text
-                    bubble.translationX = (anchorCenterX - dp(17, density)).coerceAtLeast(dp(4, density).toFloat())
-                    bubble.translationY = (kbdTop + anchorTopY - dp(40, density)).coerceAtLeast(0f)
+                    bubble.textSize = if (isClearAll) 13f else 17f
+                    val hPad = if (isClearAll) dp(10, density) else dp(6, density)
+                    bubble.setPadding(hPad, 0, hPad, 0)
+                    (bubble.background as? GradientDrawable)?.setColor(
+                        if (isClearAll) 0xFFEF4444.toInt() else 0xFF2B7BF4.toInt(),
+                    )
+                    bubble.measure(
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                        View.MeasureSpec.makeMeasureSpec(dp(36, density), View.MeasureSpec.EXACTLY),
+                    )
+                    val bw = bubble.measuredWidth.coerceAtLeast(dp(34, density))
+                    val maxLeft = (keyboardView?.width ?: bw * 4) - bw - dp(4, density)
+                    val targetX = (anchorCenterX - bw * 0.5f).coerceIn(dp(4, density).toFloat(), maxLeft.coerceAtLeast(4).toFloat())
+                    bubble.translationX = targetX
+                    bubble.translationY = (kbdTop + anchorTopY - dp(42, density)).coerceAtLeast(0f)
                     bubble.visibility = View.VISIBLE
                 }
 
@@ -539,9 +606,7 @@ class TypeNeoImeServiceDelegate(
                 }
             }
         }
-        column.addView(kbd)
-
-        // Equal-height sub-panel host container (inherits originating InputTarget)
+        // Equal-height sub-panel host container (above keyboard when AskAI is docked)
         val panelHost = FrameLayout(service).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -550,6 +615,7 @@ class TypeNeoImeServiceDelegate(
             visibility = View.GONE
         }
         column.addView(panelHost)
+        column.addView(kbd)
         root.addView(column)
 
         // Outer floating swipe-up preview bubble (zero clipping above Row 1!)
@@ -617,6 +683,12 @@ class TypeNeoImeServiceDelegate(
         keyboardView = kbd
         subPanelContainer = panelHost
         voiceOverlayView = voiceOverlay
+        if (!clipListenerRegistered) {
+            systemClipboard.addOnPrimaryClipChangedListener(clipChangedListener)
+            clipListenerRegistered = true
+        }
+        applySubPanelContainerHandMode(prefs.handMode)
+        columnView?.alpha = prefs.opacity.coerceIn(0.6f, 1.0f)
         renderTopBarState(topBarMachine.uiState.value)
 
         return root
@@ -692,6 +764,7 @@ class TypeNeoImeServiceDelegate(
             topBarMachine.openSubPanelHeader(SubPanelId.NUMPAD_123, panelLabel(SubPanelId.NUMPAD_123))
             showSubPanel(SubPanelId.NUMPAD_123, InputTarget.HOST_EDITOR)
         }
+        syncSystemClipboardToStore()
         syncFloatCapsule()
     }
 
@@ -720,7 +793,8 @@ class TypeNeoImeServiceDelegate(
         voiceController.onExternalOrManualEdit(editorGuard.currentTarget(), "FINISH_INPUT_VIEW")
         voiceOverlayView?.hideOverlay()
         returnToAskOnClose = false
-        syncFloatCapsule(forceSuppress = true)
+        // Keep the standalone meeting floating icon visible across apps after closing the keyboard.
+        TypeNeoAppGraph.get(service).syncMeetingFloatCapsule(suppressForSensitiveInput = false)
         subPanelHost.closeToActiveKeyboard()
         topBarMachine.onBoxSwitched()
         editorGuard.detachHost()
@@ -761,7 +835,8 @@ class TypeNeoImeServiceDelegate(
                 key = KeyInput.PhysicalKey(ch, SystemClock.elapsedRealtime().toULong()),
                 target = target,
             )
-            kbd.isComposing = batch != null && (batch.activeDisplayPath.isNotEmpty() || batch.hasOddTailKey)
+            kbd.isComposing = batch != null && (batch.activeDisplayPath.isNotEmpty() || batch.hasOddTailKey || batch.items.isNotEmpty())
+            if (target == InputTarget.ASK_PANEL) askController?.syncBufferSnapshot()
             return true
         }
 
@@ -769,6 +844,7 @@ class TypeNeoImeServiceDelegate(
             KeyEvent.KEYCODE_SPACE -> {
                 if (topBarMachine.uiState.value.composingPhase != com.typeneo.ime.topbar.ComposingPhase.IDLE) {
                     topBarMachine.submitIntent(PendingIntentKind.SPACE_COMMIT, target = target)
+                    if (target == InputTarget.ASK_PANEL) askController?.syncBufferSnapshot()
                     true
                 } else {
                     false
@@ -777,6 +853,7 @@ class TypeNeoImeServiceDelegate(
 
             KeyEvent.KEYCODE_DEL -> {
                 if (topBarMachine.onBackspaceKeyInComposing(target = target)) {
+                    if (target == InputTarget.ASK_PANEL) askController?.syncBufferSnapshot()
                     true
                 } else {
                     false
@@ -789,77 +866,99 @@ class TypeNeoImeServiceDelegate(
 
     fun onDestroy() {
         // End ONLY this IME service's sessions; never close the shared TypeNeoAppGraph singleton rustCore!
+        if (clipListenerRegistered) {
+            systemClipboard.removeOnPrimaryClipChangedListener(clipChangedListener)
+            clipListenerRegistered = false
+        }
         engineAdapter.endAllSessions(SystemClock.elapsedRealtime())
-        floatCapsuleController?.destroy()
         scope.cancel()
     }
 
     private fun createKeyboardListener(): KeyboardEventListener = object : KeyboardEventListener {
         override fun onSoftKeyDown() {
-            topBarMachine.onActionDown()
+            topBarMachine.onActionDown(editorGuard.currentTarget())
         }
 
         override fun onSoftKeyUpOrCancel() {
-            topBarMachine.onActionUpOrCancel()
+            topBarMachine.onActionUpOrCancel(editorGuard.currentTarget())
         }
 
         override fun onZh14LetterKey(keyId: String, normX: Float, normY: Float) {
+            val target = editorGuard.currentTarget()
             val key = KeyInput.SoftKeyTouch(keyId, normX, normY, SystemClock.elapsedRealtime().toULong())
-            val batch = topBarMachine.onKeyInput(key)
-            keyboardView?.isComposing = batch != null && (batch.activeDisplayPath.isNotEmpty() || batch.hasOddTailKey)
+            val batch = topBarMachine.onKeyInput(key, target = target)
+            keyboardView?.isComposing = batch != null && (batch.activeDisplayPath.isNotEmpty() || batch.hasOddTailKey || batch.items.isNotEmpty())
+            if (target == InputTarget.ASK_PANEL) askController?.syncBufferSnapshot()
         }
 
         override fun onEn26LetterKey(ch: String) {
             val target = editorGuard.currentTarget()
             editorGuard.commitText(target, ch, 1)
-            evaluateSuffixAfterInput(ch)
-            refreshAutoCaps()
+            if (target == InputTarget.ASK_PANEL) {
+                askController?.syncBufferSnapshot()
+            } else {
+                evaluateSuffixAfterInput(ch)
+                refreshAutoCaps()
+            }
         }
 
         override fun onPunctuationKey(text: String) {
-            topBarMachine.submitIntent(PendingIntentKind.PUNCTUATION_AFTER_COMMIT, payload = text)
-            evaluateSuffixAfterInput(text)
-            refreshAutoCaps()
+            val target = editorGuard.currentTarget()
+            topBarMachine.submitIntent(PendingIntentKind.PUNCTUATION_AFTER_COMMIT, payload = text, target = target)
+            if (target == InputTarget.ASK_PANEL) {
+                askController?.syncBufferSnapshot()
+            } else {
+                evaluateSuffixAfterInput(text)
+                refreshAutoCaps()
+            }
         }
 
         override fun onSwipeUpSymbol(symbol: String) {
-            topBarMachine.submitIntent(PendingIntentKind.SWIPE_UP_SYMBOL_AFTER_COMMIT, payload = symbol)
-            evaluateSuffixAfterInput(symbol)
-            refreshAutoCaps()
+            val target = editorGuard.currentTarget()
+            topBarMachine.submitIntent(PendingIntentKind.SWIPE_UP_SYMBOL_AFTER_COMMIT, payload = symbol, target = target)
+            if (target == InputTarget.ASK_PANEL) {
+                askController?.syncBufferSnapshot()
+            } else {
+                evaluateSuffixAfterInput(symbol)
+                refreshAutoCaps()
+            }
         }
 
         override fun onSpaceTap() {
-            topBarMachine.submitIntent(PendingIntentKind.SPACE_COMMIT)
-            refreshAutoCaps()
+            val target = editorGuard.currentTarget()
+            topBarMachine.submitIntent(PendingIntentKind.SPACE_COMMIT, target = target)
+            if (target == InputTarget.ASK_PANEL) {
+                askController?.syncBufferSnapshot()
+            } else {
+                refreshAutoCaps()
+            }
         }
 
         override fun onSpaceCursorSwipe(deltaSteps: Int) {
-            editorGuard.moveCursorByGraphemes(editorGuard.currentTarget(), deltaSteps, extendSelection = false)
-            refreshAutoCaps()
+            val target = editorGuard.currentTarget()
+            editorGuard.moveCursorByGraphemes(target, deltaSteps, extendSelection = false)
+            if (target == InputTarget.ASK_PANEL) {
+                askController?.syncBufferSnapshot()
+            } else {
+                refreshAutoCaps()
+            }
         }
 
         override fun onVoiceStart() {
-            if (!currentPolicy.allowVoice) {
-                Toast.makeText(service, "当前输入框已禁用语音输入", Toast.LENGTH_SHORT).show()
-                return
-            }
-            val overlay = voiceOverlayView ?: return
-            overlay.syncLanguages(prefStore.prefs.value)
-            overlay.showOverlay()
-            voiceController.startVoiceSession(
-                hotwordProvider = hotwordProvider,
-                onAsrHandleReady = { txn, handle ->
-                    pcmRecorder.start(txn.voiceTxnId, txn.captureId, handle)
-                },
-            )
+            startVoiceInputWithPreflight(forAskPanel = false)
         }
 
         override fun onVoiceMove(rawX: Float, rawY: Float) {
-            voiceOverlayView?.handlePointerMove(rawX, rawY)
+            val overlay = voiceOverlayView ?: return
+            if (!overlay.isOverlayOpen || overlay.width == 0 || overlay.height == 0) return
+            val loc = IntArray(2)
+            overlay.getLocationOnScreen(loc)
+            overlay.handlePointerMove(rawX - loc[0], rawY - loc[1])
         }
 
         override fun onVoiceEnd(cancelled: Boolean) {
             val overlay = voiceOverlayView ?: return
+            if (!overlay.isOverlayOpen) return
             val selected = if (cancelled) {
                 overlay.handlePointerCancel()
             } else {
@@ -880,38 +979,62 @@ class TypeNeoImeServiceDelegate(
         }
 
         override fun onBackspaceTap() {
-            if (!topBarMachine.onBackspaceKeyInComposing()) {
-                val target = editorGuard.currentTarget()
+            val target = editorGuard.currentTarget()
+            if (!topBarMachine.onBackspaceKeyInComposing(target = target)) {
                 editorGuard.deleteGraphemesBefore(target, GraphemeCount(1))
-                val sg = suffixSuggester.onBackspace(
-                    policy = currentPolicy,
-                    isEmailBox = isEmailBox(currentEditorInfo),
-                    isUriBox = isUriBox(currentEditorInfo),
-                    readBeforeCursor = { max -> editorGuard.getTextBeforeCursor(target, max) },
-                )
-                topBarMachine.updateSuffixSuggestion(sg)
-                refreshAutoCaps()
+                if (target == InputTarget.ASK_PANEL) {
+                    askController?.syncBufferSnapshot()
+                } else {
+                    val sg = suffixSuggester.onBackspace(
+                        policy = currentPolicy,
+                        isEmailBox = isEmailBox(currentEditorInfo),
+                        isUriBox = isUriBox(currentEditorInfo),
+                        readBeforeCursor = { max -> editorGuard.getTextBeforeCursor(target, max) },
+                    )
+                    topBarMachine.updateSuffixSuggestion(sg)
+                    refreshAutoCaps()
+                }
+            } else if (target == InputTarget.ASK_PANEL) {
+                askController?.syncBufferSnapshot()
             }
         }
 
         override fun onBackspaceClearComposing() {
-            topBarMachine.onClearComposingWithSnapshot()
+            val target = editorGuard.currentTarget()
+            topBarMachine.onClearComposingWithSnapshot(target = target)
             keyboardView?.isComposing = false
+            if (target == InputTarget.ASK_PANEL) askController?.syncBufferSnapshot()
         }
 
         override fun onBackspaceUndoClear() {
-            val batch = topBarMachine.onUndoClear()
-            keyboardView?.isComposing = batch != null && (batch.activeDisplayPath.isNotEmpty() || batch.hasOddTailKey)
+            val target = editorGuard.currentTarget()
+            val batch = topBarMachine.onUndoClear(target = target)
+            keyboardView?.isComposing = batch != null && (batch.activeDisplayPath.isNotEmpty() || batch.hasOddTailKey || batch.items.isNotEmpty())
+            if (target == InputTarget.ASK_PANEL) askController?.syncBufferSnapshot()
         }
 
         override fun onIdleLeftSwipeBlocked() {
             Toast.makeText(service, "无待定编码（左滑不会误删草稿）", Toast.LENGTH_SHORT).show()
         }
 
+        override fun onBackspaceClearAllHostText() {
+            val target = editorGuard.currentTarget()
+            topBarMachine.onClearComposingWithSnapshot(target = target)
+            keyboardView?.isComposing = false
+            editorGuard.clearAllText(target)
+            if (target == InputTarget.ASK_PANEL) {
+                askController?.syncBufferSnapshot()
+            } else {
+                refreshAutoCaps()
+            }
+            Toast.makeText(service, "已清空输入框", Toast.LENGTH_SHORT).show()
+        }
+
         override fun onToggleLanguage() {
             val kbd = keyboardView ?: return
+            val target = editorGuard.currentTarget()
             if (kbd.mode == KeyboardMode.ZH_14) {
-                topBarMachine.submitIntent(PendingIntentKind.SWITCH_TO_EN)
+                topBarMachine.submitIntent(PendingIntentKind.SWITCH_TO_EN, target = target)
             } else {
                 kbd.mode = KeyboardMode.ZH_14
                 lastUserMode = KeyboardMode.ZH_14
@@ -919,21 +1042,29 @@ class TypeNeoImeServiceDelegate(
         }
 
         override fun onOpenSubPanel(panelId: SubPanelId) {
-            topBarMachine.submitIntent(PendingIntentKind.SWITCH_SUB_PANEL, targetPanel = panelId)
+            topBarMachine.submitIntent(
+                PendingIntentKind.SWITCH_SUB_PANEL,
+                targetPanel = panelId,
+                target = editorGuard.currentTarget(),
+            )
         }
 
         override fun onEnterOrResetKey() {
+            val target = editorGuard.currentTarget()
             if (topBarMachine.uiState.value.composingPhase != com.typeneo.ime.topbar.ComposingPhase.IDLE) {
-                topBarMachine.onClearComposingWithSnapshot()
+                topBarMachine.onClearComposingWithSnapshot(target = target)
                 keyboardView?.isComposing = false
+                if (target == InputTarget.ASK_PANEL) askController?.syncBufferSnapshot()
+            } else if (target == InputTarget.ASK_PANEL) {
+                askController?.sendPrompt()
             } else {
-                topBarMachine.submitIntent(PendingIntentKind.ENTER_ACTION)
+                topBarMachine.submitIntent(PendingIntentKind.ENTER_ACTION, target = target)
             }
         }
 
         override fun onSyllableRailSelected(code: String) {
             val slot = topBarMachine.uiState.value.tempSyllableSlot ?: 0
-            topBarMachine.onLockSyllable(slot, code)
+            topBarMachine.onLockSyllable(slot, code, target = editorGuard.currentTarget())
         }
 
         override fun onShiftStateChanged(state: EnShiftState) {
@@ -988,18 +1119,16 @@ class TypeNeoImeServiceDelegate(
             keyFontScale = prefs.keyFontScale
             allowVoice = policy.allowVoice
         }
-        subPanelContainer?.let { host ->
-            val targetH = KeyboardCanvasView.keyAreaHeightPx(prefs.heightTier, service.resources.displayMetrics.density)
-            if (host.layoutParams?.height != targetH) {
-                host.layoutParams = host.layoutParams?.apply { height = targetH }
-                    ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, targetH)
-            }
-        }
+        columnView?.alpha = prefs.opacity.coerceIn(0.6f, 1.0f)
+        applySubPanelContainerHandMode(prefs.handMode)
+        applySubPanelHeight(activeSubPanel)
         val isDark = prefs.darkMode
         columnView?.setBackgroundColor(if (isDark) 0xFF161920.toInt() else 0xFFEBEEF2.toInt())
         hairlineView?.setBackgroundColor(if (isDark) 0xFF2A303B.toInt() else 0xFFE5E7EB.toInt())
         topBarRow?.setBackgroundColor(if (isDark) 0xFF1D212A.toInt() else 0xFFF4F6F8.toInt())
         voiceOverlayView?.syncLanguages(prefs)
+        activeQuickMenuView?.updateTokens(currentThemeTokens())
+        activeQuickSubView?.render()
         renderTopBarState(topBarMachine.uiState.value)
     }
 
@@ -1025,17 +1154,18 @@ class TypeNeoImeServiceDelegate(
                     tokens = tokens,
                     showSyllableRail = showRail,
                     onSyllableClick = { slot, code, wasLocked ->
+                        val activeTarget = editorGuard.currentTarget()
                         if (wasLocked) {
-                            topBarMachine.onUnlockSlot(slot)
+                            topBarMachine.onUnlockSlot(slot, target = activeTarget)
                         } else {
-                            topBarMachine.onLockSyllable(slot, code)
+                            topBarMachine.onLockSyllable(slot, code, target = activeTarget)
                         }
                     },
                     onUnlockClick = { slot ->
-                        topBarMachine.onUnlockSlot(slot)
+                        topBarMachine.onUnlockSlot(slot, target = editorGuard.currentTarget())
                     },
                     onCandidateClick = { candId ->
-                        topBarMachine.onCandidateClicked(candId)
+                        topBarMachine.onCandidateClicked(candId, target = editorGuard.currentTarget())
                     },
                 )
                 exp.update(topBarMachine.uiState.value, tokens, showRail)
@@ -1063,60 +1193,94 @@ class TypeNeoImeServiceDelegate(
 
             SubPanelId.CURSOR_EDIT -> CursorPanelView(
                 service,
-                CursorPanelController(originatingTarget, editorGuard, clipboardStore, systemClipboard, subPanelHost),
-                tokens,
-            )
-
-            SubPanelId.CLIPBOARD -> ClipboardPanelView(
-                service,
-                ClipboardPanelController(
+                CursorPanelController(
                     originatingTarget = originatingTarget,
                     dispatcher = editorGuard,
                     clipboardStore = clipboardStore,
+                    systemClipboard = systemClipboard,
                     subPanelHost = subPanelHost,
-                    onLaunchBigBang = { text, target ->
-                        showBigBangPanel(text, target)
-                    },
+                    selectAllHandler = { t -> editorGuard.selectAll(t) },
+                    moveToBoundaryHandler = { t, toEnd, extend -> editorGuard.moveCursorToBoundary(t, toEnd, extend) },
+                    moveVerticalHandler = { t, down, extend -> editorGuard.moveCursorVertically(t, down, extend) },
+                    sensitiveDetector = { text -> privacySanitizer.sanitize(text, optionalRedactionRules()).redactions.isNotEmpty() },
                 ),
                 tokens,
             )
 
+            SubPanelId.CLIPBOARD -> {
+                syncSystemClipboardToStore()
+                ClipboardPanelView(
+                    context = service,
+                    controller = ClipboardPanelController(
+                        originatingTarget = originatingTarget,
+                        dispatcher = editorGuard,
+                        clipboardStore = clipboardStore,
+                        subPanelHost = subPanelHost,
+                        onLaunchBigBang = { text, target ->
+                            showBigBangPanel(text, target)
+                        },
+                    ),
+                    tokens = tokens,
+                    onSyncSystemClipboard = { syncSystemClipboardToStore(forceShowToast = true) },
+                ).also { activeClipboardView = it }
+            }
+
             SubPanelId.BIG_BANG -> {
-                val sample = clipboardStore.listByBucket(com.typeneo.contracts.ClipboardBucket.RECENT, 1)
-                    .firstOrNull()?.text ?: ""
-                showBigBangPanel(sample, originatingTarget)
+                val resolved = resolveBigBangSourceText(originatingTarget)
+                showBigBangPanel(resolved, originatingTarget)
                 return
             }
 
             SubPanelId.QUICK_MENU -> QuickMenuPanelView(
                 service,
-                QuickMenuController(
-                    originatingTarget = originatingTarget,
-                    prefStore = prefStore,
-                    phraseStore = phraseStore,
-                    dispatcher = editorGuard,
-                    subPanelHost = subPanelHost,
-                    feedbackController = keyFeedbackController,
-                    callbacks = object : QuickMenuCallbacks {
-                        override fun onOpenSettings() {
-                            val intent = Intent(service, SettingsActivity::class.java).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            runCatching { service.startActivity(intent) }
-                        }
+                createQuickMenuController(originatingTarget),
+                tokens,
+            ).also {
+                activeQuickMenuView = it
+                activeQuickSubView = null
+            }
 
-                        override fun onOpenByokSettings() = onOpenSettings()
-
-                        override fun onToggleFloatCapsule(desiredEnabled: Boolean) {
-                            floatCapsuleController?.setEnabled(desiredEnabled) {
-                                subPanelHost.showToast("未授予悬浮窗权限，已保持关闭")
-                            }
-                            syncFloatCapsule()
+            SubPanelId.QUICK_SUB -> {
+                val subId = activeQuickSubId ?: QuickMenuItemId.SIZE
+                val ctrl = createQuickMenuController(originatingTarget)
+                QuickSubPanelView(
+                    context = service,
+                    itemId = subId,
+                    controller = ctrl,
+                    tokens = tokens,
+                    activeThinkLabelProvider = {
+                        val binding = byokGateway.getBinding(AiScene.THINK_REWRITE_ASK)
+                        if (binding is RouteBinding.Provider) {
+                            byokGateway.listProviders().firstOrNull { it.id == binding.providerId }?.name ?: binding.providerId
+                        } else {
+                            "未配置"
                         }
                     },
-                ),
-                tokens,
-            )
+                    configuredByokProviders = {
+                        val activeThink = (byokGateway.getBinding(AiScene.THINK_REWRITE_ASK) as? RouteBinding.Provider)?.providerId
+                        byokGateway.listProviders()
+                            .filter { !it.credRef.isNullOrBlank() }
+                            .map { p ->
+                                QuickByokProviderOption(
+                                    id = p.id,
+                                    name = p.name,
+                                    modelId = p.chatModelId,
+                                    isActiveThink = p.id == activeThink,
+                                )
+                            }
+                    },
+                    onSelectThinkProvider = { providerId ->
+                        byokGateway.bindScene(AiScene.THINK_REWRITE_ASK, RouteBinding.Provider(providerId))
+                        Toast.makeText(service, "已切换 AI 推理供应商", Toast.LENGTH_SHORT).show()
+                    },
+                    onOpenByokSettings = { openSettingsRoute(SettingsViewRoute.BYOK_GATEWAY) },
+                    systemClipboardProvider = { systemClipboard.getText() },
+                    currentInputTextProvider = { readCurrentInputTextForPhrase(originatingTarget) },
+                ).also {
+                    activeQuickSubView = it
+                    activeQuickMenuView = null
+                }
+            }
 
             SubPanelId.REWRITE -> {
                 val ctrl = RewritePanelController(
@@ -1128,9 +1292,17 @@ class TypeNeoImeServiceDelegate(
                     systemClipboard = systemClipboard,
                     clipboardStore = clipboardStore,
                     subPanelHost = subPanelHost,
+                    selectRangeHandler = { t, s, e -> editorGuard.setSelection(t, s, e) },
+                    onStateChanged = { st -> scope.launch { activeRewriteView?.render(st) } },
                 )
                 ctrl.open()
-                RewritePanelView(service, ctrl, tokens)
+                RewritePanelView(
+                    context = service,
+                    controller = ctrl,
+                    tokens = tokens,
+                    onOpenByokSettings = { openSettingsRoute(SettingsViewRoute.BYOK_GATEWAY) },
+                    onReadClipboardText = { systemClipboard.getText() },
+                ).also { activeRewriteView = it }
             }
 
             SubPanelId.ASK_AI -> {
@@ -1151,9 +1323,22 @@ class TypeNeoImeServiceDelegate(
                         editorGuard.switchTarget(nextTarget)
                         topBarMachine.switchTarget(nextTarget)
                     },
+                    onStateChanged = { st -> scope.launch { activeAskView?.render(st) } },
                 ).also { askController = it }
+                val askView = AskAiPanelView(
+                    context = service,
+                    controller = ctrl,
+                    tokens = tokens,
+                    byokConfiguredProvider = { byokGateway.getBinding(AiScene.THINK_REWRITE_ASK) != RouteBinding.Unconfigured },
+                    onOpenByokSettings = { openSettingsRoute(SettingsViewRoute.BYOK_GATEWAY) },
+                    onVoiceClick = {
+                        startVoiceInputWithPreflight(forAskPanel = true)
+                    },
+                ).also { activeAskView = it }
                 ctrl.open()
-                AskAiPanelView(service, ctrl, tokens)
+                openAskHeader(ctrl)
+                askView.render(ctrl.uiState)
+                askView
             }
 
             else -> return
@@ -1166,12 +1351,14 @@ class TypeNeoImeServiceDelegate(
             returnToAskOnClose = true
         }
         activeSubPanel = panelId
-        val targetH = KeyboardCanvasView.keyAreaHeightPx(
-            prefStore.prefs.value.heightTier,
-            service.resources.displayMetrics.density,
-        )
-        host.layoutParams = host.layoutParams?.apply { height = targetH }
-            ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, targetH)
+        if (panelId != SubPanelId.CLIPBOARD) activeClipboardView = null
+        if (panelId != SubPanelId.REWRITE) activeRewriteView = null
+        if (panelId != SubPanelId.ASK_AI) activeAskView = null
+        if (panelId != SubPanelId.QUICK_MENU) activeQuickMenuView = null
+        if (panelId != SubPanelId.QUICK_SUB) activeQuickSubView = null
+
+        applySubPanelContainerHandMode(prefStore.prefs.value.handMode)
+        applySubPanelHeight(panelId)
         host.removeAllViews()
         host.addView(
             view,
@@ -1181,7 +1368,10 @@ class TypeNeoImeServiceDelegate(
             ),
         )
         host.visibility = View.VISIBLE
-        keyboardView?.visibility = if (panelId == SubPanelId.ASK_AI) View.VISIBLE else View.GONE
+        keyboardView?.visibility = when (panelId) {
+            SubPanelId.ASK_AI -> if (askController?.uiState?.isKeyboardDocked == true) View.VISIBLE else View.GONE
+            else -> View.GONE
+        }
     }
 
     private fun showBigBangPanel(sourceText: String, target: InputTarget) {
@@ -1189,13 +1379,17 @@ class TypeNeoImeServiceDelegate(
         val tokens = currentThemeTokens()
         val ctrl = BigBangSelectionController(target, sourceText)
         val view = BigBangPanelView(service, ctrl, editorGuard, clipboardStore, systemClipboard, subPanelHost, tokens)
+        if (target == InputTarget.ASK_PANEL && askController?.uiState?.isOpen == true) {
+            returnToAskOnClose = true
+        }
         activeSubPanel = SubPanelId.BIG_BANG
-        val targetH = KeyboardCanvasView.keyAreaHeightPx(
-            prefStore.prefs.value.heightTier,
-            service.resources.displayMetrics.density,
-        )
-        host.layoutParams = host.layoutParams?.apply { height = targetH }
-            ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, targetH)
+        activeClipboardView = null
+        activeRewriteView = null
+        activeAskView = null
+        activeQuickMenuView = null
+        activeQuickSubView = null
+        applySubPanelContainerHandMode(prefStore.prefs.value.handMode)
+        applySubPanelHeight(SubPanelId.BIG_BANG)
         host.removeAllViews()
         host.addView(
             view,
@@ -1370,18 +1564,77 @@ class TypeNeoImeServiceDelegate(
                     textSize = 13.5f
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(textColor)
-                    setPadding(dp(8, density), 0, dp(8, density), 0)
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setPadding(dp(8, density), 0, dp(6, density), 0)
                 }
+                candRow.addView(title)
+
+                val statusTag = state.subPanelTag
+                if (!statusTag.isNullOrBlank()) {
+                    val tagView = TextView(service).apply {
+                        text = statusTag
+                        textSize = 10.5f
+                        setTextColor(subColor)
+                        setPadding(dp(6, density), dp(2, density), dp(6, density), dp(2, density))
+                        background = GradientDrawable().apply {
+                            cornerRadius = 999f * density
+                            setColor(surfaceColor)
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginEnd = dp(4, density) }
+                    }
+                    candRow.addView(tagView)
+                }
+
+                candRow.addView(View(service).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+                })
+
+                val actionTag = state.subPanelActionTag
+                if (!actionTag.isNullOrBlank()) {
+                    val actionBtn = TextView(service).apply {
+                        text = actionTag
+                        textSize = 11.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(accentColor)
+                        setPadding(dp(9, density), dp(3, density), dp(9, density), dp(3, density))
+                        background = GradientDrawable().apply {
+                            cornerRadius = 999f * density
+                            setColor(accentSoftColor)
+                        }
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { marginEnd = dp(6, density) }
+                        setOnClickListener {
+                            when (state.activePanel) {
+                                SubPanelId.ASK_AI -> askController?.startNewChat()
+                                SubPanelId.QUICK_MENU -> openSettingsRoute(SettingsViewRoute.OVERVIEW)
+                                else -> Unit
+                            }
+                        }
+                    }
+                    candRow.addView(actionBtn)
+                }
+
                 val backBtn = TextView(service).apply {
-                    text = "返回"
+                    text = state.subPanelCloseLabel
                     textSize = 12.5f
                     setTextColor(subColor)
                     gravity = Gravity.CENTER
-                    setPadding(dp(12, density), dp(4, density), dp(12, density), dp(4, density))
-                    setOnClickListener { subPanelHost.closeToActiveKeyboard() }
+                    setPadding(dp(10, density), dp(4, density), dp(10, density), dp(4, density))
+                    setOnClickListener {
+                        when (state.activePanel) {
+                            SubPanelId.QUICK_SUB -> {
+                                activeQuickSubId = null
+                                openToolPanel(SubPanelId.QUICK_MENU)
+                            }
+                            SubPanelId.ASK_AI -> askController?.collapse()
+                            else -> subPanelHost.closeToActiveKeyboard()
+                        }
+                    }
                 }
-                candRow.addView(title)
                 candRow.addView(backBtn)
             }
 
@@ -1509,7 +1762,9 @@ class TypeNeoImeServiceDelegate(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                     ).apply { marginEnd = dp(3, density) }
                     if (!seg.isOddTail) {
-                        setOnClickListener { topBarMachine.openSpotEdit(seg.slot) }
+                        setOnClickListener {
+                            topBarMachine.openSpotEdit(seg.slot, target = editorGuard.currentTarget())
+                        }
                     }
                 }
                 pyStrip.addView(tv)
@@ -1558,8 +1813,9 @@ class TypeNeoImeServiceDelegate(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                     ).apply { marginEnd = dp(4, density) }
                     setOnClickListener {
-                        topBarMachine.onUnlockSlot(tempSlot)
-                        topBarMachine.closeSpotEdit()
+                        val activeTarget = editorGuard.currentTarget()
+                        topBarMachine.onUnlockSlot(tempSlot, target = activeTarget)
+                        topBarMachine.closeSpotEdit(target = activeTarget)
                     }
                 }
                 row.addView(unlockChip)
@@ -1581,12 +1837,13 @@ class TypeNeoImeServiceDelegate(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                     ).apply { marginEnd = dp(4, density) }
                     setOnClickListener {
+                        val activeTarget = editorGuard.currentTarget()
                         if (opt.isLocked) {
-                            topBarMachine.onUnlockSlot(tempSlot)
+                            topBarMachine.onUnlockSlot(tempSlot, target = activeTarget)
                         } else {
-                            topBarMachine.onLockSyllable(tempSlot, opt.code)
+                            topBarMachine.onLockSyllable(tempSlot, opt.code, target = activeTarget)
                         }
-                        topBarMachine.closeSpotEdit()
+                        topBarMachine.closeSpotEdit(target = activeTarget)
                     }
                 }
                 row.addView(chip)
@@ -1602,6 +1859,260 @@ class TypeNeoImeServiceDelegate(
 
         // Undo chip shown above TopBar after Reset ("重输")
         undoFloat.visibility = if (state.showUndoChip) View.VISIBLE else View.GONE
+
+        if (state.target == InputTarget.ASK_PANEL && activeSubPanel == SubPanelId.ASK_AI) {
+            activeAskView?.render()
+        }
+    }
+
+    private fun startVoiceInputWithPreflight(forAskPanel: Boolean) {
+        if (!currentPolicy.allowVoice) {
+            Toast.makeText(service, "当前输入框已禁用语音输入", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!PermissionProxyActivity.isPermissionGranted(service, RuntimePermissionKind.RECORD_AUDIO)) {
+            Toast.makeText(service, "请先授予麦克风权限以使用语音输入", Toast.LENGTH_SHORT).show()
+            PermissionProxyActivity.AndroidPermissionProxy(service).requestPermission(
+                RuntimePermissionKind.RECORD_AUDIO,
+                "语音输入需要麦克风权限",
+            ) { granted ->
+                scope.launch {
+                    val msg = if (granted) {
+                        "麦克风权限已授予，请再次长按空格使用语音输入"
+                    } else {
+                        "未授予麦克风权限，无法使用语音输入"
+                    }
+                    Toast.makeText(service, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+        val route = byokGateway.resolveEffectiveRoute(AiScene.ONLINE_ASR)
+        if (!route.isAvailable) {
+            Toast.makeText(
+                service,
+                "当前语音引擎不可用（${route.reason}），请在 设置 → AI 与语音网关 配置语音引擎",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        if (route.actualScope == AsrScopeTag.SYSTEM_ASR && !SpeechRecognizer.isRecognitionAvailable(service)) {
+            Toast.makeText(
+                service,
+                "本机未安装系统语音识别服务，请在 设置 → AI 与语音网关 绑定 MiniMax / 智谱 ASR 或下载离线语音包",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        if (forAskPanel && editorGuard.currentTarget() != InputTarget.ASK_PANEL) {
+            editorGuard.switchTarget(InputTarget.ASK_PANEL)
+            topBarMachine.switchTarget(InputTarget.ASK_PANEL)
+        }
+        val overlay = voiceOverlayView ?: return
+        val density = service.resources.displayMetrics.density
+        val kbdH = keyboardView?.height?.takeIf { it > 0 }
+            ?: dp(prefStore.prefs.value.heightTier.totalHeightDp, density)
+        val txn = voiceController.startVoiceSession(
+            hotwordProvider = hotwordProvider,
+            onAsrHandleReady = { activeTxn, handle ->
+                pcmRecorder.start(activeTxn.voiceTxnId, activeTxn.captureId, handle)
+            },
+        )
+        if (!txn.isTerminated) {
+            overlay.syncLanguages(prefStore.prefs.value)
+            overlay.updateLiveText("正在聆听，实时转写中...", 0)
+            overlay.elevation = 12f * density
+            overlay.showOverlay(minHeightPx = dp(320, density), hostKeyboardHeightPx = kbdH)
+            overlay.bringToFront()
+            overlay.requestLayout()
+            rootFrame?.requestLayout()
+        }
+    }
+
+    private fun openSettingsRoute(route: SettingsViewRoute) {
+        val intent = SettingsActivity.createIntent(service, route).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { service.startActivity(intent) }
+    }
+
+    private fun createQuickMenuController(originatingTarget: InputTarget): QuickMenuController =
+        QuickMenuController(
+            originatingTarget = originatingTarget,
+            prefStore = prefStore,
+            phraseStore = phraseStore,
+            dispatcher = editorGuard,
+            subPanelHost = subPanelHost,
+            feedbackController = keyFeedbackController,
+            callbacks = object : QuickMenuCallbacks {
+                override fun onOpenSettings() = openSettingsRoute(SettingsViewRoute.OVERVIEW)
+
+                override fun onOpenByokSettings() {
+                    activeQuickSubId = QuickMenuItemId.BYOK
+                    topBarMachine.openSubPanelHeader(
+                        SubPanelId.QUICK_SUB,
+                        QuickMenuItemId.BYOK.label,
+                        closeLabel = "返回菜单",
+                    )
+                    showSubPanel(SubPanelId.QUICK_SUB, originatingTarget)
+                }
+
+                override fun onOpenQuickSub(itemId: QuickMenuItemId, label: String) {
+                    activeQuickSubId = itemId
+                    topBarMachine.openSubPanelHeader(
+                        SubPanelId.QUICK_SUB,
+                        label,
+                        closeLabel = "返回菜单",
+                    )
+                    showSubPanel(SubPanelId.QUICK_SUB, originatingTarget)
+                }
+
+                override fun onToggleFloatCapsule(desiredEnabled: Boolean) {
+                    floatCapsuleController?.setEnabled(desiredEnabled) {
+                        subPanelHost.showToast("未授予悬浮窗权限，已保持关闭")
+                    }
+                    syncFloatCapsule()
+                    activeQuickMenuView?.render()
+                }
+            },
+        )
+
+    private fun openAskHeader(ctrl: AskAiPanelController?) {
+        val title = if (ctrl?.uiState?.isIncognitoSingleTurn == true) "问 AI · 无痕单轮" else "问 AI"
+        topBarMachine.openSubPanelHeader(
+            panelId = SubPanelId.ASK_AI,
+            title = title,
+            actionTag = "新对话",
+            closeLabel = "收起",
+        )
+    }
+
+    private fun applySubPanelHeight(
+        panelId: SubPanelId,
+        expandedOverride: Boolean? = null,
+        dockedOverride: Boolean? = null,
+    ) {
+        val host = subPanelContainer ?: return
+        val d = service.resources.displayMetrics.density
+        val prefs = prefStore.prefs.value
+        val baseKeyH = KeyboardCanvasView.keyAreaHeightPx(prefs.heightTier, d)
+        val screenH = service.resources.displayMetrics.heightPixels.coerceAtLeast(baseKeyH + dp(120, d))
+        val maxSafeH = (screenH * 0.62f).toInt().coerceAtLeast(baseKeyH)
+        val targetH = if (panelId == SubPanelId.ASK_AI) {
+            val isExpanded = expandedOverride ?: (askController?.uiState?.isExpanded == true)
+            val isDocked = dockedOverride ?: (askController?.uiState?.isKeyboardDocked == true)
+            val topBarH = dp(KeyboardCanvasView.TOP_BAR_HEIGHT_DP + KeyboardCanvasView.HAIRLINE_HEIGHT_DP, d)
+            when {
+                isDocked -> {
+                    val roomForPanel = (screenH - baseKeyH - topBarH - dp(24, d)).coerceAtLeast(dp(110, d))
+                    dp(196, d).coerceAtMost(roomForPanel)
+                }
+                isExpanded -> dp(448, d).coerceAtMost(maxSafeH)
+                else -> baseKeyH
+            }
+        } else {
+            baseKeyH
+        }
+        val lp = host.layoutParams as? LinearLayout.LayoutParams
+            ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, targetH)
+        if (lp.height != targetH) {
+            lp.height = targetH
+            host.layoutParams = lp
+        }
+    }
+
+    private fun applySubPanelContainerHandMode(handMode: HandModePref) {
+        val host = subPanelContainer ?: return
+        val screenW = service.resources.displayMetrics.widthPixels
+        val lp = host.layoutParams as? LinearLayout.LayoutParams
+            ?: LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        when (handMode) {
+            HandModePref.LEFT -> {
+                lp.width = if (screenW > 0) (screenW * 0.84f).toInt() else ViewGroup.LayoutParams.MATCH_PARENT
+                lp.gravity = Gravity.START
+            }
+            HandModePref.RIGHT -> {
+                lp.width = if (screenW > 0) (screenW * 0.84f).toInt() else ViewGroup.LayoutParams.MATCH_PARENT
+                lp.gravity = Gravity.END
+            }
+            HandModePref.OFF -> {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT
+                lp.gravity = Gravity.START
+            }
+        }
+        host.layoutParams = lp
+    }
+
+    private fun syncSystemClipboardToStore(forceShowToast: Boolean = false) {
+        val text = systemClipboard.getText()?.trim().orEmpty()
+        if (text.isEmpty()) {
+            if (forceShowToast) Toast.makeText(service, "系统剪贴板为空", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!currentPolicy.allowClipHistoryWrite) {
+            if (forceShowToast) Toast.makeText(service, "当前输入框已禁止写入剪贴板历史", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (systemClipboard.isCurrentClipSensitive()) {
+            if (forceShowToast) Toast.makeText(service, "系统已标记为敏感内容，已跳过记录", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val top = clipboardStore.listByBucket(ClipboardBucket.RECENT, 1).firstOrNull()
+        val shouldRecord = text != lastSyncedClipText || (forceShowToast && top?.text != text)
+        if (shouldRecord) {
+            val isSensitive = privacySanitizer.sanitize(text, optionalRedactionRules()).redactions.isNotEmpty()
+            clipboardStore.recordCopy(text, isSensitive, currentPolicy)
+            lastSyncedClipText = text
+            if (activeSubPanel == SubPanelId.CLIPBOARD) {
+                activeClipboardView?.render()
+            }
+            if (forceShowToast) Toast.makeText(service, "已同步系统剪贴板", Toast.LENGTH_SHORT).show()
+        } else if (forceShowToast) {
+            Toast.makeText(service, "剪贴板已是最新", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun optionalRedactionRules(): Set<RedactionRuleKind> =
+        if (prefStore.prefs.value.optionalEmailRedactionOn) setOf(RedactionRuleKind.EMAIL) else emptySet()
+
+    private fun resolveBigBangSourceText(target: InputTarget): String {
+        val scope = contextProvider.readForRewrite(target, currentPolicy)
+        val fromHost = when (scope) {
+            is ScopedRead.PartialSnippet -> scope.selectedText.trim()
+            is ScopedRead.FullText -> {
+                val sel = editorGuard.snapshot(target).selection
+                if (sel != null && sel.start != sel.end) {
+                    val s = minOf(sel.start, sel.end).coerceIn(0, scope.text.length)
+                    val e = maxOf(sel.start, sel.end).coerceIn(s, scope.text.length)
+                    scope.text.substring(s, e).trim().ifBlank { scope.text.trim() }
+                } else {
+                    scope.text.trim()
+                }
+            }
+            is ScopedRead.Unreadable -> ""
+        }
+        if (fromHost.isNotEmpty()) return fromHost
+        val fromSys = systemClipboard.getText()?.trim().orEmpty()
+        if (fromSys.isNotEmpty()) return fromSys
+        return clipboardStore.listByBucket(ClipboardBucket.RECENT, 1).firstOrNull()?.text.orEmpty()
+    }
+
+    private fun readCurrentInputTextForPhrase(target: InputTarget): String {
+        val scope = contextProvider.readForRewrite(target, currentPolicy)
+        return when (scope) {
+            is ScopedRead.PartialSnippet -> scope.selectedText.trim()
+            is ScopedRead.FullText -> {
+                val sel = editorGuard.snapshot(target).selection
+                if (sel != null && sel.start != sel.end) {
+                    val s = minOf(sel.start, sel.end).coerceIn(0, scope.text.length)
+                    val e = maxOf(sel.start, sel.end).coerceIn(s, scope.text.length)
+                    scope.text.substring(s, e).trim()
+                } else {
+                    scope.text.trim()
+                }
+            }
+            is ScopedRead.Unreadable -> ""
+        }
     }
 
     private fun hasHostSelection(): Boolean = runCatching {
@@ -1658,7 +2169,15 @@ class TypeNeoImeServiceDelegate(
     }
 
     private fun openToolPanel(panelId: SubPanelId) {
-        topBarMachine.openSubPanelHeader(panelId, panelLabel(panelId))
+        when (panelId) {
+            SubPanelId.QUICK_MENU -> topBarMachine.openSubPanelHeader(
+                panelId = panelId,
+                title = panelLabel(panelId),
+                tag = if (prefStore.prefs.value.workerEnabled) ":ai_worker" else null,
+            )
+            SubPanelId.ASK_AI -> openAskHeader(askController)
+            else -> topBarMachine.openSubPanelHeader(panelId, panelLabel(panelId))
+        }
         subPanelHost.openPanel(panelId, preserveTarget = true)
     }
 

@@ -11,6 +11,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import com.typeneo.contracts.AsrScopeTag
 import com.typeneo.contracts.AsrStreamListener
+import com.typeneo.contracts.ProviderConfig
 import com.typeneo.contracts.worker.IAiWorkerService
 import com.typeneo.contracts.worker.IAsrWorkerCallback
 import okhttp3.Call
@@ -19,12 +20,15 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
@@ -32,6 +36,24 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Speaker-attributed utterance segment parsed from diarization-capable ASR APIs.
+ */
+data class DiarizedSegment(
+    val speaker: String,
+    val text: String,
+    val startMs: Long = 0L,
+    val endMs: Long = 0L,
+)
+
+/**
+ * Result of a WAV cloud transcription call, optionally containing speaker diarization segments.
+ */
+data class AsrTranscribeResult(
+    val text: String,
+    val segments: List<DiarizedSegment> = emptyList(),
+)
 
 /**
  * Callback events emitted by [SystemSpeechRecognizerPort] (Android native `SpeechRecognizer`).
@@ -820,29 +842,27 @@ class AndroidAsrSessionTransport(
             bitsPerSample = PCM_BIT_DEPTH,
         )
 
-        val multipartBuilder = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart(
-                "file",
-                "audio.wav",
-                wavBytes.toRequestBody(WAV_MEDIA_TYPE),
+        val request = try {
+            buildCloudAsrRequest(
+                provider = provider,
+                apiKey = apiKey,
+                asrModel = asrModel,
+                wavBytes = wavBytes,
+                hotwords = hotwords,
+                requestSpeakerInfo = false,
             )
-            .addFormDataPart("model", asrModel)
-
-        val filteredPrompt = hotwords
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString(", ")
-        if (filteredPrompt.isNotEmpty()) {
-            multipartBuilder.addFormDataPart("prompt", filteredPrompt)
+        } catch (e: Throwable) {
+            if (session.terminated.compareAndSet(false, true)) {
+                cloudSessions.remove(key, session)
+                listener.onIncompleteOrFailed(
+                    session.voiceTxnId,
+                    session.captureId,
+                    null,
+                    "CLOUD_ASR_BUILD_ERROR: ${e.message ?: e::class.java.simpleName}",
+                )
+            }
+            return
         }
-
-        val endpoint = "${ByokGateway.normalizeBaseUrl(provider.baseUrl)}/audio/transcriptions"
-        val request = Request.Builder()
-            .url(endpoint)
-            .addHeader("Authorization", "Bearer $apiKey")
-            .post(multipartBuilder.build())
-            .build()
 
         val call = httpClient.newCall(request)
         session.httpCall = call
@@ -868,9 +888,27 @@ class AndroidAsrSessionTransport(
                     return
                 }
 
+                val doubaoStatus = if (resolveCloudAsrKind(provider, asrModel) == CloudAsrProviderKind.DOUBAO_FLASH) {
+                    response.header("X-Api-Status-Code")?.takeIf { it.isNotBlank() && it != "20000000" }
+                } else {
+                    null
+                }
+                if (doubaoStatus != null) {
+                    if (session.terminated.compareAndSet(false, true)) {
+                        cloudSessions.remove(key, session)
+                        listener.onIncompleteOrFailed(
+                            session.voiceTxnId,
+                            session.captureId,
+                            null,
+                            "DOUBAO_ASR_STATUS_$doubaoStatus: ${response.header("X-Api-Message").orEmpty()}",
+                        )
+                    }
+                    return
+                }
+
                 val bodyText = response.body?.string().orEmpty()
-                val text = extractTranscriptText(bodyText)
-                if (text == null) {
+                val parsed = parseCloudAsrResponse(provider, asrModel, bodyText)
+                if (parsed == null) {
                     if (session.terminated.compareAndSet(false, true)) {
                         cloudSessions.remove(key, session)
                         listener.onIncompleteOrFailed(
@@ -888,7 +926,7 @@ class AndroidAsrSessionTransport(
                     listener.onFinal(
                         session.voiceTxnId,
                         session.captureId,
-                        text,
+                        parsed.text,
                         monotonicClockMs(),
                     )
                 }
@@ -905,6 +943,79 @@ class AndroidAsrSessionTransport(
             }
         } finally {
             session.httpCall = null
+        }
+    }
+
+    /**
+     * One-shot WAV transcription reusing the same multi-provider cloud ASR dispatch
+     * (SiliconFlow SenseVoice, Alibaba DashScope Qwen3-ASR, Volcengine Doubao Flash ASR
+     * with native speaker diarization, MiniMax speech_to_text, and OpenAI-compatible endpoints).
+     */
+    fun transcribeWavWithSpeakers(
+        wavBytes: ByteArray,
+        providerId: String,
+        hotwords: List<String> = emptyList(),
+    ): Result<AsrTranscribeResult> {
+        if (wavBytes.isEmpty()) {
+            return Result.failure(IllegalArgumentException("EMPTY_AUDIO"))
+        }
+        val auth = gateway.resolveAuthorizedCredential(providerId)
+        if (auth is CredentialAuthResult.Denied) {
+            return Result.failure(IllegalStateException("${auth.errorKind}: ${auth.detail}"))
+        }
+        val (provider, apiKey) = auth as CredentialAuthResult.Authorized
+        val asrModel = provider.asrModelId?.takeIf { it.isNotBlank() }
+            ?: return Result.failure(IllegalStateException("UNSUPPORTED_ASR: Provider '$providerId' has no asrModelId"))
+
+        return try {
+            val request = buildCloudAsrRequest(
+                provider = provider,
+                apiKey = apiKey,
+                asrModel = asrModel,
+                wavBytes = wavBytes,
+                hotwords = hotwords,
+                requestSpeakerInfo = true,
+            )
+            httpClient.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    // MiniMax verbose_json graceful fallback to json if server rejects verbose_json
+                    if (resolveCloudAsrKind(provider, asrModel) == CloudAsrProviderKind.MINIMAX && response.code == 400) {
+                        val retryReq = buildCloudAsrRequest(
+                            provider = provider,
+                            apiKey = apiKey,
+                            asrModel = asrModel,
+                            wavBytes = wavBytes,
+                            hotwords = hotwords,
+                            requestSpeakerInfo = false,
+                        )
+                        httpClient.newCall(retryReq).execute().use { retryResp ->
+                            if (!retryResp.isSuccessful) {
+                                return Result.failure(IOException("CLOUD_ASR_HTTP_${retryResp.code}: ${retryResp.message}"))
+                            }
+                            val retryBody = retryResp.body?.string().orEmpty()
+                            val parsed = parseCloudAsrResponse(provider, asrModel, retryBody)
+                                ?: return Result.failure(IOException("CLOUD_ASR_INVALID_RESPONSE"))
+                            return Result.success(parsed)
+                        }
+                    }
+                    val errorKind = ByokGateway.mapHttpStatusToErrorKind(response.code)
+                    return Result.failure(IOException("CLOUD_ASR_HTTP_${response.code} ($errorKind): ${response.message}"))
+                }
+                val doubaoStatus = if (resolveCloudAsrKind(provider, asrModel) == CloudAsrProviderKind.DOUBAO_FLASH) {
+                    response.header("X-Api-Status-Code")?.takeIf { it.isNotBlank() && it != "20000000" }
+                } else {
+                    null
+                }
+                if (doubaoStatus != null) {
+                    return Result.failure(IOException("DOUBAO_ASR_STATUS_$doubaoStatus: ${response.header("X-Api-Message").orEmpty()}"))
+                }
+                val parsed = parseCloudAsrResponse(provider, asrModel, bodyText)
+                    ?: return Result.failure(IOException("CLOUD_ASR_INVALID_RESPONSE"))
+                Result.success(parsed)
+            }
+        } catch (e: Throwable) {
+            Result.failure(e)
         }
     }
 
@@ -938,6 +1049,288 @@ class AndroidAsrSessionTransport(
         const val WAV_HEADER_SIZE_BYTES = 44
         private const val PIPE_READ_BUFFER_SIZE = 4096
         private val WAV_MEDIA_TYPE = "audio/wav".toMediaType()
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        enum class CloudAsrProviderKind {
+            SILICONFLOW,
+            DASHSCOPE_QWEN3,
+            DOUBAO_FLASH,
+            MINIMAX,
+            OPENAI_COMPAT,
+        }
+
+        internal fun resolveCloudAsrKind(
+            provider: ProviderConfig,
+            asrModel: String,
+        ): CloudAsrProviderKind {
+            val normalized = ByokGateway.normalizeBaseUrl(provider.baseUrl)
+            val host = runCatching { java.net.URI(normalized).host.orEmpty() }.getOrDefault("")
+            return when {
+                provider.id.equals("doubao_asr", ignoreCase = true) ||
+                    host.contains("openspeech.bytedance.com", ignoreCase = true) ||
+                    asrModel.contains("bigasr", ignoreCase = true) -> CloudAsrProviderKind.DOUBAO_FLASH
+
+                provider.id.equals("dashscope", ignoreCase = true) ||
+                    host.contains("dashscope.aliyuncs.com", ignoreCase = true) ||
+                    asrModel.contains("qwen3-asr", ignoreCase = true) ||
+                    asrModel.contains("qwen-audio", ignoreCase = true) -> CloudAsrProviderKind.DASHSCOPE_QWEN3
+
+                provider.id.equals("siliconflow", ignoreCase = true) ||
+                    host.contains("siliconflow.cn", ignoreCase = true) -> CloudAsrProviderKind.SILICONFLOW
+
+                provider.id.equals("minimax", ignoreCase = true) ||
+                    host.contains("minimax", ignoreCase = true) ||
+                    asrModel.startsWith("asr-", ignoreCase = true) -> CloudAsrProviderKind.MINIMAX
+
+                else -> CloudAsrProviderKind.OPENAI_COMPAT
+            }
+        }
+
+        internal fun buildCloudAsrRequest(
+            provider: ProviderConfig,
+            apiKey: String,
+            asrModel: String,
+            wavBytes: ByteArray,
+            hotwords: List<String>,
+            requestSpeakerInfo: Boolean,
+        ): Request {
+            val normalized = ByokGateway.normalizeBaseUrl(provider.baseUrl)
+            val kind = resolveCloudAsrKind(provider, asrModel)
+            return when (kind) {
+                CloudAsrProviderKind.DASHSCOPE_QWEN3 -> {
+                    val endpoint = if (normalized.endsWith("/chat/completions", ignoreCase = true)) {
+                        normalized
+                    } else {
+                        "$normalized/chat/completions"
+                    }
+                    val b64 = Base64.getEncoder().encodeToString(wavBytes)
+                    val contentArr = JSONArray().put(
+                        JSONObject()
+                            .put("type", "input_audio")
+                            .put(
+                                "input_audio",
+                                JSONObject()
+                                    .put("data", "data:audio/wav;base64,$b64")
+                                    .put("format", "wav"),
+                            ),
+                    )
+                    val body = JSONObject()
+                        .put("model", asrModel.ifBlank { "qwen3-asr-flash" })
+                        .put(
+                            "messages",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("role", "user")
+                                    .put("content", contentArr),
+                            ),
+                        )
+                        .put(
+                            "asr_options",
+                            JSONObject().put("enable_itn", true),
+                        )
+                    Request.Builder()
+                        .url(endpoint)
+                        .addHeader("Authorization", "Bearer $apiKey")
+                        .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+                        .build()
+                }
+
+                CloudAsrProviderKind.DOUBAO_FLASH -> {
+                    val endpoint = if (normalized.endsWith("/recognize/flash", ignoreCase = true)) {
+                        normalized
+                    } else {
+                        "$normalized/recognize/flash"
+                    }
+                    val b64 = Base64.getEncoder().encodeToString(wavBytes)
+                    val body = JSONObject()
+                        .put("user", JSONObject().put("uid", "typeneo"))
+                        .put(
+                            "audio",
+                            JSONObject()
+                                .put("format", "wav")
+                                .put("codec", "raw")
+                                .put("data", b64),
+                        )
+                        .put(
+                            "request",
+                            JSONObject()
+                                .put("model_name", "bigmodel")
+                                .put("enable_itn", true)
+                                .put("enable_punc", true)
+                                .put("show_utterances", true)
+                                .put("enable_speaker_info", requestSpeakerInfo),
+                        )
+                    val builder = Request.Builder()
+                        .url(endpoint)
+                        .addHeader("X-Api-Resource-Id", asrModel.ifBlank { "volc.bigasr.auc_turbo" })
+                        .addHeader("X-Api-Request-Id", UUID.randomUUID().toString())
+                        .addHeader("X-Api-Sequence", "-1")
+                        .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    val colonIdx = apiKey.indexOf(':')
+                    if (colonIdx > 0 && colonIdx < apiKey.lastIndex) {
+                        builder.addHeader("X-Api-App-Key", apiKey.substring(0, colonIdx).trim())
+                        builder.addHeader("X-Api-Access-Key", apiKey.substring(colonIdx + 1).trim())
+                    } else {
+                        builder.addHeader("X-Api-Key", apiKey.trim())
+                    }
+                    builder.build()
+                }
+
+                CloudAsrProviderKind.MINIMAX,
+                CloudAsrProviderKind.SILICONFLOW,
+                CloudAsrProviderKind.OPENAI_COMPAT,
+                -> {
+                    val (endpoint, isMiniMax) = resolveCloudAsrEndpoint(provider, asrModel)
+                    val modelToUse = when (kind) {
+                        CloudAsrProviderKind.SILICONFLOW -> asrModel.ifBlank { "FunAudioLLM/SenseVoiceSmall" }
+                        CloudAsrProviderKind.MINIMAX -> asrModel.ifBlank { "asr-1.0" }
+                        else -> asrModel
+                    }
+                    val multipartBuilder = MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart(
+                            "file",
+                            "audio.wav",
+                            wavBytes.toRequestBody(WAV_MEDIA_TYPE),
+                        )
+                        .addFormDataPart("model", modelToUse)
+                    if (isMiniMax) {
+                        multipartBuilder.addFormDataPart(
+                            "response_format",
+                            if (requestSpeakerInfo) "verbose_json" else "json",
+                        )
+                    }
+                    val filteredPrompt = hotwords
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .joinToString(", ")
+                    if (filteredPrompt.isNotEmpty() && kind != CloudAsrProviderKind.SILICONFLOW) {
+                        multipartBuilder.addFormDataPart("prompt", filteredPrompt)
+                    }
+                    Request.Builder()
+                        .url(endpoint)
+                        .addHeader("Authorization", "Bearer $apiKey")
+                        .post(multipartBuilder.build())
+                        .build()
+                }
+            }
+        }
+
+        internal fun parseCloudAsrResponse(
+            provider: ProviderConfig,
+            asrModel: String,
+            bodyJson: String,
+        ): AsrTranscribeResult? {
+            return when (resolveCloudAsrKind(provider, asrModel)) {
+                CloudAsrProviderKind.DASHSCOPE_QWEN3 -> parseDashScopeAsrResponse(bodyJson)
+                CloudAsrProviderKind.DOUBAO_FLASH -> parseDoubaoFlashAsrResponse(bodyJson)
+                else -> {
+                    val text = extractTranscriptText(bodyJson) ?: return null
+                    val segs = extractSpeakerSegments(bodyJson)
+                    AsrTranscribeResult(text = text, segments = segs)
+                }
+            }
+        }
+
+        internal fun parseDashScopeAsrResponse(bodyJson: String): AsrTranscribeResult? {
+            return try {
+                val obj = JSONObject(bodyJson)
+                val choices = obj.optJSONArray("choices")
+                val msg = choices?.optJSONObject(0)?.optJSONObject("message")
+                val content = msg?.opt("content")
+                val text = when (content) {
+                    is String -> content
+                    is JSONArray -> buildString {
+                        for (i in 0 until content.length()) {
+                            val item = content.optJSONObject(i)
+                            val t = item?.optString("text", "").orEmpty()
+                            if (t.isNotEmpty()) append(t)
+                        }
+                    }
+                    else -> extractTranscriptText(bodyJson)
+                }
+                if (text == null) null else AsrTranscribeResult(text = text.trim())
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        internal fun parseDoubaoFlashAsrResponse(bodyJson: String): AsrTranscribeResult? {
+            return try {
+                val obj = JSONObject(bodyJson)
+                val resultObj = obj.optJSONObject("result") ?: obj
+                val text = if (resultObj.has("text") && !resultObj.isNull("text")) {
+                    resultObj.optString("text", "")
+                } else {
+                    ""
+                }
+                val segments = mutableListOf<DiarizedSegment>()
+                val utterances = resultObj.optJSONArray("utterances")
+                if (utterances != null) {
+                    for (i in 0 until utterances.length()) {
+                        val u = utterances.optJSONObject(i) ?: continue
+                        val uText = u.optString("text", "").trim()
+                        if (uText.isEmpty()) continue
+                        val additions = u.optJSONObject("additions")
+                        val rawSpk = additions?.optString("speaker", "")?.takeIf { it.isNotBlank() }
+                            ?: u.optString("speaker", "").takeIf { it.isNotBlank() }
+                        val spkLabel = normalizeSpeakerLabel(rawSpk)
+                        segments.add(
+                            DiarizedSegment(
+                                speaker = spkLabel,
+                                text = uText,
+                                startMs = u.optLong("start_time", 0L),
+                                endMs = u.optLong("end_time", 0L),
+                            ),
+                        )
+                    }
+                }
+                val finalText = text.ifBlank { segments.joinToString("") { it.text } }.trim()
+                if (finalText.isEmpty() && segments.isEmpty()) {
+                    if (resultObj.has("text")) AsrTranscribeResult("") else null
+                } else {
+                    AsrTranscribeResult(text = finalText, segments = segments)
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        internal fun extractSpeakerSegments(bodyJson: String): List<DiarizedSegment> {
+            return try {
+                val obj = JSONObject(bodyJson)
+                val dataObj = obj.optJSONObject("data")
+                val segmentsArr = obj.optJSONArray("segments") ?: dataObj?.optJSONArray("segments")
+                    ?: return emptyList()
+                val out = mutableListOf<DiarizedSegment>()
+                for (i in 0 until segmentsArr.length()) {
+                    val seg = segmentsArr.optJSONObject(i) ?: continue
+                    val segText = seg.optString("text", "").trim()
+                    if (segText.isEmpty()) continue
+                    val rawSpk = seg.opt("speaker")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+                        ?: seg.opt("speaker_id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+                    val startMs = ((seg.optDouble("start", 0.0)) * 1000.0).toLong()
+                    val endMs = ((seg.optDouble("end", 0.0)) * 1000.0).toLong()
+                    out.add(
+                        DiarizedSegment(
+                            speaker = normalizeSpeakerLabel(rawSpk),
+                            text = segText,
+                            startMs = startMs,
+                            endMs = endMs,
+                        ),
+                    )
+                }
+                out
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
+
+        private fun normalizeSpeakerLabel(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            val trimmed = raw.trim()
+            return if (trimmed.startsWith("发言人")) trimmed else "发言人 $trimmed"
+        }
 
         /**
          * Wraps raw little-endian PCM bytes in a standard 44-byte RIFF/WAVE header.
@@ -987,11 +1380,54 @@ class AndroidAsrSessionTransport(
             return out
         }
 
+        internal fun resolveCloudAsrEndpoint(
+            provider: ProviderConfig,
+            asrModel: String,
+        ): Pair<String, Boolean> {
+            val normalized = ByokGateway.normalizeBaseUrl(provider.baseUrl)
+            val host = runCatching { java.net.URI(normalized).host.orEmpty() }.getOrDefault("")
+            val isMiniMax = provider.id.equals("minimax", ignoreCase = true) ||
+                host.contains("minimax", ignoreCase = true) ||
+                asrModel.startsWith("asr-", ignoreCase = true)
+            val endpoint = if (isMiniMax) {
+                if (normalized.endsWith("/speech_to_text", ignoreCase = true)) {
+                    normalized
+                } else {
+                    "$normalized/speech_to_text"
+                }
+            } else {
+                "$normalized/audio/transcriptions"
+            }
+            return endpoint to isMiniMax
+        }
+
         internal fun extractTranscriptText(bodyJson: String): String? {
             return try {
                 val obj = JSONObject(bodyJson)
-                if (!obj.has("text") || obj.isNull("text")) return null
-                obj.getString("text")
+                val topLevelText = if (obj.has("text") && !obj.isNull("text")) {
+                    obj.getString("text")
+                } else {
+                    null
+                }
+                if (!topLevelText.isNullOrEmpty()) {
+                    return topLevelText
+                }
+                val dataObj = obj.optJSONObject("data")
+                if (dataObj != null && dataObj.has("text") && !dataObj.isNull("text")) {
+                    val dataText = dataObj.getString("text")
+                    if (dataText.isNotEmpty()) return dataText
+                }
+                val segments = obj.optJSONArray("segments") ?: dataObj?.optJSONArray("segments")
+                if (segments != null) {
+                    val joined = buildString {
+                        for (i in 0 until segments.length()) {
+                            val segText = segments.optJSONObject(i)?.optString("text", "").orEmpty()
+                            if (segText.isNotEmpty()) append(segText)
+                        }
+                    }
+                    if (joined.isNotEmpty()) return joined
+                }
+                topLevelText ?: dataObj?.takeIf { it.has("text") && !it.isNull("text") }?.getString("text")
             } catch (_: Throwable) {
                 null
             }
