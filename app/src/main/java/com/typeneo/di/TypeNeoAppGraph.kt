@@ -459,6 +459,8 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
                 dictRepository = graph.dictRepository,
                 backupCoordinator = graph.backupCoordinator,
                 workerReclaimAction = { graph.reclaimWorker() },
+                modelPackRegistry = graph.modelPackRegistry,
+                modelDownloader = graph.modelDownloader,
             )
         }
 

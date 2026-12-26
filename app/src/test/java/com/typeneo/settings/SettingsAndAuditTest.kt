@@ -15,6 +15,13 @@ import com.typeneo.contracts.ProviderConfig
 import com.typeneo.contracts.RouteBinding
 import com.typeneo.contracts.SylRailPolicy
 import com.typeneo.di.InMemoryPrefStore
+import com.typeneo.worker.DownloadResult
+import com.typeneo.worker.ModelDownloader
+import com.typeneo.worker.ModelPackKind
+import com.typeneo.worker.ModelPackRegistry
+import com.typeneo.worker.ModelPackSpec
+import java.nio.file.Files
+import java.security.MessageDigest
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -168,6 +175,75 @@ class SettingsAndAuditTest {
         controller.reclaimWorkerNow()
         assertTrue(reclaimCalled)
         assertFalse(prefs.prefs.value.workerEnabled)
+    }
+
+    @Test
+    fun overviewControllerWithRealRegistryNeverSticksAt10PercentAndSupportsRealDownloadAndRemove() {
+        val tempDir = Files.createTempDirectory("typeneo_overview_reg").toFile()
+        val server = MockWebServer()
+        server.start()
+        try {
+            val prefs = InMemoryPrefStore()
+            val gateway = ByokGateway(
+                vault = InMemoryCredentialVault(),
+                prefsProvider = { prefs.prefs.value },
+                offlinePackReadyProvider = { false },
+            )
+            val registry = ModelPackRegistry(tempDir)
+            val downloader = ModelDownloader(registry)
+
+            // 1. Without configured remote spec, NEVER fake a stuck 10% download!
+            val noMirrorCtrl = OverviewSettingsController(
+                prefStore = prefs,
+                byokGateway = gateway,
+                dictRepository = InMemoryPersonalDictRepository(),
+                modelPackRegistry = registry,
+                modelDownloader = downloader,
+                packSpecsById = emptyMap(),
+            )
+            assertFalse(noMirrorCtrl.state.value.offlinePacks.first { it.id == "asr" }.downloaded)
+            assertFalse(noMirrorCtrl.requestOfflinePackDownload("asr", userInitiated = true))
+            val asrNoMirror = noMirrorCtrl.state.value.offlinePacks.first { it.id == "asr" }
+            assertFalse(asrNoMirror.downloading)
+            assertEquals(0, asrNoMirror.progressPercent)
+            assertTrue(noMirrorCtrl.state.value.statusMessage.orEmpty().contains("暂未配置"))
+
+            // 2. With a real MockWebServer spec, download -> ready -> remove cleans disk & state.
+            val payload = "typeneo-sensevoice-test-payload-v1".toByteArray(Charsets.UTF_8)
+            val sha256 = MessageDigest.getInstance("SHA-256")
+                .digest(payload)
+                .joinToString("") { "%02x".format(it) }
+            server.enqueue(MockResponse().setResponseCode(200).setBody(okio.Buffer().write(payload)))
+            val spec = ModelPackSpec(
+                packId = "asr_test_v1",
+                kind = ModelPackKind.OFFLINE_ASR,
+                version = "1.0.0",
+                downloadUrl = server.url("/asr.bin").toString(),
+                fileName = "asr.bin",
+                expectedSha256Hex = sha256,
+                expectedBytes = payload.size.toLong(),
+            )
+            val ctrl = OverviewSettingsController(
+                prefStore = prefs,
+                byokGateway = gateway,
+                dictRepository = InMemoryPersonalDictRepository(),
+                modelPackRegistry = registry,
+                modelDownloader = downloader,
+                packSpecsById = mapOf("asr" to spec),
+            )
+            assertTrue(ctrl.requestOfflinePackDownload("asr", userInitiated = true))
+            val dlResult = ctrl.downloadOfflinePack("asr", userInitiated = true)
+            assertTrue(dlResult is DownloadResult.Success)
+            assertTrue(registry.isKindReady(ModelPackKind.OFFLINE_ASR))
+            assertTrue(ctrl.state.value.offlinePacks.first { it.id == "asr" }.downloaded)
+
+            ctrl.removeOfflinePack("asr")
+            assertFalse(registry.isKindReady(ModelPackKind.OFFLINE_ASR))
+            assertFalse(ctrl.state.value.offlinePacks.first { it.id == "asr" }.downloaded)
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
     }
 
     // ==================== 3. View 2 BYOK Gateway Tests ====================

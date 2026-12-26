@@ -22,6 +22,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import com.typeneo.dict.DictImportExecutionResult
 import com.typeneo.dict.RustPersonalDictRepository
+import com.typeneo.worker.DownloadResult
+import com.typeneo.worker.ModelDownloader
+import com.typeneo.worker.ModelPackKind
+import com.typeneo.worker.ModelPackRegistry
+import com.typeneo.worker.ModelPackSpec
 import java.io.File
 import java.util.UUID
 import kotlin.math.ceil
@@ -103,13 +108,30 @@ class OverviewSettingsController(
     private val dictRepository: PersonalDictRepository,
     private val memoryReader: () -> MemoryMonitorSummary = { MemoryMonitorSummary() },
     private val onWorkerReclaim: () -> Unit = {},
+    private val modelPackRegistry: ModelPackRegistry? = null,
+    private val modelDownloader: ModelDownloader? = null,
+    private val packSpecsById: Map<String, ModelPackSpec> = emptyMap(),
 ) {
-    private val _state = MutableStateFlow(buildState(OverviewUiState.defaultOfflinePacks(), null))
+    private val _state = MutableStateFlow(buildState(syncPacksFromRegistry(OverviewUiState.defaultOfflinePacks()), null))
     val state: StateFlow<OverviewUiState> = _state.asStateFlow()
 
     fun refresh() {
         val current = _state.value
-        _state.value = buildState(current.offlinePacks, current.statusMessage)
+        _state.value = buildState(syncPacksFromRegistry(current.offlinePacks), current.statusMessage)
+    }
+
+    private fun packKindForId(packId: String): ModelPackKind? = when (packId) {
+        "asr" -> ModelPackKind.OFFLINE_ASR
+        "slm" -> ModelPackKind.OFFLINE_SLM
+        else -> null
+    }
+
+    private fun syncPacksFromRegistry(packs: List<OfflinePackItem>): List<OfflinePackItem> {
+        val reg = modelPackRegistry ?: return packs
+        return packs.map { pack ->
+            val kind = packKindForId(pack.id) ?: return@map pack
+            pack.copy(downloaded = reg.isKindReady(kind))
+        }
     }
 
     private fun buildState(packs: List<OfflinePackItem>, message: String?): OverviewUiState {
@@ -165,6 +187,9 @@ class OverviewSettingsController(
     /**
      * Enforces zero-silent-download policy: downloads cannot start unless explicitly triggered
      * by a user gesture (`userInitiated = true`).
+     *
+     * When backed by a real [ModelPackRegistry], refuses to fake a stuck `10%` progress bar if
+     * no remote mirror [ModelPackSpec] is configured.
      */
     fun requestOfflinePackDownload(packId: String, userInitiated: Boolean): Boolean {
         if (!userInitiated) {
@@ -173,6 +198,25 @@ class OverviewSettingsController(
                 "已拦截静默下载：仅允许用户主动点击下载",
             )
             return false
+        }
+        if (modelPackRegistry != null) {
+            val spec = packSpecsById[packId]
+            if (spec == null || modelDownloader == null) {
+                _state.value = buildState(
+                    syncPacksFromRegistry(_state.value.offlinePacks),
+                    "离线包远端镜像暂未配置，可先使用 BYOK 在线或系统语音；配置镜像后支持主动下载",
+                )
+                return false
+            }
+            val packs = _state.value.offlinePacks.map { pack ->
+                if (pack.id == packId && !pack.downloaded) {
+                    pack.copy(downloading = true, progressPercent = 0)
+                } else {
+                    pack
+                }
+            }
+            _state.value = buildState(packs, "已由用户发起下载：$packId")
+            return true
         }
         val packs = _state.value.offlinePacks.map { pack ->
             if (pack.id == packId && !pack.downloaded) {
@@ -185,8 +229,54 @@ class OverviewSettingsController(
         return true
     }
 
+    /**
+     * Executes a real streaming download via [ModelDownloader] when a [ModelPackSpec] is configured.
+     */
+    fun downloadOfflinePack(packId: String, userInitiated: Boolean): DownloadResult {
+        if (!userInitiated) {
+            return DownloadResult.Failed(packId, "已拦截静默下载")
+        }
+        val spec = packSpecsById[packId]
+        val downloader = modelDownloader
+        val registry = modelPackRegistry
+        if (spec == null || downloader == null || registry == null) {
+            val msg = "离线包远端镜像暂未配置，可先使用 BYOK 在线或系统语音；配置镜像后支持主动下载"
+            _state.value = buildState(syncPacksFromRegistry(_state.value.offlinePacks), msg)
+            return DownloadResult.Failed(packId, msg)
+        }
+        val result = downloader.downloadPack(spec, userInitiated = true) { _, done, total ->
+            val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 99) else 0
+            val updated = _state.value.offlinePacks.map { pack ->
+                if (pack.id == packId) pack.copy(downloading = true, progressPercent = pct) else pack
+            }
+            _state.value = buildState(updated, _state.value.statusMessage)
+        }
+        val msg = when (result) {
+            is DownloadResult.Success -> "离线包已就绪：$packId"
+            is DownloadResult.Cancelled -> "已取消下载：$packId"
+            is DownloadResult.Failed -> "下载失败：${result.reason}"
+        }
+        val finalPacks = syncPacksFromRegistry(_state.value.offlinePacks).map { pack ->
+            if (pack.id == packId) {
+                pack.copy(
+                    downloading = false,
+                    progressPercent = if (result is DownloadResult.Success) 100 else 0,
+                )
+            } else {
+                pack
+            }
+        }
+        _state.value = buildState(finalPacks, msg)
+        return result
+    }
+
     fun removeOfflinePack(packId: String) {
-        val packs = _state.value.offlinePacks.map { pack ->
+        val reg = modelPackRegistry
+        val kind = packKindForId(packId)
+        if (reg != null && kind != null) {
+            reg.deletePacksByKind(kind)
+        }
+        val packs = syncPacksFromRegistry(_state.value.offlinePacks).map { pack ->
             if (pack.id == packId) {
                 pack.copy(downloaded = false, downloading = false, progressPercent = 0)
             } else {

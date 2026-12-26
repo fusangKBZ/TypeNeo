@@ -129,6 +129,36 @@ class ModelPackRegistry(
         if (target.exists()) deleted = target.delete() || deleted
         return deleted
     }
+
+    /**
+     * Deletes every ready pack metadata + payload + temp file matching [kind].
+     * Returns the count of pack entries removed.
+     */
+    fun deletePacksByKind(kind: ModelPackKind): Int {
+        if (!modelsDir.isDirectory) return 0
+        val metaFiles = modelsDir.listFiles { f -> f.isFile && f.name.endsWith(".ready.json") }
+            ?: return 0
+        var removed = 0
+        for (meta in metaFiles) {
+            val matches = runCatching {
+                val obj = JSONObject(meta.readText(Charsets.UTF_8))
+                if (obj.optString("kind") != kind.name) {
+                    null
+                } else {
+                    obj.optString("fileName", "")
+                }
+            }.getOrNull() ?: continue
+
+            if (matches.isNotBlank()) {
+                val payload = File(modelsDir, matches)
+                val tmp = File(modelsDir, "$matches.tmp")
+                if (tmp.exists()) tmp.delete()
+                if (payload.exists()) payload.delete()
+            }
+            if (meta.delete()) removed++
+        }
+        return removed
+    }
 }
 
 /**

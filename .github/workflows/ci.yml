@@ -1,0 +1,58 @@
+name: TypeNeo CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-colab:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip pytest numpy jsonschema onnx onnxruntime scikit-learn
+      - name: Run Colab pipeline offline tests
+        run: python -m pytest colab-pipeline/tests -q
+
+  rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-core
+      - name: Run Rust default-member tests (excludes typeneo-py)
+        run: cargo test --manifest-path rust-core/Cargo.toml
+      - name: Run Criterion first-pass decode benchmarks
+        run: >
+          cargo bench --manifest-path rust-core/Cargo.toml -p typeneo-core
+          --bench decode_bench -- --noplot
+          "single_key_and_syllable_decode|long_sentence_12char_24key_decode|long_sentence_24key_with_personal_and_touch_ema"
+      - name: Enforce first-pass decode latency gate (<=5ms pass, >8ms fail)
+        run: python scripts/ci_bench_gate.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+  android-jvm-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run JVM unit tests (includes Manifest permission audit) & assemble debug APK
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
+      - name: Emit non-blocking size trend report (Decision C)
+        run: python scripts/ci_size_report.py >> "$GITHUB_STEP_SUMMARY"

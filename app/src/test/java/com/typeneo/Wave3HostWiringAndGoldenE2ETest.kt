@@ -11,6 +11,15 @@ import com.typeneo.dict.LocalEcoEntry
 import com.typeneo.dict.LocalEcoLexiconSink
 import com.typeneo.dict.LocalEcoScanner
 import com.typeneo.dict.LocalEcoSyncCoordinator
+import com.typeneo.ime.capsule.CapsuleSyncState
+import com.typeneo.ime.capsule.FloatCapsuleController
+import com.typeneo.ime.capsule.FloatOverlayHostPort
+import com.typeneo.ime.guard.EditorGuard
+import com.typeneo.ime.panels.InMemoryAskBuffer
+import com.typeneo.contracts.InputTarget
+import com.typeneo.contracts.PermissionProxyPort
+import com.typeneo.contracts.RuntimePermissionKind
+import com.typeneo.contracts.WriteResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -87,5 +96,43 @@ class Wave3HostWiringAndGoldenE2ETest {
         assertFalse(policy.allowLearn)
         assertFalse(policy.allowClipHistoryWrite)
         assertFalse(policy.allowSuffixSuggest)
+    }
+
+    @Test
+    fun g2DualTargetEditorGuardIsolatesAskPanelFromHostEditor() {
+        val synth = PolicySynthesizer()
+        val policy = synth.synthesize(null, TypeNeoPrefs(), hostSupportsComposing = true)
+        val guard = EditorGuard(initialPolicy = policy, clockMs = { 1_000L })
+        val askBuffer = InMemoryAskBuffer()
+        guard.attachAsk(sessionId = 77L, buffer = askBuffer, policy = policy)
+        guard.switchTarget(InputTarget.ASK_PANEL)
+
+        val result = guard.commitText(InputTarget.ASK_PANEL, "追问测试")
+        assertEquals(WriteResult.COMMITTED, result.result)
+        assertEquals("追问测试", askBuffer.currentText())
+        assertEquals(InputTarget.ASK_PANEL, guard.currentTarget())
+        // Closing/switching back to HOST_EDITOR must never corrupt askBuffer
+        guard.switchTarget(InputTarget.HOST_EDITOR)
+        assertEquals("追问测试", askBuffer.currentText())
+    }
+
+    @Test
+    fun passwordBoxSuppressesFloatCapsuleEvenWhenPrefEnabled() {
+        val prefs = com.typeneo.di.InMemoryPrefStore(TypeNeoPrefs(floatCapsuleOn = true))
+        var showing = false
+        val host = object : FloatOverlayHostPort {
+            override val isShowing: Boolean get() = showing
+            override fun show(x: Int, y: Int, onClick: () -> Unit, onDragTo: (Int, Int) -> Unit) { showing = true }
+            override fun updatePosition(x: Int, y: Int) = Unit
+            override fun hide() { showing = false }
+        }
+        val proxy = object : PermissionProxyPort {
+            override fun isGranted(permission: RuntimePermissionKind): Boolean = true
+            override fun requestPermission(permission: RuntimePermissionKind, rationale: String, onResult: (Boolean) -> Unit) = onResult(true)
+        }
+        val capsule = FloatCapsuleController(prefs, proxy, host)
+        assertEquals(CapsuleSyncState.VISIBLE, capsule.sync(suppressForSensitiveInput = false))
+        assertEquals(CapsuleSyncState.HIDDEN_SENSITIVE_INPUT, capsule.sync(suppressForSensitiveInput = true))
+        assertFalse(showing)
     }
 }

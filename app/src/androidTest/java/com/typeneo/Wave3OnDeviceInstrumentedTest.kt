@@ -174,8 +174,6 @@ class Wave3OnDeviceInstrumentedTest {
         val ctx = appContext()
         val graph = TypeNeoAppGraph.get(ctx)
         assertNotNull("Expected real Rust TypeNeoCore loaded on device", graph.rustCore)
-        assertTrue("Expected debug default neuralRerankOn == true", graph.prefStore.prefs.value.neuralRerankOn)
-        assertTrue("Expected P3.5 neural rerank model to load from debug assets", graph.syncNeuralRerankModelBlocking(true))
 
         val core = graph.rustCore!!
         val cfg = RustImeEngineAdapter.defaultSessionConfig(
@@ -193,7 +191,7 @@ class Wave3OnDeviceInstrumentedTest {
             cfg,
         )
         try {
-            // Verify Slot-2 EN whitelist pinning via physical keys "pdf"
+            // 1. Decision A invariant: Slot-2 EN whitelist pinning runs even WITHOUT optional .onnx weights.
             session.pushKey(KeyInput.PhysicalKey("p", 1UL), null, null)
             session.pushKey(KeyInput.PhysicalKey("d", 2UL), null, null)
             val enBatch = session.pushKey(KeyInput.PhysicalKey("f", 3UL), null, null)
@@ -201,6 +199,18 @@ class Wave3OnDeviceInstrumentedTest {
             assertEquals("pdf", enBatch.items[1].text)
             assertTrue("Slot-2 must be EN whitelist", enBatch.items[1].isEnWhitelist)
             session.clearComposingWithSnapshot()
+
+            // 2. Decision B (optional): skip ONNX callback check cleanly in CI checkouts without gitignored weights.
+            val hasBundledP35 = runCatching {
+                ctx.assets.open("models/rerank_v2_fusion/rerank_manifest.json").use { true }
+            }.getOrDefault(false)
+            org.junit.Assume.assumeTrue(
+                "Optional P3.5 ONNX weights absent in clean CI build; skipping Decision B callback check",
+                hasBundledP35,
+            )
+
+            assertTrue("Expected debug default neuralRerankOn == true", graph.prefStore.prefs.value.neuralRerankOn)
+            assertTrue("Expected P3.5 neural rerank model to load from debug assets", graph.syncNeuralRerankModelBlocking(true))
 
             // Verify P3.5 async background rerank callback with prevWord context
             val latch = CountDownLatch(1)

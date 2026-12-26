@@ -9,6 +9,8 @@ import android.os.Debug
 import android.provider.OpenableColumns
 import android.provider.Settings
 import com.typeneo.dict.DictImportExecutionResult
+import com.typeneo.worker.ModelDownloader
+import com.typeneo.worker.ModelPackRegistry
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -72,18 +74,28 @@ object SettingsDependencies {
     @Volatile
     var workerReclaimAction: () -> Unit = {}
 
+    @Volatile
+    var modelPackRegistry: ModelPackRegistry? = null
+
+    @Volatile
+    var modelDownloader: ModelDownloader? = null
+
     fun install(
         prefStore: PrefStorePort,
         byokGateway: ByokGatewayPort,
         dictRepository: PersonalDictRepository,
         backupCoordinator: BackupCoordinatorPort,
         workerReclaimAction: () -> Unit = {},
+        modelPackRegistry: ModelPackRegistry? = null,
+        modelDownloader: ModelDownloader? = null,
     ) {
         this.prefStore = prefStore
         this.byokGateway = byokGateway
         this.dictRepository = dictRepository
         this.backupCoordinator = backupCoordinator
         this.workerReclaimAction = workerReclaimAction
+        this.modelPackRegistry = modelPackRegistry
+        this.modelDownloader = modelDownloader
         this.isExplicitlyInstalled = true
     }
 
@@ -172,6 +184,8 @@ class SettingsActivity : AppCompatActivity() {
             dictRepository = SettingsDependencies.dictRepository,
             memoryReader = ::readLiveMemorySummary,
             onWorkerReclaim = SettingsDependencies.workerReclaimAction,
+            modelPackRegistry = SettingsDependencies.modelPackRegistry,
+            modelDownloader = SettingsDependencies.modelDownloader,
         )
         byokController = ByokGatewayController(
             prefStore = SettingsDependencies.prefStore,
@@ -535,10 +549,22 @@ class SettingsActivity : AppCompatActivity() {
                     ) {
                         if (pack.downloaded) {
                             overviewController.removeOfflinePack(pack.id)
+                            renderCurrentRoute()
                         } else {
-                            overviewController.requestOfflinePackDownload(pack.id, userInitiated = true)
+                            val started = overviewController.requestOfflinePackDownload(pack.id, userInitiated = true)
+                            if (!started) {
+                                overviewController.state.value.statusMessage?.let { showToast(it) }
+                                renderCurrentRoute()
+                            } else {
+                                renderCurrentRoute()
+                                activityScope.launch {
+                                    kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                        overviewController.downloadOfflinePack(pack.id, userInitiated = true)
+                                    }
+                                    renderCurrentRoute()
+                                }
+                            }
                         }
-                        renderCurrentRoute()
                     },
                 ),
             )
