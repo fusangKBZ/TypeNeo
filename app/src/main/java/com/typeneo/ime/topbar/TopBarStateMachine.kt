@@ -191,6 +191,18 @@ class TopBarStateMachine(
         emitState()
     }
 
+    /** Re-decodes active composing keys for [target] (e.g. when resuming AskAI panel). */
+    fun redecode(target: InputTarget = activeTarget): CandidateBatch? {
+        val st = stateFor(target)
+        val session = st.session ?: return null
+        if (!st.hasKeys) return null
+        val batch = session.redecode(null, null)
+        st.currentBatch = batch
+        st.currentInputRev = batch.inputRev.toLong()
+        if (target == activeTarget) emitState()
+        return batch
+    }
+
     fun onBoxSwitched() {
         states.values.forEach { it.clearTransientForNewBox() }
         activePanel = SubPanelId.KEYBOARD

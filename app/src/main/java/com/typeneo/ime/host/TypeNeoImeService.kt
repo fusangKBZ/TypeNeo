@@ -1,9 +1,11 @@
 package com.typeneo.ime.host
 
+import android.content.ComponentCallbacks2
 import android.inputmethodservice.InputMethodService
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import com.typeneo.di.TypeNeoAppGraph
 
 /**
  * Greenfield IME service entry point for `com.typeneo.ime`.
@@ -53,6 +55,26 @@ class TypeNeoImeService : InputMethodService() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (delegate.onKeyDown(keyCode, event)) return true
         return super.onKeyDown(keyCode, event)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val pressureLevel = when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> 2
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> 1
+            else -> 0
+        }
+        if (pressureLevel > 0) {
+            TypeNeoAppGraph.get(this).onMemoryPressure(pressureLevel)
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        TypeNeoAppGraph.get(this).onMemoryPressure(2)
     }
 
     override fun onDestroy() {

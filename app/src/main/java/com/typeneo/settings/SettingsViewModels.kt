@@ -20,6 +20,9 @@ import com.typeneo.contracts.TypeNeoPrefs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import com.typeneo.dict.DictImportExecutionResult
+import com.typeneo.dict.RustPersonalDictRepository
+import java.io.File
 import java.util.UUID
 import kotlin.math.ceil
 
@@ -1305,6 +1308,34 @@ class DictManagerController(
             }
         }
         return check
+    }
+
+    fun importExternalDictFile(
+        srcFile: File,
+        displayName: String,
+        onProgress: (percent: Int) -> Unit = {},
+    ): DictImportExecutionResult {
+        val rustRepo = repository as? RustPersonalDictRepository
+        if (rustRepo != null) {
+            val result = rustRepo.importExternalDictFile(srcFile, displayName, onProgress)
+            val msg = when (result) {
+                is DictImportExecutionResult.Success ->
+                    "已导入词库分片：${result.fileName}（${result.wordCount} 词）"
+                is DictImportExecutionResult.Failed -> result.reason
+            }
+            _state.value = buildState(isBackupBusy = false, message = msg)
+            return result
+        }
+        val check = importExternalDict(displayName, wordCount = 0, sizeLabel = "${(srcFile.length() / 1024L).coerceAtLeast(1L)} KB")
+        return when (check) {
+            is DictImportCheck.Supported -> DictImportExecutionResult.Success(displayName, 0, "in_memory")
+            is DictImportCheck.Unsupported -> DictImportExecutionResult.Failed(displayName, check.reason)
+        }
+    }
+
+    fun cancelActiveImport() {
+        (repository as? RustPersonalDictRepository)?.cancelActiveImport()
+        _state.value = buildState(isBackupBusy = false, message = "已取消词库导入")
     }
 
     fun removeImportedShard(shardId: String) {

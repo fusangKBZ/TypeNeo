@@ -41,6 +41,8 @@ import com.typeneo.contracts.ThemeTokens
 import com.typeneo.contracts.TypeNeoPrefs
 import com.typeneo.di.PolicySynthesizer
 import com.typeneo.di.TypeNeoAppGraph
+import com.typeneo.ime.capsule.AndroidFloatOverlayHost
+import com.typeneo.ime.capsule.FloatCapsuleController
 import com.typeneo.ime.guard.AndroidInputConnectionPort
 import com.typeneo.ime.guard.EditorGuard
 import com.typeneo.ime.keyboard.EnShiftState
@@ -188,12 +190,27 @@ class TypeNeoImeServiceDelegate(
         }
 
         override fun closeToActiveKeyboard() {
+            val shouldReturnToAsk = returnToAskOnClose &&
+                activeSubPanel != SubPanelId.ASK_AI &&
+                askController?.uiState?.isOpen == true
+            if (shouldReturnToAsk) {
+                returnToAskOnClose = false
+                topBarMachine.openSubPanelHeader(SubPanelId.ASK_AI, panelLabel(SubPanelId.ASK_AI))
+                showSubPanel(SubPanelId.ASK_AI, InputTarget.ASK_PANEL)
+                return
+            }
+            returnToAskOnClose = false
+            val wasAsk = activeSubPanel == SubPanelId.ASK_AI
             candidateExpandedView = null
             subPanelContainer?.removeAllViews()
             subPanelContainer?.visibility = View.GONE
             keyboardView?.visibility = View.VISIBLE
             activeSubPanel = SubPanelId.KEYBOARD
             topBarMachine.closeSubPanelHeader()
+            if (wasAsk) {
+                editorGuard.switchTarget(InputTarget.HOST_EDITOR)
+                topBarMachine.switchTarget(InputTarget.HOST_EDITOR)
+            }
         }
 
         override fun setAskPanelExpanded(expanded: Boolean) {
@@ -271,7 +288,22 @@ class TypeNeoImeServiceDelegate(
     private var candidateExpandedView: CandidateExpandedPanelView? = null
     private var voiceOverlayView: VoiceOverlayView? = null
     private var activeSubPanel: SubPanelId = SubPanelId.KEYBOARD
+    private var returnToAskOnClose: Boolean = false
     private var askController: AskAiPanelController? = null
+
+    private val floatCapsuleController: FloatCapsuleController? by lazy {
+        runCatching {
+            FloatCapsuleController(
+                prefStore = prefStore,
+                permissionProxy = PermissionProxyActivity.AndroidPermissionProxy(service),
+                overlayHost = AndroidFloatOverlayHost(service),
+                onCapsuleClick = {
+                    topBarMachine.openSubPanelHeader(SubPanelId.ASK_AI, panelLabel(SubPanelId.ASK_AI))
+                    showSubPanel(SubPanelId.ASK_AI, InputTarget.HOST_EDITOR)
+                },
+            )
+        }.getOrNull()
+    }
 
     private var currentEditorInfo: EditorInfo? = null
     private var currentPolicy: InputCapabilityPolicy = initialPolicy
@@ -283,6 +315,19 @@ class TypeNeoImeServiceDelegate(
                 topBarMachine.onRerankBatch(batch, InputTarget.HOST_EDITOR)
             }
         }
+    }
+
+    private val askRerankCallback = object : RerankCallback {
+        override fun onRerankBatch(batch: CandidateBatch) {
+            scope.launch {
+                topBarMachine.onRerankBatch(batch, InputTarget.ASK_PANEL)
+            }
+        }
+    }
+
+    private fun syncFloatCapsule(forceSuppress: Boolean = false) {
+        val suppress = forceSuppress || currentPolicy.isPasswordOrPin || currentPolicy.isIncognito
+        floatCapsuleController?.sync(suppressForSensitiveInput = suppress)
     }
 
     fun onCreate() {
@@ -591,10 +636,16 @@ class TypeNeoImeServiceDelegate(
         currentPolicy = policy
 
         val now = SystemClock.elapsedRealtime()
+        runCatching { TypeNeoAppGraph.get(service).ensureNeuralRerankLoadedIfEnabled() }
         val managed = engineAdapter.resetForNewHostBox(
             policy = policy,
             monotonicTsMs = now,
             hostRerankCallback = hostRerankCallback,
+        )
+        val askManaged = engineAdapter.resetAskSession(
+            policy = policy,
+            monotonicTsMs = now,
+            askRerankCallback = askRerankCallback,
         )
 
         val connPort = AndroidInputConnectionPort { service.currentInputConnection }
@@ -605,16 +656,19 @@ class TypeNeoImeServiceDelegate(
             policy = policy,
         )
         editorGuard.attachAsk(
-            sessionId = managed.sessionId,
+            sessionId = askManaged.sessionId,
             buffer = askBuffer,
             policy = policy,
         )
         editorGuard.switchTarget(InputTarget.HOST_EDITOR)
+        returnToAskOnClose = false
         subPanelHost.closeToActiveKeyboard()
         voiceOverlayView?.hideOverlay()
 
         topBarMachine.onBoxSwitched()
         topBarMachine.attachSession(InputTarget.HOST_EDITOR, managed.sessionId, managed.session, policy)
+        topBarMachine.attachSession(InputTarget.ASK_PANEL, askManaged.sessionId, askManaged.session, policy)
+        topBarMachine.switchTarget(InputTarget.HOST_EDITOR)
         renderTopBarState(topBarMachine.uiState.value)
 
         suffixSuggester.onCommitBoundary()
@@ -627,12 +681,18 @@ class TypeNeoImeServiceDelegate(
             kbd.isComposing = false
             kbd.mode = when (policy.defaultKeyboard) {
                 DefaultKeyboardKind.EN_26 -> KeyboardMode.EN_26
-                DefaultKeyboardKind.NUM_123 -> KeyboardMode.EN_26 // Fallback until Agent-4 wires 123 panel
+                DefaultKeyboardKind.NUM_123 -> lastUserMode
                 DefaultKeyboardKind.RESTORE_LAST -> lastUserMode
             }
             refreshAutoCaps()
             kbd.invalidate()
         }
+        // Table 2.2: NUMBER / PHONE / PIN boxes open the dedicated 123 numpad panel immediately.
+        if (policy.defaultKeyboard == DefaultKeyboardKind.NUM_123) {
+            topBarMachine.openSubPanelHeader(SubPanelId.NUMPAD_123, panelLabel(SubPanelId.NUMPAD_123))
+            showSubPanel(SubPanelId.NUMPAD_123, InputTarget.HOST_EDITOR)
+        }
+        syncFloatCapsule()
     }
 
     fun onUpdateSelection(
@@ -659,6 +719,8 @@ class TypeNeoImeServiceDelegate(
         pcmRecorder.stop()
         voiceController.onExternalOrManualEdit(editorGuard.currentTarget(), "FINISH_INPUT_VIEW")
         voiceOverlayView?.hideOverlay()
+        returnToAskOnClose = false
+        syncFloatCapsule(forceSuppress = true)
         subPanelHost.closeToActiveKeyboard()
         topBarMachine.onBoxSwitched()
         editorGuard.detachHost()
@@ -726,8 +788,9 @@ class TypeNeoImeServiceDelegate(
     }
 
     fun onDestroy() {
+        // End ONLY this IME service's sessions; never close the shared TypeNeoAppGraph singleton rustCore!
         engineAdapter.endAllSessions(SystemClock.elapsedRealtime())
-        engineAdapter.close()
+        floatCapsuleController?.destroy()
         scope.cancel()
     }
 
@@ -909,8 +972,12 @@ class TypeNeoImeServiceDelegate(
         )
         currentPolicy = policy
         editorGuard.updatePolicy(InputTarget.HOST_EDITOR, policy)
+        editorGuard.updatePolicy(InputTarget.ASK_PANEL, policy)
         engineAdapter.updatePolicy(InputTarget.HOST_EDITOR, policy)
+        engineAdapter.updatePolicy(InputTarget.ASK_PANEL, policy)
         topBarMachine.updatePolicy(InputTarget.HOST_EDITOR, policy)
+        topBarMachine.updatePolicy(InputTarget.ASK_PANEL, policy)
+        syncFloatCapsule()
 
         keyboardView?.apply {
             heightTier = prefs.heightTier
@@ -1039,6 +1106,13 @@ class TypeNeoImeServiceDelegate(
                         }
 
                         override fun onOpenByokSettings() = onOpenSettings()
+
+                        override fun onToggleFloatCapsule(desiredEnabled: Boolean) {
+                            floatCapsuleController?.setEnabled(desiredEnabled) {
+                                subPanelHost.showToast("未授予悬浮窗权限，已保持关闭")
+                            }
+                            syncFloatCapsule()
+                        }
                     },
                 ),
                 tokens,
@@ -1069,7 +1143,14 @@ class TypeNeoImeServiceDelegate(
                     systemClipboard = systemClipboard,
                     clipboardStore = clipboardStore,
                     subPanelHost = subPanelHost,
-                    onTargetChanged = { nextTarget -> editorGuard.switchTarget(nextTarget) },
+                    onBatchRecomputeRequested = { target, _ ->
+                        topBarMachine.switchTarget(target)
+                        topBarMachine.redecode(target)
+                    },
+                    onTargetChanged = { nextTarget ->
+                        editorGuard.switchTarget(nextTarget)
+                        topBarMachine.switchTarget(nextTarget)
+                    },
                 ).also { askController = it }
                 ctrl.open()
                 AskAiPanelView(service, ctrl, tokens)
@@ -1078,6 +1159,12 @@ class TypeNeoImeServiceDelegate(
             else -> return
         }
 
+        if (panelId != SubPanelId.ASK_AI &&
+            originatingTarget == InputTarget.ASK_PANEL &&
+            askController?.uiState?.isOpen == true
+        ) {
+            returnToAskOnClose = true
+        }
         activeSubPanel = panelId
         val targetH = KeyboardCanvasView.keyAreaHeightPx(
             prefStore.prefs.value.heightTier,

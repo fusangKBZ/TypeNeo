@@ -1,10 +1,14 @@
 package com.typeneo.settings
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Debug
 import android.provider.OpenableColumns
+import android.provider.Settings
+import com.typeneo.dict.DictImportExecutionResult
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -145,6 +149,16 @@ class SettingsActivity : AppCompatActivity() {
     ) { uri ->
         if (uri != null) {
             promptRestoreDialog(uri)
+        }
+    }
+
+    private val requestContactsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            syncLocalEcoInBackground(includeContacts = true, includeApps = false)
+        } else {
+            showToast("未授予通讯录权限，通讯录词条未导入")
         }
     }
 
@@ -580,8 +594,22 @@ class SettingsActivity : AppCompatActivity() {
                 theme,
                 title = "全局悬浮 AI 胶囊",
                 subtitle = "默认关闭 · 开启后按需申请悬浮窗权限，密码框自动隐藏",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.floatCapsuleOn) {
-                    overviewController.setFloatCapsuleOn(it)
+                trailing = ZeroClipComponents.createSwitch(this, prefs.floatCapsuleOn) { desired ->
+                    if (desired && !Settings.canDrawOverlays(this)) {
+                        overviewController.setFloatCapsuleOn(false)
+                        showToast("请先授予“显示在其他应用上层”权限后再次开启")
+                        runCatching {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:$packageName"),
+                                ),
+                            )
+                        }
+                        renderCurrentRoute()
+                    } else {
+                        overviewController.setFloatCapsuleOn(desired)
+                    }
                 },
             ),
         )
@@ -1264,7 +1292,15 @@ class SettingsActivity : AppCompatActivity() {
                             },
                         )
                     } else {
-                        addView(ZeroClipComponents.createBadge(this@SettingsActivity, theme, "未导入", BadgeTone.MUTED))
+                        addView(
+                            ZeroClipComponents.createButton(this@SettingsActivity, theme, "导入", ButtonStyle.PRIMARY) {
+                                if (shard.kind == DictShardKind.CONTACTS) {
+                                    promptContactsPrivacyAndSync()
+                                } else {
+                                    syncLocalEcoInBackground(includeContacts = false, includeApps = true)
+                                }
+                            },
+                        )
                     }
                 } else if (shard.kind == DictShardKind.IMPORTED_EXT) {
                     addView(
@@ -1321,7 +1357,7 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun renderUnigramsTab(theme: ZeroClipTheme, parent: LinearLayout, st: DictManagerUiState) {
         parent.addView(ZeroClipComponents.createSpacer(this, 8))
-        val wordInput = ZeroClipComponents.createInput(this, theme, hint = "新增个人词条…")
+        val wordInput = ZeroClipComponents.createInput(this, theme, hint = "新增个人词条（纯汉字自动生成小鹤码）")
         val addBtn = ZeroClipComponents.createButton(this, theme, "添加词条", ButtonStyle.PRIMARY) {
             dictController.addUnigram(wordInput.text.toString())
             renderCurrentRoute()
@@ -1350,16 +1386,13 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun renderBigramsTab(theme: ZeroClipTheme, parent: LinearLayout, st: DictManagerUiState) {
         parent.addView(ZeroClipComponents.createSpacer(this, 8))
-        val prevInput = ZeroClipComponents.createInput(this, theme, hint = "前词（例如：去见）")
-        val wordInput = ZeroClipComponents.createInput(this, theme, hint = "后词（例如：陈明轩）")
-        val addBtn = ZeroClipComponents.createButton(this, theme, "添加二元搭配", ButtonStyle.PRIMARY) {
-            dictController.addBigram(prevInput.text.toString(), wordInput.text.toString())
-            renderCurrentRoute()
-        }
-        parent.addView(prevInput)
-        parent.addView(ZeroClipComponents.createSpacer(this, 6))
-        parent.addView(wordInput)
-        parent.addView(ZeroClipComponents.createButtonRow(this, listOf(addBtn)))
+        parent.addView(
+            ZeroClipComponents.createBodyText(
+                this,
+                theme,
+                "二元搭配由输入法打字自动学习沉淀；点击下方词条可删除。",
+            ),
+        )
         parent.addView(ZeroClipComponents.createSpacer(this, 8))
 
         val page = st.bigramPage
@@ -1421,23 +1454,70 @@ class SettingsActivity : AppCompatActivity() {
         parent.addView(ZeroClipComponents.createButtonRow(this, listOf(prevBtn, nextBtn)))
     }
 
-    private fun handlePickedDictUri(uri: Uri) {
-        val (name, sizeBytes) = queryDocumentMeta(uri)
-        val sizeKb = (sizeBytes / 1024L).coerceAtLeast(1L)
-        val sizeLabel = if (sizeKb >= 1024L) {
-            String.format(Locale.ROOT, "%.1f MB", sizeKb / 1024.0)
-        } else {
-            "$sizeKb KB"
+    private fun promptContactsPrivacyAndSync() {
+        AlertDialog.Builder(this)
+            .setTitle("导入通讯录词条（仅本地）")
+            .setMessage("通讯录姓名仅用于本机中文解码（LOCAL_ONLY），永久禁止导出给离线、云端或系统语音识别，也不上传任何服务器。可随时在此一键卸载清除。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("同意并导入") { _, _ ->
+                if (checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+                    syncLocalEcoInBackground(includeContacts = true, includeApps = false)
+                } else {
+                    requestContactsLauncher.launch(Manifest.permission.READ_CONTACTS)
+                }
+            }
+            .show()
+    }
+
+    private fun syncLocalEcoInBackground(includeContacts: Boolean, includeApps: Boolean) {
+        val label = if (includeContacts) "通讯录" else "本机应用名称"
+        showToast("正在本地扫描并导入$label…")
+        activityScope.launch {
+            val report = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                TypeNeoAppGraph.get(applicationContext).localEcoSyncCoordinator.sync(
+                    includeContacts = includeContacts,
+                    includeApps = includeApps,
+                )
+            }
+            dictController.refresh()
+            val count = if (includeContacts) report.contactsSynced else report.appsSynced
+            showToast("已完成$label 本地导入（$count 条）")
+            renderCurrentRoute()
         }
-        val check = dictController.importExternalDict(name, wordCount = 0, sizeLabel = sizeLabel)
+    }
+
+    private fun handlePickedDictUri(uri: Uri) {
+        val (name, _) = queryDocumentMeta(uri)
+        val check = DictImportFilter.checkFileName(name)
         if (check is DictImportCheck.Unsupported) {
             showToast(check.reason)
-        } else if (check is DictImportCheck.Supported && check.isExperimental) {
-            showToast("已按实验性格式登记：$name")
-        } else {
-            showToast("已接收 SAF 文件：$name")
+            renderCurrentRoute()
+            return
         }
-        renderCurrentRoute()
+        val safeName = name.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fff]"), "_")
+        showToast("正在导入词库：$name …")
+        activityScope.launch {
+            val result = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                val tempFile = File(cacheDir, "saf_import_${System.currentTimeMillis()}_$safeName")
+                try {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        tempFile.outputStream().use { out -> input.copyTo(out) }
+                    } ?: return@withContext DictImportExecutionResult.Failed(name, "无法读取所选文件")
+                    dictController.importExternalDictFile(tempFile, name)
+                } catch (t: Throwable) {
+                    DictImportExecutionResult.Failed(name, "导入失败：${t.message ?: t::class.java.simpleName}")
+                } finally {
+                    runCatching { tempFile.delete() }
+                }
+            }
+            when (result) {
+                is DictImportExecutionResult.Success ->
+                    showToast("已导入 ${result.fileName}（${result.wordCount} 词）")
+                is DictImportExecutionResult.Failed ->
+                    showToast(result.reason)
+            }
+            renderCurrentRoute()
+        }
     }
 
     private fun promptExportPassphrase(uri: Uri) {

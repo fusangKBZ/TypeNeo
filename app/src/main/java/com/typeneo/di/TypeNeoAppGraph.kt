@@ -31,10 +31,13 @@ import com.typeneo.contracts.PhraseStorePort
 import com.typeneo.contracts.PrefStorePort
 import com.typeneo.contracts.TypeNeoPrefs
 import com.typeneo.contracts.worker.IAiWorkerService
+import com.typeneo.dict.HanziXiaoheEncoder
 import com.typeneo.dict.LocalEcoEntry
 import com.typeneo.dict.LocalEcoLexiconSink
 import com.typeneo.dict.LocalEcoScanner
 import com.typeneo.dict.LocalEcoSyncCoordinator
+import com.typeneo.dict.RustLocalEcoLexiconSink
+import com.typeneo.dict.RustPersonalDictRepository
 import com.typeneo.ime.host.ImeCoreEngineBridge
 import com.typeneo.ime.host.NoOpImeCoreEngineBridge
 import com.typeneo.ime.host.UniffiImeCoreEngineBridge
@@ -188,6 +191,9 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     val storageDir: File = File(appCtx.filesDir, "storage").apply { mkdirs() }
     val dataDir: File = File(appCtx.filesDir, "typeneo_data").apply { mkdirs() }
     val modelsDir: File = File(appCtx.filesDir, "models").apply { mkdirs() }
+    val shardsDir: File = File(appCtx.filesDir, "shards").apply { mkdirs() }
+
+    val hanziXiaoheEncoder: HanziXiaoheEncoder by lazy { HanziXiaoheEncoder.fromAssets(appCtx) }
 
     val prefStore: PrefStorePort = SharedPreferencesPrefStore(appCtx)
     val phraseStore: PhraseStorePort = FilePhraseStore(storageDir)
@@ -234,16 +240,21 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         offlinePackReadyProvider = { modelPackRegistry.isKindReady(ModelPackKind.OFFLINE_ASR) },
     )
 
-    val localEcoSyncCoordinator: LocalEcoSyncCoordinator = LocalEcoSyncCoordinator(
-        scanner = LocalEcoScanner.fromContext(appContext),
-        sink = InMemoryLocalEcoSink(),
-    )
-
     val rustCore: TypeNeoCore? = runCatching {
         openRustCore(appContext, dataDir)
     }.onFailure { t ->
         Log.e("TypeNeo", "Failed to initialize Rust TypeNeoCore; falling back to NoOp", t)
     }.getOrNull()
+
+    val localEcoSyncCoordinator: LocalEcoSyncCoordinator = LocalEcoSyncCoordinator(
+        scanner = LocalEcoScanner.fromContext(appCtx),
+        sink = RustLocalEcoLexiconSink(
+            rustCore = rustCore,
+            shardsDir = shardsDir,
+            encoder = hanziXiaoheEncoder,
+            cacheDir = appCtx.cacheDir,
+        ),
+    )
 
     val engineBridge: ImeCoreEngineBridge = rustCore?.let { UniffiImeCoreEngineBridge(it) }
         ?: NoOpImeCoreEngineBridge()
@@ -258,7 +269,17 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         UnavailableBackupCoordinator
     }
 
-    val dictRepository: PersonalDictRepository = InMemoryPersonalDictRepository()
+    val dictRepository: PersonalDictRepository = if (rustCore != null) {
+        RustPersonalDictRepository(
+            rustCore = rustCore,
+            shardsDir = shardsDir,
+            encoder = hanziXiaoheEncoder,
+            onClearContacts = { localEcoSyncCoordinator.clearContacts() },
+            onClearApps = { localEcoSyncCoordinator.clearApps() },
+        )
+    } else {
+        InMemoryPersonalDictRepository()
+    }
 
     init {
         runCatching { backupCoordinator.reconcileOnStartup() }
@@ -366,6 +387,29 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
             stampFile.writeText(stamp, Charsets.UTF_8)
         }
         return File(modelsDir, "rerank_v2_fusion/rerank_manifest.json")
+    }
+
+    /**
+     * Propagates Android system memory pressure to Rust core & `:ai_worker` under `rerankLoadLock`.
+     */
+    fun onMemoryPressure(level: Int) = synchronized(rerankLoadLock) {
+        val clamped = level.coerceIn(0, 255)
+        runCatching { rustCore?.onMemoryPressure(clamped.toUByte()) }
+        if (clamped >= 2) {
+            neuralRerankLoaded = false
+            reclaimWorker()
+        }
+        Log.i("TypeNeo", "Memory pressure level=$clamped applied (rerankLoaded=$neuralRerankLoaded)")
+    }
+
+    /**
+     * Reloads P3.5 neural rerank model on a background thread if user preference is ON
+     * but the model was previously unloaded under memory pressure (`level >= 2`).
+     */
+    fun ensureNeuralRerankLoadedIfEnabled() {
+        if (prefStore.prefs.value.neuralRerankOn && !neuralRerankLoaded) {
+            syncNeuralRerankModel(true)
+        }
     }
 
     fun hotwordsForAsrScope(scope: AsrScopeTag, limit: Int = 64): List<String> {

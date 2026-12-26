@@ -26,6 +26,7 @@ interface FloatOverlayHostPort {
 enum class CapsuleSyncState {
     HIDDEN_PREF_OFF,
     HIDDEN_PERMISSION_MISSING,
+    HIDDEN_SENSITIVE_INPUT,
     VISIBLE,
 }
 
@@ -33,6 +34,7 @@ enum class CapsuleSyncState {
  * Default-OFF optional floating capsule controller strictly gated by:
  * 1. `prefs.floatCapsuleOn == true`
  * 2. `SYSTEM_ALERT_WINDOW` permission granted via [PermissionProxyPort]
+ * 3. Active field is NOT password/PIN/incognito (`suppressForSensitiveInput == false`)
  */
 class FloatCapsuleController(
     private val prefStore: PrefStorePort,
@@ -51,7 +53,12 @@ class FloatCapsuleController(
     var lastState: CapsuleSyncState = CapsuleSyncState.HIDDEN_PREF_OFF
         private set
 
-    fun sync(): CapsuleSyncState {
+    fun sync(suppressForSensitiveInput: Boolean = false): CapsuleSyncState {
+        if (suppressForSensitiveInput) {
+            overlayHost.hide()
+            lastState = CapsuleSyncState.HIDDEN_SENSITIVE_INPUT
+            return lastState
+        }
         val prefs = prefStore.prefs.value
         if (!prefs.floatCapsuleOn) {
             overlayHost.hide()
