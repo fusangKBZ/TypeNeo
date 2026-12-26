@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "model_id": "typeneo_char_causal_lm_6x384_v2_500k",
+  "gamma_neural": 0.3,
+  "max_pool_size": 8,
+  "latency_guard_ms": 50.0,
+  "candidate_biases": {},
+  "runtime": "onnxruntime",
+  "file": "rerank_int8.onnx",
+  "sha256": "82d3af7b24b0ae6a6782a0088dad05f249c2390fb47827554bc42b823afe5e1d",
+  "dtype": "int8",
+  "layers": 6,
+  "hidden_dim": 384,
+  "num_heads": 6,
+  "max_context_tokens": 64,
+  "pool_top_k_full_only": 8,
+  "pool_boundary_strict": true,
+  "size_bytes_trend_only": 19399528,
+  "tokenizer": {
+    "type": "char_level",
+    "file": "char_vocab.json",
+    "sha256": "8760e4efca5545105915c724d4d5affcd6feb1861194fb2a2d1e6f65b2f4e2fe",
+    "vocab_size": 4410,
+    "pad_id": 0,
+    "unk_id": 1,
+    "bos_id": 2,
+    "eos_id": 3
+  },
+  "variants": {
+    "fp32": {
+      "file": "rerank_fp32.onnx",
+      "sha256": "704314197038e4b606b620e914a13ae8bcef27b6af7f1ff181f921c6fb951e4d",
+      "size_bytes": 56284426,
+      "dtype": "fp32",
+      "float_to_quant_max_abs_err_ln": 0.0,
+      "float_to_quant_mean_abs_err_ln": 0.0,
+      "top1_agreement_vs_fp32": 1.0,
+      "dev_delta_top1": 0.03333333333333333,
+      "dev_base_top1": 0.6888888888888889,
+      "dev_rerank_top1": 0.7222222222222222
+    },
+    "fp16": {
+      "file": "rerank_fp16.onnx",
+      "sha256": "4399a3d9182ee63f3a0a66f993802733ce82a82039c82177b9756750b5264896",
+      "size_bytes": 28191112,
+      "dtype": "fp16",
+      "float_to_quant_max_abs_err_ln": 0.010723114013671875,
+      "float_to_quant_mean_abs_err_ln": 0.0010355379846360949,
+      "top1_agreement_vs_fp32": 1.0,
+      "dev_delta_top1": 0.03333333333333333,
+      "dev_base_top1": 0.6888888888888889,
+      "dev_rerank_top1": 0.7222222222222222
+    },
+    "int8": {
+      "file": "rerank_int8.onnx",
+      "sha256": "82d3af7b24b0ae6a6782a0088dad05f249c2390fb47827554bc42b823afe5e1d",
+      "size_bytes": 19399528,
+      "dtype": "int8",
+      "float_to_quant_max_abs_err_ln": 0.18087196350097656,
+      "float_to_quant_mean_abs_err_ln": 0.03382554716534085,
+      "top1_agreement_vs_fp32": 0.9888888888888889,
+      "dev_delta_top1": 0.03333333333333333,
+      "dev_base_top1": 0.6888888888888889,
+      "dev_rerank_top1": 0.7222222222222222
+    }
+  }
+}

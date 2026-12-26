@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "head_type": "pairwise_logistic_linear_gated",
+  "backbone_model_id": "typeneo_char_causal_lm_6x384_v2_500k",
+  "feature_names": [
+    "touch_delta",
+    "ngram_delta",
+    "user_bonus_delta",
+    "first_pass_delta",
+    "neural_sum_delta",
+    "neural_mean_delta",
+    "rank_norm",
+    "neural_delta_x_has_prev",
+    "neural_delta_x_long",
+    "neural_delta_x_short",
+    "neural_mean_delta_x_short",
+    "first_pass_delta_x_short"
+  ],
+  "weights_f32": [
+    0.35170871019363403,
+    0.22077570855617523,
+    0.0,
+    0.5724936127662659,
+    0.1613260954618454,
+    -0.296655535697937,
+    0.052119337022304535,
+    -0.041542988270521164,
+    0.018310146406292915,
+    0.17047221958637238,
+    -0.26770275831222534,
+    0.10627654194831848
+  ],
+  "intercept_f32": 0.0,
+  "short_word_gate_tau": 1.0,
+  "short_word_gate_rule": "if char_len <= 2 and no prev_word and (best_score - top1_score) < tau: keep L1 order",
+  "en_whitelist_slot2_rule": "if key_len >= 3 and exact TNENW1 hit exists: pin top EN match at Slot-2 (index 1); ZH Top-1 untouched"
+}

@@ -1,0 +1,215 @@
+{
+  "schema_version": 1,
+  "model_id": "typeneo_p2_calibrated_fusion_6x384_v2",
+  "gamma_neural": 1.0,
+  "max_pool_size": 8,
+  "latency_guard_ms": 50.0,
+  "candidate_biases": {},
+  "runtime": "onnxruntime",
+  "file": "../rerank_v2_500k/rerank_fp16.onnx",
+  "sha256": "4399a3d9182ee63f3a0a66f993802733ce82a82039c82177b9756750b5264896",
+  "dtype": "fp16",
+  "layers": 6,
+  "hidden_dim": 384,
+  "num_heads": 6,
+  "max_context_tokens": 64,
+  "pool_top_k_full_only": 8,
+  "pool_boundary_strict": true,
+  "size_bytes_trend_only": 28191112,
+  "fusion_head_linear": {
+    "file": "fusion_head_linear.json",
+    "sha256": "f980e23a1ae4c0221ef0917fc4508cba1d8ad04f9dba83c98dc590e78886073d",
+    "size_bytes": 1076,
+    "short_word_gate_tau": 1.0
+  },
+  "fusion_head_mlp": {
+    "file": "fusion_head_mlp.onnx",
+    "sha256": "fdab7fdbb8f70d9c3f30a55b05c1a20bb19f920479d382010fb72be24801586c",
+    "size_bytes": 3183,
+    "short_word_gate_tau": 2.0
+  },
+  "en_whitelist_slot2_policy": "if key_len >= 3 and exact TNENW1 hit exists: pin top EN match at Slot-2 (index 1); ZH Top-1 untouched",
+  "p3_dual_regime": {
+    "selected_winner_dev_only": "p3_pure_pmi",
+    "isolated_regime": {
+      "condition": "prev_word is empty",
+      "head_file": "fusion_head_mlp.onnx",
+      "head_sha256": "fdab7fdbb8f70d9c3f30a55b05c1a20bb19f920479d382010fb72be24801586c",
+      "tau_iso_short": 2.0
+    },
+    "contextual_regime": {
+      "condition": "prev_word is non-empty",
+      "attention_mask_rule": "[1] + [0]*len(ctx) + [1]*(len(cand) + 1)",
+      "pmi_formula": "ln P(cand, <eos> | <bos>, ctx) - ln P(cand, <eos> | <bos>)",
+      "pure_pmi": {
+        "beta_pmi": 0.35,
+        "tau_ctx": 0.25
+      },
+      "fusion_head_ctx_pmi_linear": {
+        "file": "fusion_head_ctx_pmi_linear.json",
+        "sha256": "e88563368995506057355c07e1213a8193dde07784da908844677c7c327e21ec",
+        "size_bytes": 901,
+        "tau_ctx": 0.0
+      },
+      "fusion_head_ctx_pmi_mlp": {
+        "file": "fusion_head_ctx_pmi_mlp.onnx",
+        "sha256": "bf80531393d8a29051f3faf0d1ce7fdb704d86febf7e80bfe3e88fe0c2648f11",
+        "size_bytes": 3183,
+        "tau_ctx": 0.1
+      }
+    },
+    "latency_4t_cpu": {
+      "fp32": {
+        "intra_threads": 4,
+        "iters": 25,
+        "single_8cand_plus_head_ms": {
+          "p50": 4.382,
+          "p95": 5.164,
+          "mean": 4.472
+        },
+        "pmi_dual_16cand_plus_head_ms": {
+          "p50": 7.628,
+          "p95": 8.908,
+          "mean": 7.76
+        },
+        "ctx_mlp_head_only_ms": {
+          "p50": 0.014,
+          "p95": 0.017,
+          "mean": 0.014
+        },
+        "within_50ms_guard_pmi_16cand": true
+      },
+      "fp16": {
+        "intra_threads": 4,
+        "iters": 25,
+        "single_8cand_plus_head_ms": {
+          "p50": 4.113,
+          "p95": 5.174,
+          "mean": 4.338
+        },
+        "pmi_dual_16cand_plus_head_ms": {
+          "p50": 7.391,
+          "p95": 8.83,
+          "mean": 7.711
+        },
+        "ctx_mlp_head_only_ms": {
+          "p50": 0.014,
+          "p95": 0.021,
+          "mean": 0.015
+        },
+        "within_50ms_guard_pmi_16cand": true
+      },
+      "int8": {
+        "intra_threads": 4,
+        "iters": 25,
+        "single_8cand_plus_head_ms": {
+          "p50": 2.085,
+          "p95": 2.592,
+          "mean": 2.202
+        },
+        "pmi_dual_16cand_plus_head_ms": {
+          "p50": 3.592,
+          "p95": 4.051,
+          "mean": 3.7
+        },
+        "ctx_mlp_head_only_ms": {
+          "p50": 0.013,
+          "p95": 0.016,
+          "mean": 0.014
+        },
+        "within_50ms_guard_pmi_16cand": true
+      }
+    }
+  },
+  "tokenizer": {
+    "type": "char_level",
+    "file": "../rerank_v2_500k/char_vocab.json",
+    "sha256": "8760e4efca5545105915c724d4d5affcd6feb1861194fb2a2d1e6f65b2f4e2fe",
+    "vocab_size": 4410,
+    "pad_id": 0,
+    "unk_id": 1,
+    "bos_id": 2,
+    "eos_id": 3
+  },
+  "p35_unified_fusion": {
+    "selected_winner_dev_only": "p35_unified_pmi_mlp",
+    "feature_count": 15,
+    "runtime_gate_rule": "if cnt >= 2 and order[0] != 0: if (not has_prev) and len(zh[0].text) <= 2 and (best - top1) < tau_iso_short: keep L1; elif has_prev and len(zh[0].text) <= 2 and (best - top1) < tau_ctx_short: keep L1",
+    "fusion_head_unified_pmi_linear": {
+      "file": "fusion_head_unified_pmi_linear.json",
+      "sha256": "9a8bbfc075e6a8022833896770c14e1939e73cd7f61eb1719d2b597928a768a4",
+      "size_bytes": 1339,
+      "tau_iso_short": 0.5,
+      "tau_ctx_short": 0.0
+    },
+    "fusion_head_unified_pmi_mlp": {
+      "file": "fusion_head_unified_pmi_mlp.onnx",
+      "sha256": "a8550848e97dc5cfb8e6d026027d9bd466be3aa786423f1b909c237714bc34b5",
+      "size_bytes": 3567,
+      "tau_iso_short": 2.0,
+      "tau_ctx_short": 0.0
+    },
+    "latency_4t_cpu": {
+      "fp32": {
+        "intra_threads": 4,
+        "iters": 25,
+        "single_8cand_plus_unified_mlp_ms": {
+          "p50": 5.978,
+          "p95": 7.402,
+          "mean": 6.08
+        },
+        "pmi_dual_16cand_plus_unified_mlp_ms": {
+          "p50": 11.302,
+          "p95": 13.271,
+          "mean": 11.117
+        },
+        "unified_mlp_head_only_ms": {
+          "p50": 0.019,
+          "p95": 0.033,
+          "mean": 0.023
+        },
+        "within_50ms_guard_pmi_16cand": true
+      },
+      "fp16": {
+        "intra_threads": 4,
+        "iters": 25,
+        "single_8cand_plus_unified_mlp_ms": {
+          "p50": 6.447,
+          "p95": 7.75,
+          "mean": 6.53
+        },
+        "pmi_dual_16cand_plus_unified_mlp_ms": {
+          "p50": 12.086,
+          "p95": 15.0,
+          "mean": 11.686
+        },
+        "unified_mlp_head_only_ms": {
+          "p50": 0.033,
+          "p95": 0.038,
+          "mean": 0.029
+        },
+        "within_50ms_guard_pmi_16cand": true
+      },
+      "int8": {
+        "intra_threads": 4,
+        "iters": 25,
+        "single_8cand_plus_unified_mlp_ms": {
+          "p50": 3.323,
+          "p95": 4.612,
+          "mean": 3.419
+        },
+        "pmi_dual_16cand_plus_unified_mlp_ms": {
+          "p50": 6.047,
+          "p95": 8.141,
+          "mean": 6.101
+        },
+        "unified_mlp_head_only_ms": {
+          "p50": 0.016,
+          "p95": 0.038,
+          "mean": 0.023
+        },
+        "within_50ms_guard_pmi_16cand": true
+      }
+    }
+  }
+}

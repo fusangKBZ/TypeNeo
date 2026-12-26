@@ -649,6 +649,8 @@ def main() -> int:
     parser.add_argument("--epochs", type=int, default=6)
     parser.add_argument("--pretrain-corpus-samples", type=int, default=0, help="Open-source ZH Wikipedia sentences for causal LM pre-training (0=skip)")
     parser.add_argument("--pretrain-epochs", type=int, default=2)
+    parser.add_argument("--eval-exclude-json", type=Path, default=None, help="Exclude all dev/final_eval items in this JSON from Stage A and Stage B")
+    parser.add_argument("--mine-extra-hard-pairs", type=int, default=0, help="Mine extra disjoint hard-negative groups from prod_v1 for Stage B")
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--model-id", default="typeneo_char_causal_lm_v1")
@@ -666,6 +668,8 @@ def main() -> int:
             epochs=args.epochs,
             pretrain_corpus_samples=args.pretrain_corpus_samples,
             pretrain_epochs=args.pretrain_epochs,
+            eval_exclude_json=args.eval_exclude_json,
+            mine_extra_hard_pairs=args.mine_extra_hard_pairs,
             lr=args.lr,
             device=args.device,
             seed=args.seed,
@@ -1041,6 +1045,92 @@ def _collect_open_zh_pretrain_sentences(
     raise RuntimeError(f"Failed to stream open Chinese pre-training corpus: {last_err}")
 
 
+def _mine_extra_disjoint_hard_groups(
+    prod_dir: Path,
+    *,
+    target_count: int,
+    exclude_texts: set[str],
+    forb_index,
+    is_leaked_fn,
+    seed: int = 2026,
+) -> list[RerankTrainingGroup]:
+    """Mine additional disjoint hard-negative & colloquial groups from `prod_v1`
+    using `ProdBeamDecoder`, strictly excluding any eval_v2 / dev / final_eval overlap."""
+    funnel = _load_funnel_module()
+    prod_mod = _load_prod_assets_module()
+    from xiaohe_encoder import DEFAULT_XIAOHE_TABLE_PATH, XiaoheTable
+
+    spec_be = importlib.util.spec_from_file_location("typeneo_build_eval_v2_mine", PIPELINE_DIR / "build_eval_v2.py")
+    bev2 = importlib.util.module_from_spec(spec_be)
+    sys.modules["typeneo_build_eval_v2_mine"] = bev2
+    spec_be.loader.exec_module(bev2)
+
+    table = XiaoheTable.load(DEFAULT_XIAOHE_TABLE_PATH)
+    decoder = prod_mod.ProdBeamDecoder.from_dir(prod_dir, table=table)
+    all_lex = bev2.extract_lexicon_with_codes(decoder)
+    all_lex.sort(key=lambda r: -float(r["base_log_prob_ln"]))
+    pool = [r for r in all_lex[200:35000] if 2 <= int(r["syllable_count"]) <= 6]
+    rng = random.Random(seed + 404)
+    rng.shuffle(pool)
+
+    cfg = funnel.TouchNoiseConfig(
+        mode="gaussian_2d",
+        sigma_x=float(prod_mod.RUST_SIGMA_X),
+        sigma_y=float(prod_mod.RUST_SIGMA_Y),
+    )
+    mined: list[RerankTrainingGroup] = []
+    seen_local: set[str] = set()
+    scanned = 0
+    for r in pool:
+        if len(mined) >= target_count or scanned >= target_count * 12:
+            break
+        txt = str(r["text"])
+        code = str(r["code"])
+        if txt in exclude_texts or txt in seen_local:
+            continue
+        if forb_index is not None and is_leaked_fn(txt, *forb_index):
+            continue
+        scanned += 1
+        keys = funnel.simulate_touch_sequence("Standard14", code, rng, cfg)
+        dec_out = decoder.decode("Standard14", keys, allow_en_whitelist=False)
+        full_cands = [c for c in dec_out["candidates"] if bool(c.get("is_full_coverage", False)) and not c.get("is_en_whitelist")]
+        if len(full_cands) < 2:
+            continue
+        full_texts = [str(c["text"]) for c in full_cands[:POOL_TOP_K_FULL_ONLY]]
+        if txt not in full_texts:
+            continue
+        # Prioritize genuine ranking misses (T8 hit, T1 miss) plus 25% colloquial confirmations
+        is_hard = full_texts[0] != txt
+        if not is_hard and rng.random() > 0.25:
+            continue
+        seen_local.add(txt)
+        cands = tuple(
+            {
+                "text": str(c["text"]),
+                "is_full_coverage": True,
+                "first_pass_score": _f32(float(c["total_score"])),
+                "ngram_ln": _f32(float(c["ngram_ln"])),
+                "touch_ln": _f32(float(c["touch_ln"])),
+                "user_bonus_ln": _f32(float(c["user_bonus_ln"])),
+                "label": 1 if str(c["text"]) == txt else 0,
+            }
+            for c in full_cands[:POOL_TOP_K_FULL_ONLY]
+        )
+        mined.append(
+            RerankTrainingGroup(
+                sample_id=f"extra_hn_{len(mined) + 1:04d}",
+                query_key=code,
+                target_text=txt,
+                bucket="ambiguous_hard" if is_hard else "colloquial_short",
+                candidates=cands,
+                context_prev="",
+                is_hard_negative=is_hard,
+            )
+        )
+    print(f"[stage-b-mine] scanned {scanned:,} -> mined {len(mined):,} strictly disjoint hard/colloquial groups", flush=True)
+    return mined
+
+
 def train_and_export_neural_reranker(
     prod_dir: Path,
     out_dir: Path,
@@ -1053,6 +1143,8 @@ def train_and_export_neural_reranker(
     epochs: int = 6,
     pretrain_corpus_samples: int = 0,
     pretrain_epochs: int = 2,
+    eval_exclude_json: Path | None = None,
+    mine_extra_hard_pairs: int = 0,
     lr: float = 2e-3,
     margin: float = 0.5,
     device: str = "auto",
@@ -1082,28 +1174,80 @@ def train_and_export_neural_reranker(
     splits, vocab_seed_chars = mine_rerank_groups_from_prod(prod_dir, seed=seed)
     assert_split_isolation(splits)
 
+    # Load strict eval_v2 exclusion index when provided (blocks Stage A + Stage B leakage!)
+    forb_index = None
+    is_leaked_fn = None
+    forbidden_eval_texts = {
+        g.target_text.strip()
+        for sp_name in (SPLIT_DEV, SPLIT_FINAL_EVAL)
+        for g in splits[sp_name]
+        if len(g.target_text.strip()) >= 2
+    }
+    if eval_exclude_json is not None and Path(eval_exclude_json).is_file():
+        spec_cd = importlib.util.spec_from_file_location("typeneo_corpus_dedup_v2", PIPELINE_DIR / "corpus_dedup_v2.py")
+        cd_mod = importlib.util.module_from_spec(spec_cd)
+        sys.modules["typeneo_corpus_dedup_v2"] = cd_mod
+        spec_cd.loader.exec_module(cd_mod)
+        forb_index = cd_mod.build_forbidden_index(Path(eval_exclude_json))
+        is_leaked_fn = cd_mod.is_leaked
+        ext_ds = json.loads(Path(eval_exclude_json).read_text(encoding="utf-8"))
+        for sp_name in ("dev", "final_eval"):
+            for it in ext_ds.get("splits", {}).get(sp_name, []):
+                if not it.get("is_en_whitelist", False):
+                    txt = str(it["text"]).strip()
+                    if len(txt) >= 2:
+                        forbidden_eval_texts.add(txt)
+        print(f"[anti-leakage] Loaded strict exclude index from {eval_exclude_json} ({len(forbidden_eval_texts):,} forbidden texts)", flush=True)
+
     # Optional open-source Chinese causal LM pre-training (strictly isolated from dev/final_eval)
     pretrain_sentences: list[str] = []
     pretrain_source: str | None = None
     pretrain_epoch_losses: list[float] = []
     if pretrain_corpus_samples > 0:
-        forbidden_eval_texts = {
-            g.target_text.strip()
-            for sp_name in (SPLIT_DEV, SPLIT_FINAL_EVAL)
-            for g in splits[sp_name]
-            if len(g.target_text.strip()) >= 2
-        }
         pretrain_sentences, pretrain_source = _collect_open_zh_pretrain_sentences(
             pretrain_corpus_samples,
             forbidden_texts=forbidden_eval_texts,
         )
+        if forb_index is not None and is_leaked_fn is not None:
+            before_n = len(pretrain_sentences)
+            pretrain_sentences = [s for s in pretrain_sentences if not is_leaked_fn(s, *forb_index)]
+            if len(pretrain_sentences) != before_n:
+                print(f"[anti-leakage] Stage A dropped {before_n - len(pretrain_sentences)} leaked sentences", flush=True)
         print(
             f"[pretrain] collected {len(pretrain_sentences)} clean ZH sentences from {pretrain_source}",
             flush=True,
         )
 
-    # Vocab from public core dict single chars + strictly train/hard_neg texts only
-    train_combined = list(splits[SPLIT_TRAIN]) + list(splits[SPLIT_HARD_NEG])
+    # Stage B training pool: filter against eval_exclude_json + optionally mine extra hard negatives
+    raw_train_combined = list(splits[SPLIT_TRAIN]) + list(splits[SPLIT_HARD_NEG])
+    stage_b_filtered_leaked = 0
+    train_combined: list[RerankTrainingGroup] = []
+    for g in raw_train_combined:
+        if forb_index is not None and is_leaked_fn is not None and is_leaked_fn(g.target_text, *forb_index):
+            stage_b_filtered_leaked += 1
+            continue
+        if g.target_text.strip() in forbidden_eval_texts:
+            stage_b_filtered_leaked += 1
+            continue
+        train_combined.append(g)
+    if stage_b_filtered_leaked:
+        print(f"[anti-leakage] Stage B dropped {stage_b_filtered_leaked} groups overlapping eval splits", flush=True)
+
+    stage_b_extra_mined = 0
+    if mine_extra_hard_pairs > 0:
+        exclude_all = set(forbidden_eval_texts) | {g.target_text.strip() for g in train_combined}
+        extra_groups = _mine_extra_disjoint_hard_groups(
+            prod_dir,
+            target_count=mine_extra_hard_pairs,
+            exclude_texts=exclude_all,
+            forb_index=forb_index,
+            is_leaked_fn=is_leaked_fn,
+            seed=seed,
+        )
+        stage_b_extra_mined = len(extra_groups)
+        train_combined.extend(extra_groups)
+
+    # Vocab from public core dict single chars + strictly filtered train_combined texts only
     train_extra_chars: list[str] = []
     for g in train_combined:
         train_extra_chars.extend(list(g.target_text))
@@ -1122,7 +1266,7 @@ def train_and_export_neural_reranker(
     # Stage A: Causal LM pre-training on open-source Chinese sentences (CUDA AMP when available)
     if pretrain_sentences and pretrain_epochs > 0:
         pt_enc = [vocab.encode_candidate(s, "") for s in pretrain_sentences]
-        pt_batch_sz = 128 if use_cuda_amp else 32
+        pt_batch_sz = 256 if use_cuda_amp else 32
         pt_opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
         total_pt_steps = max(1, pretrain_epochs * ((len(pt_enc) + pt_batch_sz - 1) // pt_batch_sz))
         pt_sched = torch.optim.lr_scheduler.CosineAnnealingLR(pt_opt, T_max=total_pt_steps)
@@ -1603,6 +1747,9 @@ def train_and_export_neural_reranker(
         "pretrain_sentence_count": len(pretrain_sentences),
         "pretrain_epochs": int(pretrain_epochs) if pretrain_sentences else 0,
         "pretrain_epoch_losses": pretrain_epoch_losses,
+        "stage_b_filtered_leaked": stage_b_filtered_leaked,
+        "stage_b_extra_mined": stage_b_extra_mined,
+        "stage_b_total_groups": len(train_combined),
         "train_epochs": int(epochs),
         "train_pair_count": len(pair_samples),
         "train_epoch_losses": train_losses,
@@ -1629,6 +1776,8 @@ def train_and_export_neural_reranker(
         "split_sizes": dev_eval_report["split_sizes"],
         "pretrain_sentence_count": len(pretrain_sentences),
         "pretrain_epoch_losses": pretrain_epoch_losses,
+        "stage_b_filtered_leaked": stage_b_filtered_leaked,
+        "stage_b_extra_mined": stage_b_extra_mined,
         "calibrated_gamma_neural": float(best_gamma),
         "pytorch_vs_ort_fp32_max_abs_err_ln": float(pt_vs_ort_fp32_max),
         "canonical_dtype": canonical_dtype,

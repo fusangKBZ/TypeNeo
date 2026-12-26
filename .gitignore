@@ -11,3 +11,4 @@ __pycache__/
 
 # Large GPU-trained ONNX weights (kept locally in assets-prebuilt/rerank_v1/, excluded from git history)
 assets-prebuilt/rerank_v1/*.onnx
+assets-prebuilt/rerank_v2_500k/*.onnx

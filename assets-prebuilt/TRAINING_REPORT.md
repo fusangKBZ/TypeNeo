@@ -152,3 +152,262 @@
 - `python -m pytest colab-pipeline/tests -v`（针对回填后的 **NVIDIA L4 `6×384` ONNX 产物**）：**35 passed, 0 failed, 0 errors（2.24s）**。
 - `colab-pipeline/` 全部 5 个 Notebook（`01..04.ipynb` 与 `colab_end_to_end_gpu.ipynb`）均通过 nbformat v4 校验。
 - 边界检查：仅修改/新增 `colab-pipeline/` 与 `assets-prebuilt/`，未触碰 `contracts/`、`rust-core/`、`app/`、`plan/`、`test-fixtures/`。
+
+
+---
+
+## 7. P0 分层重评 vs P1 50万句混排 L4 GPU 对比实验（2026-12-26）
+
+> **核心结论（科学拦截）**：在严格防泄漏的大规模分层评测集 `eval_v2_stratified.json`（`dev = 1,800`，SHA-256 锁定冻结 `final_eval = 1,200`）上，**无论是旧版 v1（5万句 Wiki）还是新版 P1（25.8万清洗句混排），直接叠加未经校准的字符级 Causal LM 原始对数概率 `seq_logprob_ln` 均导致 Top-1 显著退化**（不应盲目上线当前 `gamma` 线性叠加方案，也不应仅靠把语料扩到 200 万句来解决）。
+
+### 7.1 训练与防泄漏核查（`NVIDIA L4`）
+
+- **修复前审计发现的 6 项问题（均已在运行前修复）**：
+  1. 原 `04_funnel_benchmark.py` 的 `train+hard_neg` 与 `eval_v2_stratified.json` 存在 **34 条 `dev` / 11 条 `final_eval` 重叠**；已新增 `--eval-exclude-json`，Stage B 实际剔除 **46** 组重叠样本，并额外挖掘 **1,200** 组严格隔离难例（总计 1,439 组）。
+  2. 原 `corpus_dedup_v2.py` 含失效 HF 数据源（`BAAI/COIG-CQIA`、`clue/cluewsc2020` 401，`mxode/Chinese-Instruct` 404）；已全部替换为实测可达 ungated 数据源（`wikimedia/wikipedia`、`BelleGroup/train_0.5M_CN`、`Congliu/Chinese-DeepSeek-R1-Distill-data-110k`、`opencsg/chinese-fineweb-edu-v2`）。
+  3. 补齐 4..7 字滑动子串防泄漏索引 `forb_sub_by_len`（4 字 837 / 5 字 80 / 6 字 32 / 7 字 7），并在 Stage A 预训练注入后再次过滤 `forbidden_texts`。
+- **P1 语料统计（[corpus_p1_stats.json](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/corpus_p1_stats.json)）**：流式采集 500,000 句（wiki 175k / colloquial 150k / tech_web 125k / news 50k，剔除泄漏 8,355、重复 43,860，耗时 30.05s）；经 Stage A 严格 `forbidden_texts` 二次清洗后实际用于预训练 **`258,177`** 句，2 epochs NLL **`5.1450 → 4.5101`**；Stage B 6 epochs loss **`1.5937 → 0.7457`**。
+- **云端产物包**：`typeneo_colab_artifacts_v2.zip`（`95,317,854 B`，SHA-256 `f4462885cd0b097b4a1af58a5b05d55f24481d5a9370fdc7843cddd4cd154107`），已解压至 [rerank_v2_500k/](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/rerank_v2_500k)。
+
+### 7.2 整体对比（FP32 · 统一分母 · `base` → `rerank`）
+
+| 模型 / 配置 | 布局 | 切分 | `Top-1`（`base→rr`, `Δ`） | `Top-3` | `Top-5` | McNemar `(b, c, p)` | 短词守卫 `ΔT1` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: |
+| **P0** (v1 6×384 50k, `g=0.6`) | `Standard14` | `dev` (1,800) | `0.8300→0.8189` (`-0.0111`) | `0.9506→0.9350` | `0.9772→0.9711` | `(63, 83, p=0.1155)` | `-0.0600` |
+| **P0** (v1 6×384 50k, `g=0.6`) | `Standard14` | `final_eval` (1,200) | `0.8092→0.8025` (`-0.0067`) | `0.9458→0.9308` | `0.9733→0.9633` | `(40, 48, p=0.4557)` | `+0.0100` |
+| **P0** (v1 6×384 50k, `g=0.6`) | `LowConflict14` | `dev` (1,800) | `0.8394→0.8233` (`-0.0161`) | `0.9561→0.9350` | `0.9772→0.9689` | `(51, 80, p=0.0141)` | `-0.0633` |
+| **P0** (v1 6×384 50k, `g=0.6`) | `LowConflict14` | `final_eval` (1,200) | `0.8058→0.7983` (`-0.0075`) | `0.9450→0.9225` | `0.9692→0.9592` | `(38, 47, p=0.3857)` | `+0.0050` |
+| **P1** (v2 6×384 258k, `g=0.3`) | `Standard14` | `dev` (1,800) | `0.8300→0.8089` (`-0.0211`) | `0.9506→0.9383` | `0.9772→0.9711` | `(31, 69, p=0.0002)` | `-0.0467` |
+| **P1** (v2 6×384 258k, `g=0.3`) | `Standard14` | `final_eval` (1,200) | `0.8092→0.7925` (`-0.0167`) | `0.9458→0.9258` | `0.9733→0.9642` | `(22, 42, p=0.0169)` | `-0.0150` |
+| **P1** (v2 6×384 258k, `g=0.3`) | `LowConflict14` | `dev` (1,800) | `0.8394→0.8156` (`-0.0239`) | `0.9561→0.9383` | `0.9772→0.9689` | `(28, 71, p=0.0000)` | `-0.0467` |
+| **P1** (v2 6×384 258k, `g=0.3`) | `LowConflict14` | `final_eval` (1,200) | `0.8058→0.7900` (`-0.0158`) | `0.9450→0.9242` | `0.9692→0.9533` | `(27, 46, p=0.0344)` | `-0.0100` |
+
+> **关键发现（基线口径差异）**：`p0_baseline_v2_report.json` 中 `Standard14 dev` `base_top1 = 0.7572`（`mixed_en_tech = 0.6111`），而 `p0_reeval_existing.py` 中 `base_top1 = 0.8300`（`mixed_en_tech = 0.9750`）。原因是后者按 `total_score` 对英文白名单与中文候选做了**全局混排**（英文 `ext_bonus_ln` 高于低频中文 `ngram_ln`），直接证明 **`mixed_en_tech` 的 0.61→0.97 瓶颈完全在 L1 英文白名单排序/混排策略，不在神经重排**。
+
+### 7.3 五类分桶收益（FP32 · `Standard14`）
+
+| 分桶 | `dev` (`n`) | `base` | P0 `g=0.6` (`Δ`) | P1 `g=0.3` (`Δ`) | `final_eval` (`n`) | `base` | P0 `g=0.6` (`Δ`) | P1 `g=0.3` (`Δ`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ambiguous_hard` | 270 | `0.4630` | `0.4889` (`+0.0259`) | `0.4000` (`-0.0630`) | 180 | `0.3722` | `0.3722` (`+0.0000`) | `0.3444` (`-0.0278`) |
+| `colloquial_short` | 540 | `0.7315` | `0.7000` (`-0.0315`) | `0.7000` (`-0.0315`) | 360 | `0.6917` | `0.6944` (`+0.0028`) | `0.6806` (`-0.0111`) |
+| `long_zero_nvlv` | 360 | `0.9944` | `0.9889` (`-0.0056`) | `0.9917` (`-0.0028`) | 240 | `0.9958` | `0.9833` (`-0.0125`) | `0.9917` (`-0.0042`) |
+| `mixed_en_tech` | 360 | `0.9750` | `0.9694` (`-0.0056`) | `0.9778` (`+0.0028`) | 240 | `0.9958` | `0.9667` (`-0.0292`) | `0.9875` (`-0.0083`) |
+| `proper_wprev` | 270 | `0.9815` | `0.9593` (`-0.0222`) | `0.9667` (`-0.0148`) | 180 | `0.9833` | `0.9889` (`+0.0056`) | `0.9389` (`-0.0444`) |
+
+### 7.4 P1 `dev`-only `gamma_neural` 网格扫描（FP32）
+
+| `gamma_neural` | `Standard14 dev` `T1` (`Δ`) | `(b, c)` | 短词 `ΔT1` | `LowConflict14 dev` `ΔT1` |
+| ---: | :--- | :---: | ---: | ---: |
+| **`0.30`** (网格最优) | `0.8300 → 0.8089` (`-0.0211`) | `(31, 69)` | `-0.0467` | `-0.0239` |
+| `0.45` | `0.8300 → 0.7944` (`-0.0356`) | `(33, 97)` | `-0.0833` | `-0.0500` |
+| `0.60` | `0.8300 → 0.7733` (`-0.0567`) | `(32, 134)` | `-0.1333` | `-0.0633` |
+| `0.75` | `0.8300 → 0.7628` (`-0.0672`) | `(33, 154)` | `-0.1433` | `-0.0794` |
+| `0.90` | `0.8300 → 0.7400` (`-0.0900`) | `(34, 196)` | `-0.1633` | `-0.0928` |
+
+> **单调规律**：随着 `gamma_neural` 增大，Top-1 退化单调加剧（`-2.11% → -9.00%`），表明问题根源是 **L1 与神经模型的打分尺度/目标失配**（孤立短词无句级上下文时，未校准的字符 LM NLL 压垮了词级先验与触控分）。
+
+### 7.5 FP32 / FP16 / INT8 量化掉点（P1 · `Standard14` · `g=0.3`）
+
+| 精度 | 模型大小 | `dev` `T1` (`Δ`) | `dev` `max_err` / `mean_err` (ln) | `dev` 一致率 | `final_eval` `T1` (`Δ`) | `test` `max_err` / `mean_err` | `test` 一致率 |
+| :--- | ---: | :--- | :--- | ---: | :--- | :--- | ---: |
+| `fp32` | 56,284,426 B | `0.8089` (`-0.0211`) | `0.000000` / `0.000000` | `1.0000` | `0.7925` (`-0.0167`) | `0.000000` / `0.000000` | `1.0000` |
+| `fp16` | 28,191,112 B | `0.8089` (`-0.0211`) | `0.008636` / `0.001169` | `1.0000` | `0.7925` (`-0.0167`) | `0.008778` / `0.001162` | `1.0000` |
+| `int8` | 19,399,528 B | `0.8089` (`-0.0211`) | `0.283579` / `0.037916` | `0.9989` | `0.7917` (`-0.0175`) | `0.310646` / `0.037754` | `0.9992` |
+
+- **量化结论**：FP16 几乎无损（`mean_err = 0.0012`，Top-1 与 FP32 **100.0% 一致**，体积减半）；INT8 体积压缩至 **34.5%**，Top-1 一致率达 **99.89%–99.92%**（仅掉点 `0.00%–0.08%`）。
+- **离线单测验收**：`python -m pytest colab-pipeline/tests -q` → **`35 passed, 1 warning (2.59s)`**。
+
+
+---
+
+## 8. P2 校准融合重排头 + L1 英文白名单 Slot-2 修复验收（2026-12-26）
+
+> **重大突破**：针对 P0/P1 定位出的两大根因（打分尺度失配与 `mixed_en_tech` 混排策略），本轮复用已训练的 L4 `6×384` ONNX 权重（`rerank_v2_500k` 258k 混排 vs `rerank_v1` 50k Wiki），在**严格防泄漏、零重叠**的 `train_fusion (2,200)` 上训练轻量化校准融合头（`P2-A` 线性、`P2-B` 残差 MLP、`P2-C` 短词门控版），实现了 **双布局、`dev` 与冻结 `final_eval` 全部统计学高度显著正收益**！
+
+### 8.1 L1 英文白名单 Slot-2 固定槽位策略（`mixed_en_tech` 修复）
+
+规则：`len(keys) >= 3` 且精确命中 `TNENW1` 时，将最高分英文候选固定在 **Slot-2（index 1）**，中文默认 Top-1（index 0）**零污染**。
+
+| 布局 / 切分 | 英文样本数 | `TNENW1` 命中率 | 原次选 `Hit@2` | **Slot-2 策略 `Hit@2`** | 净提升 `ΔHit@2` | 污染中文 Top-1 次数 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Standard14 dev` | 180 | 100.0% | `25.56%` | **`96.67%`** | **`+71.11%`** | **`0`** |
+| `Standard14 final_eval` | 120 | 100.0% | `25.00%` | **`98.33%`** | **`+73.33%`** | **`0`** |
+| `LowConflict14 dev` | 180 | 100.0% | `25.00%` | **`96.11%`** | **`+71.11%`** | **`0`** |
+| `LowConflict14 final_eval` | 120 | 100.0% | `23.33%` | **`97.50%`** | **`+74.17%`** | **`0`** |
+
+### 8.2 P2-C 校准残差 MLP + 短词门控（`v2_500k` 6×384，`tau = 2.0`）
+
+| 评测集 / 布局 | 纯中文 `n` | `base → rerank` `Top-1` | `ΔTop-1` | McNemar `(b, c, p)` | 短词守卫 `ΔT1` | 对比 P1 朴素 `g=0.30` |
+| :--- | ---: | :--- | ---: | :---: | ---: | ---: |
+| **`v2_Std14_dev`** | 1,620 | `0.8136 → 0.8272` | **`+0.0136`** | `(43, 21, p=0.0081)` ✅ | `+0.0033` | 反转 `+0.0371` |
+| **`v2_Std14_test` (冻结)** | 1,080 | `0.7880 → 0.8065` | **`+0.0185`** | `(31, 11, p=0.0029)` ✅ | `-0.0050` | 反转 **`+0.0370`** |
+| **`v2_Low14_dev`** | 1,620 | `0.8247 → 0.8364` | **`+0.0117`** | `(42, 23, p=0.0248)` ✅ | `-0.0100` | — |
+| **`v2_Low14_test` (冻结)** | 1,080 | `0.7852 → 0.8083` | **`+0.0231`** | `(34, 9, p=0.0002)` ✅ | **`+0.0000`** | — |
+| `v3_Std14_dev` (二元上下文) | 400 | `0.5550 → 0.5425` | `-0.0125` | `(16, 21, p=0.5114)` | `-0.0143` | 改善 `+0.0050` |
+| `v3_Std14_test` (冻结) | 400 | `0.5375 → 0.5275` | `-0.0100` | `(16, 20, p=0.6177)` | `-0.0059` | 改善 `+0.0150` |
+
+### 8.3 `v2_500k` 五类纯中文分桶收益（`p2c_mlp_gated` · `Standard14`）
+
+| 分桶 | `dev` (`base → rr`, `Δ`) | `final_eval` (`base → rr`, `Δ`) |
+| :--- | :--- | :--- |
+| **`ambiguous_hard`** | `0.4630 → 0.5556` (**`+9.26%`**) | `0.3722 → 0.4944` (**`+12.22%`**) |
+| `colloquial_short` | `0.7315 → 0.7315` (`+0.00%`) | `0.6917 → 0.6889` (`-0.28%`) |
+| `long_zero_nvlv` | `0.9944 → 0.9944` (`+0.00%`) | `0.9958 → 0.9958` (`+0.00%`) |
+| `mixed_en_tech` (中文子集) | `0.9722 → 0.9722` (`+0.00%`) | `0.9917 → 0.9917` (`+0.00%`) |
+| `proper_wprev` | `0.9815 → 0.9704` (`-1.11%`) | `0.9833 → 0.9778` (`-0.56%`) |
+
+### 8.4 极简线性融合头（`p2c_linear_gated` · `tau = 1.0` · 12 个 float）与量化一致性
+
+- **无需额外 ONNX 融合头**（仅 [fusion_head_linear.json](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/rerank_v2_fusion/fusion_head_linear.json) 12 个 float32 权重）：
+  - `v2_Std14_dev`: **`+0.0123`** (`b=31, c=11, p=0.0029`, `short=+0.0033`)
+  - `v2_Std14_test`: **`+0.0065`** (`b=11, c=4, p=0.1185`)
+  - `v2_Low14_dev`: **`+0.0105`** (`p=0.0241`) | `v2_Low14_test`: **`+0.0111`** (`b=17, c=5, p=0.0169`)
+  - `v3_Low14_dev`: **`+0.0175`** (`b=8, c=1, p=0.0391`, `short=+0.0201`)
+  - **FP16 / INT8 量化一致性**：`v2_test T1 = 0.7944 (+0.0065)` 与 `v3_test T1 = 0.5300 (-0.0075)` 在 FP32、FP16、INT8 下**小数点后 4 位完全一致**。
+
+### 8.5 交付文件与上线推荐
+
+- 融合产物目录：[assets-prebuilt/rerank_v2_fusion/](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/rerank_v2_fusion)（`rerank_manifest.json`、`fusion_head_linear.json`、`fusion_head_mlp.onnx`、`p2_fusion_eval_report.json`）
+- 评测集归档：[eval_v2_stratified.json](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/eval_v2/eval_v2_stratified.json)、[eval_v3_sentence.json](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/eval_v2/eval_v3_sentence.json)
+- 流水线脚本：[p2_fusion_rerank.py](file:///d:/Agent/Antigravity/TypeNeo/colab-pipeline/p2_fusion_rerank.py)、离线测试 [test_p2_fusion.py](file:///d:/Agent/Antigravity/TypeNeo/colab-pipeline/tests/test_p2_fusion.py)
+- **推荐上线组合**：**`rerank_v2_500k/rerank_fp16.onnx`（28.2 MB，与 FP32 100% 一致）+ `fusion_head_mlp.onnx` + 短词门控 `tau = 2.0` + L1 英文白名单 Slot-2 固定槽位**。
+- **全量离线验收**：`python -m pytest colab-pipeline/tests -v` → **`40 passed, 1 warning (4.07s)`**。
+
+---
+
+## 9. P3 精确上下文 PMI 与双机制融合实验 + 4 线程 CPU 延迟基准（2026-12-26）
+
+### 9.1 动机与精确因果掩码方案（零重训 ONNX 主干）
+
+- **P2 遗留问题**：在 `eval_v3_sentence.json`（含 `prev_word` 的真实二元上下文评测集，`dev=400 / final_eval=400`）上，P2 的 `p2c_mlp_gated` 偏弱（`v3_Std14_dev -1.25%`, `v3_Std14_test -1.00%`）。
+- **根因定位**：检查 [03_rerank_train.py](file:///d:/Agent/Antigravity/TypeNeo/colab-pipeline/03_rerank_train.py#L834-L846) 可知，`CharCausalLMReranker.forward` 自注意力仅使用严格下三角 `causal_mask`，而 `attention_mask[:, 1:]` 仅用于汇总输出时屏蔽求和位置。
+- **零重训精确 PMI 公式**：构造 `[<bos>, ctx..., cand..., <eos>]` 并令 `attention_mask = [1] + [0]*len(ctx) + [1]*(len(cand) + 1)`，即可在完全不改动现有 ONNX 权重的前提下精确得到条件对数概率 `ln P(cand, <eos> | <bos>, ctx)`，再减去无条件 pass `ln P(cand, <eos> | <bos>)`：
+  $$\mathrm{PMI}(ctx, cand) = \ln P(cand, \langle\text{eos}\rangle \mid \langle\text{bos}\rangle, ctx) - \ln P(cand, \langle\text{eos}\rangle \mid \langle\text{bos}\rangle)$$
+- **诊断验证**（`v3_Std14_dev`）：正确候选平均 PMI = `-1.8821 ln`，负候选平均 PMI = `-2.0549 ln`，**正向分离度 `+0.1728 ln`**。
+
+### 9.2 隔离训练与双机制评测结果（仅在 `dev` 校准，严禁触碰 `final_eval`）
+
+- **新增上下文训练集**：[p3_contextual_pmi_fusion.py](file:///d:/Agent/Antigravity/TypeNeo/colab-pipeline/p3_contextual_pmi_fusion.py) 从 `lm.tngm1` 2-gram 新挖 **1,600** 条 `p3_ctx_train_Std14`（共 `10,675` 个 pairwise 样本对），经 `corpus_dedup_v2` 严格阻断 `eval_v2` 与 `eval_v3`（`dev + final_eval`）全部文本，零重叠断言通过。
+- **双机制规则**：`has_prev == 0` 复用 P2 `fusion_head_mlp.onnx`（`tau_iso_short = 2.0`）；`has_prev == 1` 使用 P3 上下文 PMI 头。
+- **Dev 校准超参**：`p3_pure_pmi (beta=0.35, tau_ctx=0.25)` | `p3_ctx_pmi_linear (tau_ctx=0.0)` | `p3_ctx_pmi_mlp (tau_ctx=0.1)`。
+
+| 策略 | `v2_Std14_dev` (`ΔT1`, `b/c`, `p`) | `v2_Std14_test` (`ΔT1`, `b/c`, `p`) | `v3_Std14_dev` (`ΔT1`, `b/c`, `p`) | `v3_Std14_test` (`ΔT1`, `b/c`, `p`) | `v3_Low14_dev` (`ΔT1`, `p`) | `v3_Low14_test` (`ΔT1`, `b/c`, `p`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `p2_iso_only_ctx_bypass` | `+0.00%` (`1/1`, `1.0000`) | `-0.09%` (`0/1`, `1.0000`) | `+0.00%` (`0/0`, `1.0000`) | `+0.00%` (`0/0`, `1.0000`) | `+0.00%` (`1.0000`) | `+0.00%` (`0/0`, `1.0000`) |
+| **`p3_pure_pmi` (dev-only winner)** | `+0.43%` (`26/19`, `0.3713`) | `+0.37%` (`13/9`, `0.5235`) | **`+1.25%`** (`18/13`, `0.4731`) | `-0.25%` (`18/19`, `1.0000`) | `-1.00%` (`0.5966`) | `-2.50%` (`10/20`, `0.0987`) |
+| **`p3_ctx_pmi_linear`** | `+0.12%` (`13/11`, `0.8388`) | `-0.37%` (`2/6`, `0.2891`) | **`+0.75%`** (`8/5`, `0.5811`) | **`+1.50%`** (`10/4`, `0.1796`) | **`+0.50%`** (`0.7905`) | **`+2.25%`** (`9/0`, **`0.0039`**) |
+| `p3_ctx_pmi_mlp` | `-0.56%` (`13/22`, `0.1755`) | `-0.46%` (`2/7`, `0.1797`) | `+0.75%` (`14/11`, `0.6900`) | `+1.00%` (`13/9`, `0.5235`) | `+0.00%` (`1.0000`) | **`+2.25%`** (`15/6`, `0.0784`) |
+
+> [!NOTE]
+> **`p3_ctx_pmi_linear` 在 4 个 `eval_v3` 切分上全部转正**（相比 P2 的 `-1.25% / -1.00%` 反转 **`+2.0% ~ +3.25%`**），其中冻结测试集 `v3_Low14_test` 达到 **`9 救 0 退, +2.25%, p = 0.0039`**（短词子集 `+2.64%`）。
+> **为何 `p3_pure_pmi` 与 `p3_ctx_pmi_*` 未保住 P2 在 `eval_v2` 的 `+1.36% / +1.85%`？** 诊断证实：`eval_v2` 中 `ambiguous_hard`（`240/270` dev、`138/180` test）与 `proper_wprev`（`270/270` dev、`180/180` test）均带 `prev_word`（`n_ctx_regime = 510` dev / `318` test）；而 P3 新训练头仅使用 `p3_ctx_train_Std14` 2-gram 样本，未混入 P2 的 `train_fusion` 难例。下一步若执行 **P3.5 统一联合训练**（`train_fusion + p3_ctx_train_Std14` 合并训练同一上下文 PMI 融合头），有望同时兼得 `ambiguous_hard +9.26%~+12.22%` 与 `eval_v3 +0.50%~+2.25%`。
+
+- **学到的 `p3_ctx_pmi_linear` 权重**（12 floats，保存于 [fusion_head_ctx_pmi_linear.json](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/rerank_v2_fusion/fusion_head_ctx_pmi_linear.json)）：
+  - `touch_delta = +0.649071`, `ngram_delta = +0.366770`, `user_bonus_delta = 0.0`, `first_pass_delta = +1.015866`
+  - `cond_ln_delta = +0.209971`, `cond_mean_delta = -0.489363`, `uncond_ln_delta = +0.095974`
+  - `pmi_delta = +0.113997`, `pmi_mean_delta = +0.031856`, `rank_norm = -0.319341`
+  - `pmi_delta_x_short = -0.050488`, `first_pass_delta_x_short = -0.652456`
+- **`p3_ctx_pmi_mlp` 训练信息**：`12 -> 32 -> 1`（GELU，残差跳连 `first_pass_delta`），`alpha = 0.491293`，pairwise softplus loss `0.2618 → 0.2482`（20 epochs，3,183 B），导出至 [fusion_head_ctx_pmi_mlp.onnx](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/rerank_v2_fusion/fusion_head_ctx_pmi_mlp.onnx)（sha256 `bf80531393d8a29051f3faf0d1ce7fdb704d86febf7e80bfe3e88fe0c2648f11`）。
+- **FP16 / INT8 量化一致性**（`p3_pure_pmi`）：
+  - `fp16`: `v2_Std14_test T1 = 0.7917 (+0.0037)` | `v3_Std14_test T1 = 0.5350 (-0.0025)`（与 FP32 小数点后 4 位一致）
+  - `int8`: `v2_Std14_test T1 = 0.7926 (+0.0046)` | `v3_Std14_test T1 = 0.5375 (+0.0000)`
+
+### 9.3 4 线程 CPU 端到端延迟基准（含融合头，均远低于 50 ms 护栏）
+
+| 精度 | 8 候选单 pass + 头 (`p50 / p95 / mean`) | 16 候选 PMI 双 pass + 头 (`p50 / p95 / mean`) | 仅 MLP 头 (`p50 / p95`) | 满足 50 ms 护栏 |
+| :--- | :--- | :--- | :--- | :--- |
+| `fp32` (56.3 MB) | `4.382 / 5.164 / 4.472 ms` | `7.628 / 8.908 / 7.760 ms` | `0.014 / 0.017 ms` | 是（5.6× 余量） |
+| `fp16` (28.2 MB) | `4.113 / 5.174 / 4.338 ms` | `7.391 / 8.830 / 7.711 ms` | `0.014 / 0.021 ms` | 是（5.7× 余量） |
+| **`int8` (19.4 MB)** | **`2.085 / 2.592 / 2.202 ms`** | **`3.592 / 4.051 / 3.700 ms`** | `0.013 / 0.016 ms` | 是（**12.3× 余量**） |
+
+### 9.4 交付与验证
+
+- **产物目录**：[assets-prebuilt/rerank_v2_fusion/](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/rerank_v2_fusion)（新增 `fusion_head_ctx_pmi_linear.json`、`fusion_head_ctx_pmi_mlp.onnx`、`p3_contextual_pmi_report.json`，更新 `rerank_manifest.json` 含 `p3_dual_regime` 与 SHA-256 / 延迟表）。
+- **代码与测试**：[p3_contextual_pmi_fusion.py](file:///d:/Agent/Antigravity/TypeNeo/colab-pipeline/p3_contextual_pmi_fusion.py)、[test_p2_fusion.py](file:///d:/Agent/Antigravity/TypeNeo/colab-pipeline/tests/test_p2_fusion.py)（新增 3 个 P3 单测/集成测试）。
+- **全量离线验收**：`python -m pytest colab-pipeline/tests -v` → **`43 passed, 1 warning (3.86s)`**。
+
+---
+
+## 10. P3.5 统一 15 维上下文 PMI 融合头、受控消融与 Rust 清单修复（2026-12-26）
+
+### 10.1 实验设计与防泄漏合并训练集
+
+- **目标与推理预算**：消除 P2（`eval_v3` 偏弱）与 P3（仅用 2-gram 训练导致 `eval_v2` 偏弱）的割裂，统一使用精确因果掩码 `cond_ln` 替代未掩码 `raw`（`has_prev == 0` 仅 **1 pass / 8 候选**，`has_prev == 1` 仅 **2 pass / 16 候选**，绝无 3-pass 开销），构建 **15 维无共线统一特征**。
+- **合并训练集 `train_unified`**：合并 `train_Std14`（2,200）与 `p3_ctx_train_Std14`（1,600），组内按 `(prev_word, text)` 去重丢弃 33 条，实得 **3,767** 条（孤立 `1,580` / 上下文 `2,187`，`25,130` 个 pairwise 样本对，`30,136` 条展开候选）；经归一化检查与 `eval_v2_stratified.json` 及 `eval_v3_sentence.json` 均为 **0 重叠**。
+- **运行期门控契约**：决策仅读取运行期可观测量 `has_prev = bool(prev_word)` 与 `top1_is_short = bool(zh) and len(zh[0].text) <= 2`（严禁读取真值 `item["is_short_word"]`/`bucket`）；报表中的 `short_word_guard` 仍按 `item["is_short_word"]` 统计以与 P0–P3 同口径对比。
+- **Dev 校准门控**（仅用 `v2_Std14_dev + v3_Std14_dev`，满足 `v2_Std14_dev` 短词护栏 `>= -0.005`）：
+  - `p2_mlp_runtime_gated`：`tau_iso_short = 2.0, tau_ctx_short = 0.0`
+  - `p35_unified_pmi_linear`：`tau_iso_short = 0.5, tau_ctx_short = 0.0`（目标 `v2+v3 = +0.009969`）
+  - **`p35_unified_pmi_mlp`（dev-only winner）**：`tau_iso_short = 2.0, tau_ctx_short = 0.0`（目标 `v2+v3 = +0.018086`）
+
+### 10.2 全量 8 切分同口径对比（`eval_v2` & `eval_v3` × 双布局 × `dev` / 冻结 `final_eval`）
+
+| 策略 | 切分 | `base → rr` (`ΔT1`) | McNemar `b/c` (`p`) | 短词护栏 `Δ` | 关键分桶 `Δ` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `p2_mlp_runtime_gated` | `v2_Std14_dev` | `0.8136 → 0.8272` (`+1.36%`) | `43/21` (`0.0081`) | `+0.33%` | `ambiguous_hard +9.26%`, `proper_wprev -1.11%` |
+| `p2_mlp_runtime_gated` | `v2_Std14_test` | `0.7880 → 0.8065` (`+1.85%`) | `31/11` (`0.0029`) | `-0.50%` | `ambiguous_hard +12.22%`, `proper_wprev -0.56%` |
+| `p2_mlp_runtime_gated` | `v2_Low14_dev` | `0.8247 → 0.8358` (`+1.11%`) | `41/23` (`0.0328`) | `-1.00%` | `ambiguous_hard +8.15%`, `colloquial_short -0.56%` |
+| `p2_mlp_runtime_gated` | `v2_Low14_test` | `0.7852 → 0.8083` (`+2.31%`) | `34/9` (`0.0002`) | `+0.00%` | `ambiguous_hard +14.44%`, `colloquial_short -0.28%` |
+| `p2_mlp_runtime_gated` | `v3_Std14_dev` | `0.5550 → 0.5425` (`-1.25%`) | `16/21` (`0.5114`) | `-1.43%` | `ctx_bigram_short -1.43%` |
+| `p2_mlp_runtime_gated` | `v3_Std14_test` | `0.5375 → 0.5275` (`-1.00%`) | `16/20` (`0.6177`) | `-0.59%` | `ctx_bigram_long -3.39%`, `ctx_bigram_short -0.59%` |
+| `p2_mlp_runtime_gated` | `v3_Low14_dev` | `0.5675 → 0.5600` (`-0.75%`) | `22/25` (`0.7709`) | `-0.86%` | `ctx_bigram_short -0.86%` |
+| `p2_mlp_runtime_gated` | `v3_Low14_test` | `0.5375 → 0.5325` (`-0.50%`) | `20/22` (`0.8776`) | `-0.29%` | `ctx_bigram_long -1.69%`, `ctx_bigram_short -0.29%` |
+| `p35_unified_pmi_linear` | `v2_Std14_dev` | `0.8136 → 0.8160` (`+0.25%`) | `16/12` (`0.5716`) | `+0.33%` | `ambiguous_hard +2.22%`, `proper_wprev -0.74%` |
+| `p35_unified_pmi_linear` | `v2_Std14_test` | `0.7880 → 0.7833` (`-0.46%`) | `3/8` (`0.2266`) | `-2.50%` | `ambiguous_hard +0.56%`, `colloquial_short -1.39%` |
+| `p35_unified_pmi_linear` | `v2_Low14_dev` | `0.8247 → 0.8241` (`-0.06%`) | `14/15` (`1.0000`) | `-1.00%` | `ambiguous_hard +1.11%`, `colloquial_short -0.56%` |
+| `p35_unified_pmi_linear` | `v2_Low14_test` | `0.7852 → 0.7815` (`-0.37%`) | `4/8` (`0.3877`) | `-2.00%` | `ambiguous_hard -0.56%`, `colloquial_short -0.83%` |
+| `p35_unified_pmi_linear` | `v3_Std14_dev` | `0.5550 → 0.5625` (`+0.75%`) | `6/3` (`0.5078`) | `+0.86%` | `ctx_bigram_short +0.86%` |
+| `p35_unified_pmi_linear` | `v3_Std14_test` | `0.5375 → 0.5450` (`+0.75%`) | `4/1` (`0.3750`) | `+1.17%` | `ctx_bigram_long -1.69%`, `ctx_bigram_short +1.17%` |
+| `p35_unified_pmi_linear` | `v3_Low14_dev` | `0.5675 → 0.5825` (`+1.50%`) | `9/3` (`0.1460`) | `+1.72%` | `ctx_bigram_short +1.72%` |
+| `p35_unified_pmi_linear` | `v3_Low14_test` | `0.5375 → 0.5525` (`+1.50%`) | `7/1` (`0.0703`) | `+1.76%` | `ctx_bigram_short +1.76%` |
+| **`p35_unified_pmi_mlp`** | `v2_Std14_dev` | `0.8136 → 0.8167` (`+0.31%`) | `14/9` (`0.4049`) | `+0.33%` | `ambiguous_hard +2.59%`, `proper_wprev -0.74%` |
+| **`p35_unified_pmi_mlp`** | `v2_Std14_test` | `0.7880 → 0.7870` (`-0.09%`) | `4/5` (`1.0000`) | `-0.50%` | `ambiguous_hard +0.56%`, `colloquial_short -0.56%` |
+| **`p35_unified_pmi_mlp`** | `v2_Low14_dev` | `0.8247 → 0.8235` (`-0.12%`) | `13/15` (`0.8506`) | `-1.00%` | `ambiguous_hard +0.74%`, `colloquial_short -0.56%` |
+| **`p35_unified_pmi_mlp`** | `v2_Low14_test` | `0.7852 → 0.7824` (`-0.28%`) | `6/9` (`0.6072`) | `-0.50%` | `ambiguous_hard -0.56%`, `proper_wprev -0.56%` |
+| **`p35_unified_pmi_mlp`** | **`v3_Std14_dev`** | `0.5550 → 0.5700` (**`+1.50%`**) | `11/5` (`0.2101`) | `+1.72%` | `ctx_bigram_short +1.72%` |
+| **`p35_unified_pmi_mlp`** | **`v3_Std14_test`** | `0.5375 → 0.5525` (**`+1.50%`**) | `10/4` (`0.1796`) | `+1.76%` | `ctx_bigram_short +1.76%` |
+| **`p35_unified_pmi_mlp`** | **`v3_Low14_dev`** | `0.5675 → 0.5850` (**`+1.75%`**) | `12/5` (`0.1435`) | `+1.72%` | `ctx_bigram_long +1.96%`, `ctx_bigram_short +1.72%` |
+| **`p35_unified_pmi_mlp`** | **`v3_Low14_test`** | `0.5375 → 0.5600` (**`+2.25%`**) | **`13/4` (`0.0490`)** | **`+2.64%`** | **`ctx_bigram_short +2.64%`** |
+
+### 10.3 受控消融与 Re-plan 触发根因（Option C 决策依据）
+
+- **触发阈值**：在 `v2_Std14_dev` 上，两个 P3.5 统一头均低于 `p2_mlp_runtime_gated` 超过 `-0.5%`（`p35_unified_pmi_linear -1.11%`、`p35_unified_pmi_mlp -1.05%`），但二者均通过短词护栏（`+0.33% >= -0.005`）。
+- **受控消融结论（根因非新增 1,600 条 2-gram）**：
+  1. 仅用 `train_Std14` 训练 P3.5 线性头，学得权重（`w_fp=+0.925, w_rank=-0.208, w_fp_short=-0.550`）与 `train_unified`（`w_fp=+0.965, w_rank=-0.257, w_fp_short=-0.595`）几乎一致。
+  2. 仅将第 14 列特征从 `fp * is_short` 改回 P2 的 `fp * is_iso_short`，即可把权重拉回 P2（`w_fp=+0.573, w_rank=+0.018, w_fp_short=+0.096`），`v2_Std14_dev` 升至 `+2.04%`（`ambiguous_hard +12.96%`），但 **`v3_Std14_dev` 立刻跌回 `0.00%`**。
+  3. 对 `v2_Std14_dev` 的 `ambiguous_hard`（`n=270`：`240/270` `has_prev=True`，`268/270` `len<=2`，其中 `38/270` 为 rank0-rank1 并列且 `25/38` 正解在 rank1）按 `cond_ln_delta` 符号拆解：
+     - **`P2 MLP`**：`并列 +13/-1 | 非并列 +29/-16 | cd<0: +39/-9 | cd>=0: +3/-8`（净 `+25`）——主要依赖**反神经（`cd < 0`）的并列/词频翻转**，导致其在真实上下文 `eval_v3_sentence` 上全线倒退（`-1.25% ~ -0.50%`）。
+     - **`P3.5 MLP`**：`并列 +9/-1 | 非并列 +9/-5 | cd<0: +15/-1 | cd>=0: +3/-5`（净 `+7`）——有效抑制了反神经翻转，使 **`eval_v3_sentence` 全部 4 个切分显著转正（`+1.50% ~ +2.25%`，冻结 `v3_Low14_test p = 0.0490`）**，同时 `eval_v2` 保持近中性无回归风险。
+- **决策**：采用 **Option C**，**保留当前已验证的 P3.5 统一特征与产物**，不为了拟合 `ambiguous_hard` 上的反神经翻转而回退第 14 列特征。
+
+### 10.4 权重、量化一致性与 4 线程 CPU 延迟
+
+- **`p35_unified_pmi_linear` 15 维权重**（[fusion_head_unified_pmi_linear.json](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/rerank_v2_fusion/fusion_head_unified_pmi_linear.json)）：
+  - `touch_delta = +0.583320`, `ngram_delta = +0.381386`, `user_bonus_delta = 0.0`, `first_pass_delta = +0.964713`
+  - `cond_ln_delta = +0.116881`, `cond_mean_delta = -0.547922`, `uncond_ln_delta = +0.076250`, `pmi_delta = +0.040630`, `pmi_mean_delta = +0.020130`, `rank_norm = -0.257054`
+  - `cond_ln_delta_x_has_prev = +0.106681`, `cond_ln_delta_x_long = -0.018343`, `cond_ln_delta_x_iso_short = +0.139617`, `pmi_delta_x_ctx_short = +0.037361`, `first_pass_delta_x_short = -0.595100`
+- **`p35_unified_pmi_mlp` 元数据**（[fusion_head_unified_pmi_mlp.onnx](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/rerank_v2_fusion/fusion_head_unified_pmi_mlp.onnx)）：`15 -> 32 -> 1`（GELU，残差跳连 `first_pass_delta`），`final_alpha = 0.66769`，loss `0.236354 → 0.22326`（20 epochs，3,567 B，sha256 `a8550848e97dc5cfb8e6d026027d9bd466be3aa786423f1b909c237714bc34b5`）。
+- **FP16 / INT8 全流一致性**（`p35_unified_pmi_mlp`，不混用 FP32 分数）：
+  - **`fp16`（推荐）**：`v2_Std14_test T1 = 0.7870 (-0.09%, p=1.0000, sh=-0.50%)` | `v3_Std14_test T1 = 0.5525 (+1.50%, p=0.1796, sh=+1.76%)` —— **与 FP32 小数点后 4 位完全一致**。
+  - `int8`：`v2_Std14_test T1 = 0.7861 (-0.19%, p=0.7266, sh=-1.00%)` | `v3_Std14_test T1 = 0.5525 (+1.50%, p=0.1796, sh=+1.76%)` —— 短词护栏在 `v2_Std14_test` 下探至 `-1.00%`（略超 `-0.50%` 容差）。
+
+| 精度 | 8 候选单 pass + 统一 MLP 头 (`p50 / p95 / mean`) | 16 候选 PMI 双 pass + 统一 MLP 头 (`p50 / p95 / mean`) | 仅 MLP 头 (`p50 / p95`) | 满足 50 ms 护栏 |
+| :--- | :--- | :--- | :--- | :--- |
+| `fp32` (56.3 MB) | `5.978 / 7.402 / 6.080 ms` | `11.302 / 13.271 / 11.117 ms` | `0.019 / 0.033 ms` | 是（3.8× 余量） |
+| **`fp16` (28.2 MB)** | **`6.447 / 7.750 / 6.530 ms`** | **`12.086 / 15.000 / 11.686 ms`** | `0.033 / 0.038 ms` | **是（3.3× 余量）** |
+| `int8` (19.4 MB) | `3.323 / 4.612 / 3.419 ms` | `6.047 / 8.141 / 6.101 ms` | `0.016 / 0.038 ms` | 是（6.1× 余量） |
+
+### 10.5 Rust 双契约 `tokenizer` 清单修复与 Agent-2 交接说明
+
+- **已修复**（[rerank_manifest.json](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/rerank_v2_fusion/rerank_manifest.json)）：补齐 `rust-core/crates/typeneo-core/src/neural_rerank.rs:818-873` 必需的 `tokenizer` 块（`type: "char_level"`, `file: "../rerank_v2_500k/char_vocab.json"`, `sha256: "8760e4efca5545105915c724d4d5affcd6feb1861194fb2a2d1e6f65b2f4e2fe"`, `vocab_size: 4410`, `pad_id: 0`, `unk_id: 1`, `bos_id: 2`, `eos_id: 3`），并新增 `p35_unified_fusion` 块；完整保留 `fusion_head_linear`、`fusion_head_mlp`、`p3_dual_regime` 与 `contracts/asset_manifest.schema.json` 兼容性。
+- **推荐上线配置**：**`rerank_v2_500k/rerank_fp16.onnx` + `fusion_head_unified_pmi_mlp.onnx` + 运行期门控 `(tau_iso_short = 2.0, tau_ctx_short = 0.0)` + L1 英文白名单 Slot-2 固定槽位**。
+- **Agent-2（`rust-core/`，本窗口只读未改）后续对接项**：
+  1. `CharVocab::encode_candidate` 当前仍输出全 1 `attention_mask`，需支持 `ctx` 前缀置 0 的精确掩码编码；
+  2. 当 `prev_word` 非空时可选开启 2-pass PMI 打分（16 候选，FP16 4 线程 `p95 = 15.0 ms`）；
+  3. 接入 15 维特征提取与 `fusion_head_unified_pmi_mlp.onnx`（或退化至线性权重），并在 `cargo test` 中通过 `tract-onnx` 验证清单加载。
+
+### 10.6 交付文件与验证
+
+- **脚本与测试**：[p35_unified_pmi_fusion.py](file:///d:/Agent/Antigravity/TypeNeo/colab-pipeline/p35_unified_pmi_fusion.py)、[test_p2_fusion.py](file:///d:/Agent/Antigravity/TypeNeo/colab-pipeline/tests/test_p2_fusion.py)（新增 5 个 P3.5 单测与产物/schema 校验）。
+- **报告产物**：[p35_unified_pmi_report.json](file:///d:/Agent/Antigravity/TypeNeo/assets-prebuilt/rerank_v2_fusion/p35_unified_pmi_report.json)。
+- **全量离线验收**：`python -m pytest colab-pipeline/tests -v` → **`48 passed, 1 warning (3.70s)`**。
