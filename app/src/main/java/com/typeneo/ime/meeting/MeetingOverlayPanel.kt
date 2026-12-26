@@ -63,11 +63,11 @@ class MeetingOverlayPanel(
     val isShowing: Boolean
         get() = rootView != null
 
-    fun toggle() {
-        if (isShowing) hide() else show()
+    fun toggle(autoStart: Boolean = true) {
+        if (isShowing) hide() else show(autoStart = autoStart)
     }
 
-    fun show() {
+    fun show(autoStart: Boolean = true) {
         val wm = windowManager ?: return
         if (rootView != null) return
         val d = appCtx.resources.displayMetrics.density
@@ -330,6 +330,12 @@ class MeetingOverlayPanel(
             params = lp
             collectJob = scope.launch {
                 controller.state.collectLatest { st -> render(st) }
+            }
+            if (autoStart) {
+                val st = controller.state.value
+                if (!st.isRecording || st.isPaused) {
+                    controller.startOrResume()
+                }
             }
         } catch (_: Throwable) {
             rootView = null
