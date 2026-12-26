@@ -47,11 +47,18 @@ import com.typeneo.worker.AiWorkerService
 import com.typeneo.worker.ModelDownloader
 import com.typeneo.worker.ModelPackKind
 import com.typeneo.worker.ModelPackRegistry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import uniffi.rust_ime_core.AsrEngineScope
 import uniffi.rust_ime_core.TypeNeoCore
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -167,11 +174,22 @@ class AiWorkerBinderClient(
  */
 class TypeNeoAppGraph private constructor(appContext: Context) {
 
-    val storageDir: File = File(appContext.filesDir, "storage").apply { mkdirs() }
-    val dataDir: File = File(appContext.filesDir, "typeneo_data").apply { mkdirs() }
-    val modelsDir: File = File(appContext.filesDir, "models").apply { mkdirs() }
+    private val appCtx: Context = appContext.applicationContext ?: appContext
+    private val graphScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val rerankModelExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "typeneo-rerank-loader").apply { isDaemon = true }
+    }
+    private val rerankLoadLock = Any()
 
-    val prefStore: PrefStorePort = SharedPreferencesPrefStore(appContext)
+    @Volatile
+    var neuralRerankLoaded: Boolean = false
+        private set
+
+    val storageDir: File = File(appCtx.filesDir, "storage").apply { mkdirs() }
+    val dataDir: File = File(appCtx.filesDir, "typeneo_data").apply { mkdirs() }
+    val modelsDir: File = File(appCtx.filesDir, "models").apply { mkdirs() }
+
+    val prefStore: PrefStorePort = SharedPreferencesPrefStore(appCtx)
     val phraseStore: PhraseStorePort = FilePhraseStore(storageDir)
     val clipboardStore: ClipboardStorePort = FileClipboardStore(storageDir)
 
@@ -245,6 +263,109 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     init {
         runCatching { backupCoordinator.reconcileOnStartup() }
             .onFailure { t -> Log.w("TypeNeo", "Startup restore reconciliation failed", t) }
+        graphScope.launch {
+            prefStore.prefs
+                .map { it.neuralRerankOn }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    syncNeuralRerankModel(enabled)
+                }
+        }
+    }
+
+    /**
+     * Schedules P3.5 neural rerank model loading/unloading on a dedicated background thread.
+     */
+    fun syncNeuralRerankModel(enabled: Boolean): Future<Boolean> {
+        return rerankModelExecutor.submit<Boolean> {
+            syncNeuralRerankModelBlocking(enabled)
+        }
+    }
+
+    /**
+     * Synchronously extracts (if bundled in APK assets) and loads or unloads the P3.5 rerank model.
+     * Safe to call from tests or background threads; never throws on missing model packs.
+     */
+    fun syncNeuralRerankModelBlocking(enabled: Boolean): Boolean = synchronized(rerankLoadLock) {
+        val core = rustCore ?: return@synchronized false
+        if (!enabled) {
+            if (neuralRerankLoaded) {
+                runCatching { core.unloadRerankModel() }
+                neuralRerankLoaded = false
+                Log.i("TypeNeo", "Unloaded neural rerank model")
+            }
+            return@synchronized false
+        }
+        if (neuralRerankLoaded) {
+            return@synchronized true
+        }
+
+        return@synchronized runCatching {
+            val manifestFile = ensureBundledP35RerankExtracted()
+                ?: File(modelsDir, "rerank_v2_fusion/rerank_manifest.json").takeIf { it.isFile }
+            if (manifestFile == null) {
+                neuralRerankLoaded = false
+                Log.w("TypeNeo", "P3.5 neural rerank pack not found; staying on pure L1 first-pass")
+                return@runCatching false
+            }
+            val t0 = System.nanoTime()
+            core.loadRerankModel(manifestFile.absolutePath)
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+            neuralRerankLoaded = true
+            Log.i(
+                "TypeNeo",
+                "Loaded P3.5 neural rerank model from ${manifestFile.absolutePath} in ${"%.2f".format(elapsedMs)}ms",
+            )
+            true
+        }.onFailure { t ->
+            neuralRerankLoaded = false
+            Log.w("TypeNeo", "Failed to load P3.5 neural rerank model; falling back to L1", t)
+        }.getOrDefault(false)
+    }
+
+    private fun ensureBundledP35RerankExtracted(): File? {
+        val bundledFiles = listOf(
+            "rerank_v2_500k/rerank_fp16.onnx",
+            "rerank_v2_500k/char_vocab.json",
+            "rerank_v2_fusion/rerank_manifest.json",
+            "rerank_v2_fusion/fusion_head_unified_pmi_mlp.onnx",
+            "rerank_v2_fusion/fusion_head_unified_pmi_linear.json",
+        )
+        val manifestBytes = runCatching {
+            appCtx.assets.open("models/rerank_v2_fusion/rerank_manifest.json").use { it.readBytes() }
+        }.getOrNull() ?: return null
+
+        val stampFile = File(modelsDir, ".p35_manifest_stamp")
+        val stamp = manifestBytes.contentHashCode().toString() + ":" + manifestBytes.size
+        val upToDate = stampFile.isFile &&
+            runCatching { stampFile.readText(Charsets.UTF_8) }.getOrNull() == stamp &&
+            bundledFiles.all { rel ->
+                val f = File(modelsDir, rel)
+                f.isFile && f.length() > 0L
+            }
+
+        if (!upToDate) {
+            val buf = ByteArray(64 * 1024)
+            for (rel in bundledFiles) {
+                val outFile = File(modelsDir, rel)
+                outFile.parentFile?.mkdirs()
+                val tmpFile = File(outFile.parentFile, "${outFile.name}.tmp")
+                appCtx.assets.open("models/$rel").use { input ->
+                    tmpFile.outputStream().use { output ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            output.write(buf, 0, read)
+                        }
+                        output.flush()
+                    }
+                }
+                if (outFile.exists()) outFile.delete()
+                check(tmpFile.renameTo(outFile)) { "Failed to rename $tmpFile -> $outFile" }
+            }
+            stampFile.writeText(stamp, Charsets.UTF_8)
+        }
+        return File(modelsDir, "rerank_v2_fusion/rerank_manifest.json")
     }
 
     fun hotwordsForAsrScope(scope: AsrScopeTag, limit: Int = 64): List<String> {

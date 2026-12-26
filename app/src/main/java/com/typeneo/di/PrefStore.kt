@@ -179,5 +179,7 @@ class PersistentPrefStore(
 fun SharedPreferencesPrefStore(context: Context): PersistentPrefStore {
     val appCtx = context.applicationContext ?: context
     val sp = appCtx.getSharedPreferences(SharedPreferencesBacking.PREFS_FILE_NAME, Context.MODE_PRIVATE)
-    return PersistentPrefStore(SharedPreferencesBacking(sp))
+    val isDebuggable = (appCtx.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    val defaultPrefs = if (isDebuggable) TypeNeoPrefs(neuralRerankOn = true) else TypeNeoPrefs()
+    return PersistentPrefStore(SharedPreferencesBacking(sp), defaultPrefs = defaultPrefs)
 }

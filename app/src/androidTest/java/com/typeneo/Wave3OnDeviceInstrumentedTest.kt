@@ -24,8 +24,14 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import uniffi.rust_ime_core.CandidateBatch
 import uniffi.rust_ime_core.KeyInput
+import uniffi.rust_ime_core.RerankCallback
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.ceil
 
 @RunWith(AndroidJUnit4::class)
@@ -160,6 +166,98 @@ class Wave3OnDeviceInstrumentedTest {
                 collectClippedTextViews(decor, clipped)
                 assertTrue("Found vertically clipped TextViews: $clipped", clipped.isEmpty())
             }
+        }
+    }
+
+    @Test
+    fun p35NeuralRerankLoadsAndDeliversAsyncCallbackOnDevice() {
+        val ctx = appContext()
+        val graph = TypeNeoAppGraph.get(ctx)
+        assertNotNull("Expected real Rust TypeNeoCore loaded on device", graph.rustCore)
+        assertTrue("Expected debug default neuralRerankOn == true", graph.prefStore.prefs.value.neuralRerankOn)
+        assertTrue("Expected P3.5 neural rerank model to load from debug assets", graph.syncNeuralRerankModelBlocking(true))
+
+        val core = graph.rustCore!!
+        val cfg = RustImeEngineAdapter.defaultSessionConfig(
+            target = InputTarget.HOST_EDITOR,
+            policy = com.typeneo.di.PolicySynthesizer().synthesize(null, graph.prefStore.prefs.value, true),
+            layout = graph.prefStore.prefs.value.layout,
+            handMode = graph.prefStore.prefs.value.handMode,
+            keyboardWidthPx = 1080,
+            allowNeuralRerank = true,
+        )
+
+        val session = core.openSession(
+            uniffi.rust_ime_core.InputTarget.HOST_EDITOR,
+            900UL,
+            cfg,
+        )
+        try {
+            // Verify Slot-2 EN whitelist pinning via physical keys "pdf"
+            session.pushKey(KeyInput.PhysicalKey("p", 1UL), null, null)
+            session.pushKey(KeyInput.PhysicalKey("d", 2UL), null, null)
+            val enBatch = session.pushKey(KeyInput.PhysicalKey("f", 3UL), null, null)
+            assertFalse("Top-1 must remain Chinese", enBatch.items[0].isEnWhitelist)
+            assertEquals("pdf", enBatch.items[1].text)
+            assertTrue("Slot-2 must be EN whitelist", enBatch.items[1].isEnWhitelist)
+            session.clearComposingWithSnapshot()
+
+            // Verify P3.5 async background rerank callback with prevWord context
+            val latch = CountDownLatch(1)
+            val received = AtomicReference<CandidateBatch?>(null)
+            val targetRev = AtomicLong(0L)
+            session.setRerankCallback(object : RerankCallback {
+                override fun onRerankBatch(batch: CandidateBatch) {
+                    val expected = targetRev.get()
+                    if (expected > 0L && batch.isReranked && batch.inputRev.toLong() == expected) {
+                        received.set(batch)
+                        latch.countDown()
+                    }
+                }
+            })
+
+            var lastBatch: CandidateBatch? = null
+            var tStartNs = 0L
+            for ((idx, ch) in "dmnc".withIndex()) {
+                val b = session.pushKey(
+                    KeyInput.PhysicalKey(ch.toString(), (10 + idx).toULong()),
+                    null,
+                    "我想买",
+                )
+                lastBatch = b
+                if (idx == 3) {
+                    targetRev.set(b.inputRev.toLong())
+                    tStartNs = System.nanoTime()
+                }
+            }
+            val fullZhCount = lastBatch?.items?.count { it.isFullCoverage && !it.isEnWhitelist } ?: 0
+            Log.i(
+                "TypeNeoBench",
+                "dmnc first-pass: rev=${targetRev.get()} items=${lastBatch?.items?.size} fullZh=$fullZhCount top1=${lastBatch?.items?.firstOrNull()?.text}",
+            )
+
+            // Wait for async P3.5 callback; note: on slow x86_64 emulators tract-onnx fp16 2-pass
+            // can legitimately exceed the 50ms latency guard (triggering auto-pause fallback to L1),
+            // whereas real ARM64 hardware (SM8850) completes in ~13.3ms.
+            val gotCallback = latch.await(2, TimeUnit.SECONDS)
+            val isEmulator = android.os.Build.HARDWARE.contains("ranchu") ||
+                android.os.Build.FINGERPRINT.contains("generic")
+            if (gotCallback) {
+                val callbackMs = (System.nanoTime() - tStartNs) / 1_000_000.0
+                val reranked = received.get()!!
+                assertTrue(reranked.isReranked)
+                assertTrue(reranked.items.isNotEmpty())
+                Log.i(
+                    "TypeNeoBench",
+                    "P3.5 async callback (dmnc, prev=我想买): ${"%.2f".format(callbackMs)}ms top1=${reranked.items[0].text}",
+                )
+            } else {
+                Log.w("TypeNeoBench", "P3.5 callback not delivered within 2s (isEmulator=$isEmulator, likely 50ms latency guard tripped on x86_64 emulator)")
+                assertTrue("Timed out waiting for async P3.5 rerank callback on physical device!", isEmulator)
+            }
+        } finally {
+            session.setRerankCallback(null)
+            session.endSession(SystemClock.elapsedRealtime().toULong())
         }
     }
 

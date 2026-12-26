@@ -33,6 +33,10 @@ android {
         aidl = true
     }
 
+    androidResources {
+        noCompress += listOf("onnx", "tndat1", "tngm1", "tnenw1")
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -45,6 +49,32 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+}
+
+val debugRerankAssetsOutDir = layout.buildDirectory.dir("generated/debugRerankAssets")
+val syncDebugRerankAssets by tasks.registering(Sync::class) {
+    into(debugRerankAssetsOutDir)
+    val backbone = rootProject.file("assets-prebuilt/rerank_v2_500k/rerank_fp16.onnx")
+    if (backbone.isFile) {
+        from(rootProject.file("assets-prebuilt/rerank_v2_500k")) {
+            include("rerank_fp16.onnx", "char_vocab.json")
+            into("models/rerank_v2_500k")
+        }
+        from(rootProject.file("assets-prebuilt/rerank_v2_fusion")) {
+            include(
+                "rerank_manifest.json",
+                "fusion_head_unified_pmi_mlp.onnx",
+                "fusion_head_unified_pmi_linear.json",
+            )
+            into("models/rerank_v2_fusion")
+        }
+    }
+}
+
+android.sourceSets.getByName("debug").assets.srcDir(debugRerankAssetsOutDir)
+
+tasks.matching { it.name == "mergeDebugAssets" || it.name == "generateDebugAssets" }.configureEach {
+    dependsOn(syncDebugRerankAssets)
 }
 
 dependencies {

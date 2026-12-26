@@ -1152,9 +1152,166 @@ pub struct RerankRequest {
     pub first_pass_breakdowns: HashMap<u64, ScoreBreakdown>,
 }
 
-struct P35Runtime {
+#[derive(Clone)]
+pub(crate) struct P35Runtime {
     lm: Arc<CharLmOnnxBackend>,
     head: Arc<P35FusionHead>,
+}
+
+/// Snapshot of a queued rerank job so inference executes completely lock-free.
+pub struct RerankJob {
+    req: RerankRequest,
+    backend: Arc<dyn RerankBackend>,
+    p35_runtime: Option<P35Runtime>,
+    gamma_neural: f64,
+    max_pool_size: usize,
+    latency_guard_ms: f64,
+}
+
+/// Result produced by [`run_rerank_job`], applied back to [`RerankScheduler`] under a brief lock.
+pub struct RerankJobOutcome {
+    pub target: InputTarget,
+    pub session_id: u64,
+    pub input_rev: u64,
+    pub elapsed_ms: f64,
+    pub tripped_guard: bool,
+    pub items: Option<Vec<CandidateItem>>,
+    pub default_candidate_id: Option<u64>,
+    pub first_pass_batch: CandidateBatch,
+}
+
+/// Executes a [`RerankJob`] outside all scheduler/session locks.
+pub fn run_rerank_job(job: RerankJob) -> RerankJobOutcome {
+    let target = job.req.target;
+    let session_id = job.req.session_id;
+    let input_rev = job.req.input_rev;
+    let first_pass_batch = job.req.first_pass_batch;
+
+    let pool: Vec<CandidateItem> = first_pass_batch
+        .items
+        .iter()
+        .filter(|c| c.is_full_coverage && !c.is_en_whitelist)
+        .take(job.max_pool_size.min(RERANK_POOL_TOP_K))
+        .cloned()
+        .collect();
+    if pool.is_empty() {
+        return RerankJobOutcome {
+            target,
+            session_id,
+            input_rev,
+            elapsed_ms: 0.0,
+            tripped_guard: false,
+            items: None,
+            default_candidate_id: None,
+            first_pass_batch,
+        };
+    }
+
+    let t0 = Instant::now();
+    let items_opt = if let Some(ref rt) = job.p35_runtime {
+        let pool_texts: Vec<&str> = pool.iter().map(|c| c.text.as_str()).collect();
+        let prev_opt = job.req.prev_word.as_deref().filter(|s| !s.is_empty());
+        let has_prev = prev_opt.is_some();
+
+        match rt.lm.score_candidates_masked(&pool_texts, prev_opt) {
+            Ok(cond_ln) => {
+                let uncond_res = if !has_prev {
+                    Ok(cond_ln.clone())
+                } else {
+                    let cached = rt.lm.lookup_cached_masked_scores(&pool_texts, None);
+                    let has_miss = cached.iter().any(|v| v.is_none());
+                    if !has_miss {
+                        Ok(cached.into_iter().map(|v| v.unwrap_or(0.0)).collect())
+                    } else if t0.elapsed().as_secs_f64() * 1000.0 > job.latency_guard_ms * 0.55 {
+                        // Protect the 50 ms global latency guard: reuse cached uncond_ln if any,
+                        // otherwise set uncond_ln = cond_ln (pmi = 0.0) and skip uncached pass 2.
+                        Ok(cached
+                            .into_iter()
+                            .zip(cond_ln.iter())
+                            .map(|(c, &ci)| c.unwrap_or(ci))
+                            .collect())
+                    } else {
+                        rt.lm.score_candidates_masked(&pool_texts, None)
+                    }
+                };
+                match uncond_res {
+                    Ok(uncond_ln) => {
+                        let feats = extract_unified_pmi_features(
+                            &pool,
+                            &job.req.first_pass_breakdowns,
+                            &cond_ln,
+                            &uncond_ln,
+                            has_prev,
+                        );
+                        rt.head.score_features(&feats).ok().map(|fused_scores| {
+                            apply_fusion_rerank_scores(
+                                &first_pass_batch.items,
+                                &fused_scores,
+                                has_prev,
+                                rt.head.tau_iso_short(),
+                                rt.head.tau_ctx_short(),
+                                job.max_pool_size,
+                            )
+                        })
+                    }
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        }
+    } else {
+        let scores = job
+            .backend
+            .score_candidates(&pool, job.req.prev_word.as_deref());
+        Some(apply_rerank_scores(
+            &first_pass_batch.items,
+            &scores,
+            job.gamma_neural,
+        ))
+    };
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let Some(items) = items_opt else {
+        return RerankJobOutcome {
+            target,
+            session_id,
+            input_rev,
+            elapsed_ms,
+            tripped_guard: false,
+            items: None,
+            default_candidate_id: None,
+            first_pass_batch,
+        };
+    };
+
+    if elapsed_ms > job.latency_guard_ms {
+        return RerankJobOutcome {
+            target,
+            session_id,
+            input_rev,
+            elapsed_ms,
+            tripped_guard: true,
+            items: None,
+            default_candidate_id: None,
+            first_pass_batch,
+        };
+    }
+
+    let default_candidate_id = items
+        .iter()
+        .find(|c| c.is_full_coverage && !c.is_en_whitelist)
+        .map(|c| c.candidate_id);
+
+    RerankJobOutcome {
+        target,
+        session_id,
+        input_rev,
+        elapsed_ms,
+        tripped_guard: false,
+        items: Some(items),
+        default_candidate_id,
+        first_pass_batch,
+    }
 }
 
 /// Single-target Last-Wins async rerank scheduler with `> 50 ms` latency guard.
@@ -1399,6 +1556,40 @@ impl RerankScheduler {
         self.pending_by_target.get(&target).map(|r| r.input_rev)
     }
 
+    /// Removes and snapshots the latest pending rerank job for `target` so it can run lock-free.
+    pub fn take_next_job(&mut self, target: InputTarget) -> Option<RerankJob> {
+        let req = self.pending_by_target.remove(&target)?;
+        let backend = self.backend.as_ref()?.clone();
+        if self.paused_for_latency {
+            return None;
+        }
+        Some(RerankJob {
+            req,
+            backend,
+            p35_runtime: self.p35_runtime.clone(),
+            gamma_neural: self.gamma_neural,
+            max_pool_size: self.max_pool_size,
+            latency_guard_ms: self.latency_guard_ms,
+        })
+    }
+
+    /// Records the measured latency and triggers the global latency guard if tripped.
+    pub fn record_job_outcome(&mut self, outcome: &RerankJobOutcome) {
+        if outcome.elapsed_ms > 0.0 || outcome.items.is_some() || outcome.tripped_guard {
+            self.last_latency_ms = outcome.elapsed_ms;
+        }
+        if outcome.tripped_guard {
+            self.paused_for_latency = true;
+            if let Some(ref b) = self.backend {
+                b.release_cache();
+            }
+            if let Some(ref rt) = self.p35_runtime {
+                rt.lm.release_cache();
+            }
+            self.pending_by_target.clear();
+        }
+    }
+
     /// Executes the latest pending rerank request for `target`, enforcing Top-8 pool isolation
     /// and the `> 50 ms` latency guard.
     ///
@@ -1409,104 +1600,20 @@ impl RerankScheduler {
         next_batch_id: u64,
         callback: Option<&dyn RerankCallback>,
     ) -> Option<CandidateBatch> {
-        let req = self.pending_by_target.remove(&target)?;
-        let backend = self.backend.as_ref()?.clone();
-        if self.paused_for_latency {
+        let job = self.take_next_job(target)?;
+        let outcome = run_rerank_job(job);
+        self.record_job_outcome(&outcome);
+        let items = outcome.items?;
+        if outcome.tripped_guard {
             return None;
         }
-
-        // Strict Top-8 full-coverage-only Chinese pool slice.
-        let pool: Vec<CandidateItem> = req
-            .first_pass_batch
-            .items
-            .iter()
-            .filter(|c| c.is_full_coverage && !c.is_en_whitelist)
-            .take(self.max_pool_size.min(RERANK_POOL_TOP_K))
-            .cloned()
-            .collect();
-        if pool.is_empty() {
-            return None;
-        }
-
-        let t0 = Instant::now();
-        let items = if let Some(ref rt) = self.p35_runtime {
-            let pool_texts: Vec<&str> = pool.iter().map(|c| c.text.as_str()).collect();
-            let prev_opt = req.prev_word.as_deref().filter(|s| !s.is_empty());
-            let has_prev = prev_opt.is_some();
-
-            let cond_ln = rt.lm.score_candidates_masked(&pool_texts, prev_opt).ok()?;
-            let uncond_ln = if !has_prev {
-                cond_ln.clone()
-            } else {
-                let cached = rt.lm.lookup_cached_masked_scores(&pool_texts, None);
-                let has_miss = cached.iter().any(|v| v.is_none());
-                if !has_miss {
-                    cached.into_iter().map(|v| v.unwrap_or(0.0)).collect()
-                } else if t0.elapsed().as_secs_f64() * 1000.0 > self.latency_guard_ms * 0.55 {
-                    // Protect the 50 ms global latency guard: reuse cached uncond_ln if any,
-                    // otherwise set uncond_ln = cond_ln (pmi = 0.0) and skip uncached pass 2.
-                    cached
-                        .into_iter()
-                        .zip(cond_ln.iter())
-                        .map(|(c, &ci)| c.unwrap_or(ci))
-                        .collect()
-                } else {
-                    rt.lm.score_candidates_masked(&pool_texts, None).ok()?
-                }
-            };
-
-            let feats = extract_unified_pmi_features(
-                &pool,
-                &req.first_pass_breakdowns,
-                &cond_ln,
-                &uncond_ln,
-                has_prev,
-            );
-            let fused_scores = rt.head.score_features(&feats).ok()?;
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            self.last_latency_ms = elapsed_ms;
-
-            if elapsed_ms > self.latency_guard_ms {
-                self.paused_for_latency = true;
-                backend.release_cache();
-                self.pending_by_target.clear();
-                return None;
-            }
-
-            apply_fusion_rerank_scores(
-                &req.first_pass_batch.items,
-                &fused_scores,
-                has_prev,
-                rt.head.tau_iso_short(),
-                rt.head.tau_ctx_short(),
-                self.max_pool_size,
-            )
-        } else {
-            let scores = backend.score_candidates(&pool, req.prev_word.as_deref());
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            self.last_latency_ms = elapsed_ms;
-
-            if elapsed_ms > self.latency_guard_ms {
-                // Latency guard tripped: pause rerank, release recyclable cache, fall back to first-pass.
-                self.paused_for_latency = true;
-                backend.release_cache();
-                self.pending_by_target.clear();
-                return None;
-            }
-
-            apply_rerank_scores(&req.first_pass_batch.items, &scores, self.gamma_neural)
-        };
-        let default_candidate_id = items
-            .iter()
-            .find(|c| c.is_full_coverage && !c.is_en_whitelist)
-            .map(|c| c.candidate_id);
 
         let reranked = CandidateBatch {
             batch_id: next_batch_id,
             is_reranked: true,
-            default_candidate_id,
+            default_candidate_id: outcome.default_candidate_id,
             items,
-            ..req.first_pass_batch
+            ..outcome.first_pass_batch
         };
         if let Some(cb) = callback {
             cb.on_rerank_batch(reranked.clone());

@@ -1037,3 +1037,90 @@ fn core_rerank_manifest_load_fallback_and_memory_pressure() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn async_rerank_worker_delivers_callback_and_drops_stale_revs() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct SlowBiasBackend {
+        bias_word: &'static str,
+        bias_ln: f64,
+        delay_ms: u64,
+    }
+    impl RerankBackend for SlowBiasBackend {
+        fn score_candidates(
+            &self,
+            pool: &[CandidateItem],
+            _prev_word: Option<&str>,
+        ) -> HashMap<u64, f64> {
+            std::thread::sleep(Duration::from_millis(self.delay_ms));
+            let mut out = HashMap::new();
+            for c in pool {
+                if c.text == self.bias_word {
+                    out.insert(c.candidate_id, self.bias_ln);
+                }
+            }
+            out
+        }
+    }
+
+    struct ChannelCallback {
+        tx: mpsc::Sender<CandidateBatch>,
+    }
+    impl RerankCallback for ChannelCallback {
+        fn on_rerank_batch(&self, batch: CandidateBatch) {
+            let _ = self.tx.send(batch);
+        }
+    }
+
+    let dir = unique_temp_dir("async_rerank_worker");
+    let core = TypeNeoCore::new(dir.to_string_lossy().into_owned(), String::new(), None).unwrap();
+    core.set_rerank_backend(
+        Arc::new(SlowBiasBackend {
+            bias_word: "小鹤",
+            bias_ln: 5.0,
+            delay_ms: 15,
+        }),
+        1.0,
+        500.0,
+    );
+
+    let (tx, rx) = mpsc::channel();
+    let cfg = SessionConfig {
+        allow_neural_rerank: true,
+        ..SessionConfig::default()
+    };
+    let s = core.open_session(InputTarget::HostEditor, 42, cfg).unwrap();
+    s.set_rerank_callback(Some(Box::new(ChannelCallback { tx })));
+
+    let mut latest_rev = 0u64;
+    for (i, ch) in "xnhe".chars().enumerate() {
+        let b = s.push_key(phys(ch, i as u64), None, None).unwrap();
+        latest_rev = b.input_rev;
+    }
+
+    // Receive reranked batches without calling run_pending_rerank()
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut got_latest = None;
+    while std::time::Instant::now() < deadline {
+        if let Ok(b) = rx.recv_timeout(Duration::from_millis(200)) {
+            assert!(b.is_reranked);
+            assert_eq!(b.session_id, 42);
+            if b.input_rev == latest_rev {
+                got_latest = Some(b);
+                break;
+            }
+        }
+    }
+    let final_batch = got_latest.expect("expected async rerank callback for latest input_rev");
+    assert_eq!(final_batch.items[0].text, "小鹤");
+    assert!(final_batch.is_reranked);
+
+    // Ensure no older rev ever arrives after latest
+    while let Ok(extra) = rx.recv_timeout(Duration::from_millis(40)) {
+        assert!(extra.input_rev >= latest_rev, "stale rev delivered after latest");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

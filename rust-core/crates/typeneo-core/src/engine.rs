@@ -11,7 +11,7 @@ use crate::binary_format::{
 };
 use crate::decoder::{apply_rerank_scores, decode_beam, ScoreBreakdown, ScoringWeights};
 use crate::dict_importer::{import_dict_to_tnshd, ImportCancellationToken, ImportLimits};
-use crate::neural_rerank::{RerankBackend, RerankRequest, RerankScheduler};
+use crate::neural_rerank::{run_rerank_job, RerankBackend, RerankRequest, RerankScheduler};
 use crate::overlay_trie::{CoreDict, OverlayShard, OverlayTrie};
 use crate::persistence::{
     load_shards_registry, load_touch_calib, load_user_dict, read_active_restore_pointer,
@@ -29,7 +29,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use thiserror::Error;
 
 pub const SOURCE_CORE: u32 = 1 << 0;
@@ -705,8 +705,144 @@ impl ExportSnapshotHandle {
     }
 }
 
+struct AsyncRerankQueue {
+    pending_targets: HashMap<InputTarget, Weak<Mutex<SessionInner>>>,
+    shutdown: bool,
+}
+
+struct AsyncRerankDispatcher {
+    core_state: Weak<Mutex<CoreState>>,
+    queue: Arc<(Mutex<AsyncRerankQueue>, Condvar)>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AsyncRerankDispatcher {
+    fn new(core_state: Weak<Mutex<CoreState>>) -> Self {
+        Self {
+            core_state,
+            queue: Arc::new((
+                Mutex::new(AsyncRerankQueue {
+                    pending_targets: HashMap::new(),
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn ensure_worker_started(&self) {
+        let mut guard = self.worker.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        let queue_arc = Arc::clone(&self.queue);
+        let weak_core = self.core_state.clone();
+        let handle = std::thread::Builder::new()
+            .name("typeneo-rerank".into())
+            .spawn(move || {
+                let (lock, cvar) = &*queue_arc;
+                loop {
+                    let item = {
+                        let mut q = lock.lock().unwrap();
+                        while q.pending_targets.is_empty() && !q.shutdown {
+                            q = cvar.wait(q).unwrap();
+                        }
+                        if q.shutdown {
+                            break;
+                        }
+                        let target = *q.pending_targets.keys().next().unwrap();
+                        let weak_session = q.pending_targets.remove(&target).unwrap();
+                        (target, weak_session)
+                    };
+                    let (target, weak_session) = item;
+                    let Some(core_arc) = weak_core.upgrade() else {
+                        break;
+                    };
+                    let maybe_job = {
+                        let mut st = core_arc.lock().unwrap();
+                        st.rerank_scheduler.take_next_job(target)
+                    };
+                    let Some(job) = maybe_job else {
+                        continue;
+                    };
+                    // Run ONNX inference completely outside all core/session locks.
+                    let outcome = run_rerank_job(job);
+                    {
+                        let mut st = core_arc.lock().unwrap();
+                        st.rerank_scheduler.record_job_outcome(&outcome);
+                    }
+                    if outcome.tripped_guard {
+                        continue;
+                    }
+                    let Some(items) = outcome.items else {
+                        continue;
+                    };
+                    let Some(session_arc) = weak_session.upgrade() else {
+                        continue;
+                    };
+                    let deliver = {
+                        let mut s = session_arc.lock().unwrap();
+                        if s.session_id != outcome.session_id || s.input_rev != outcome.input_rev {
+                            None
+                        } else {
+                            let next_bid = s.next_batch_id;
+                            s.next_batch_id += 1;
+                            let reranked = CandidateBatch {
+                                batch_id: next_bid,
+                                is_reranked: true,
+                                default_candidate_id: outcome.default_candidate_id,
+                                items,
+                                ..outcome.first_pass_batch
+                            };
+                            s.recent_batches.push(reranked.clone());
+                            while s.recent_batches.len() > 2 {
+                                let evicted = s.recent_batches.remove(0);
+                                s.recent_breakdowns.remove(&evicted.batch_id);
+                            }
+                            s.rerank_callback.clone().map(|cb| (cb, reranked))
+                        }
+                    };
+                    // Invoke host callback strictly outside ALL locks to prevent deadlocks.
+                    if let Some((cb, reranked)) = deliver {
+                        cb.on_rerank_batch(reranked);
+                    }
+                }
+            })
+            .ok();
+        *guard = handle;
+    }
+
+    fn notify(&self, target: InputTarget, session: Weak<Mutex<SessionInner>>) {
+        self.ensure_worker_started();
+        let (lock, cvar) = &*self.queue;
+        {
+            let mut q = lock.lock().unwrap();
+            if q.shutdown {
+                return;
+            }
+            q.pending_targets.insert(target, session);
+        }
+        cvar.notify_one();
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.queue;
+        {
+            let mut q = lock.lock().unwrap();
+            q.shutdown = true;
+            q.pending_targets.clear();
+        }
+        cvar.notify_all();
+        if let Some(handle) = self.worker.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct TypeNeoCore {
     state: Arc<Mutex<CoreState>>,
+    async_rerank: Arc<AsyncRerankDispatcher>,
 }
 
 impl TypeNeoCore {
@@ -931,26 +1067,29 @@ impl TypeNeoCore {
             }
         }
 
+        let state = Arc::new(Mutex::new(CoreState {
+            data_dir,
+            shards,
+            learning,
+            overlay,
+            lm,
+            scoring_weights,
+            touch_model,
+            import_cancels: HashMap::new(),
+            staged_restores: HashMap::new(),
+            next_gen,
+            rerank_scheduler: RerankScheduler::new(),
+            backup_kdf_params: KdfParams::default(),
+            active_sessions: 0,
+            using_disk_assets,
+            personal_dirty: false,
+            touch_dirty: false,
+            shards_dirty: false,
+        }));
+        let async_rerank = Arc::new(AsyncRerankDispatcher::new(Arc::downgrade(&state)));
         Ok(Self {
-            state: Arc::new(Mutex::new(CoreState {
-                data_dir,
-                shards,
-                learning,
-                overlay,
-                lm,
-                scoring_weights,
-                touch_model,
-                import_cancels: HashMap::new(),
-                staged_restores: HashMap::new(),
-                next_gen,
-                rerank_scheduler: RerankScheduler::new(),
-                backup_kdf_params: KdfParams::default(),
-                active_sessions: 0,
-                using_disk_assets,
-                personal_dirty: false,
-                touch_dirty: false,
-                shards_dirty: false,
-            })),
+            state,
+            async_rerank,
         })
     }
 
@@ -1033,7 +1172,8 @@ impl TypeNeoCore {
         self.state.lock().unwrap().active_sessions += 1;
         Ok(Arc::new(EngineSession {
             core_state: Arc::clone(&self.state),
-            inner: Mutex::new(SessionInner::new(target, session_id, config)),
+            async_rerank: Arc::clone(&self.async_rerank),
+            inner: Arc::new(Mutex::new(SessionInner::new(target, session_id, config))),
         }))
     }
 
@@ -1474,6 +1614,7 @@ impl TypeNeoCore {
 
 impl Drop for TypeNeoCore {
     fn drop(&mut self) {
+        self.async_rerank.shutdown();
         if let Ok(mut st) = self.state.lock() {
             let _ = st.persist_all_if_dirty();
         }
@@ -1493,7 +1634,7 @@ struct SessionInner {
     target: InputTarget,
     session_id: u64,
     config: SessionConfig,
-    rerank_callback: Option<Box<dyn RerankCallback>>,
+    rerank_callback: Option<Arc<dyn RerankCallback>>,
     keys: Vec<KeyInput>,
     locked_syllables: BTreeMap<u32, String>,
     pinned_chars: BTreeMap<u32, String>,
@@ -1630,7 +1771,7 @@ impl SessionInner {
             .flush_matured(learning, self.config.allow_learn, monotonic_ts_ms, force_all)
     }
 
-    fn maybe_enqueue_rerank(&self, st: &mut CoreState, batch: &CandidateBatch) {
+    fn maybe_enqueue_rerank(&self, st: &mut CoreState, batch: &CandidateBatch) -> Option<InputTarget> {
         if self.config.allow_neural_rerank
             && st.rerank_scheduler.is_loaded()
             && !st.rerank_scheduler.is_paused_for_latency()
@@ -1647,13 +1788,18 @@ impl SessionInner {
                     .cloned()
                     .unwrap_or_default(),
             });
+            if self.rerank_callback.is_some() {
+                return Some(self.target);
+            }
         }
+        None
     }
 }
 
 pub struct EngineSession {
     core_state: Arc<Mutex<CoreState>>,
-    inner: Mutex<SessionInner>,
+    async_rerank: Arc<AsyncRerankDispatcher>,
+    inner: Arc<Mutex<SessionInner>>,
 }
 
 impl EngineSession {
@@ -1691,7 +1837,7 @@ impl EngineSession {
     }
 
     pub fn set_rerank_callback(&self, callback: Option<Box<dyn RerankCallback>>) {
-        self.inner.lock().unwrap().rerank_callback = callback;
+        self.inner.lock().unwrap().rerank_callback = callback.map(Arc::from);
     }
 
     pub fn push_key(
@@ -1700,12 +1846,19 @@ impl EngineSession {
         _context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
-        let mut st = self.core_state.lock().unwrap();
-        let mut s = self.inner.lock().unwrap();
-        s.sync_prev_word(prev_word);
-        s.keys.push(key);
-        let batch = s.decode(&st);
-        s.maybe_enqueue_rerank(&mut st, &batch);
+        let (batch, notify_target) = {
+            let mut st = self.core_state.lock().unwrap();
+            let mut s = self.inner.lock().unwrap();
+            s.sync_prev_word(prev_word);
+            s.keys.push(key);
+            let batch = s.decode(&st);
+            let notify_target = s.maybe_enqueue_rerank(&mut st, &batch);
+            (batch, notify_target)
+        };
+        if let Some(target) = notify_target {
+            self.async_rerank
+                .notify(target, Arc::downgrade(&self.inner));
+        }
         Ok(batch)
     }
 
@@ -1714,15 +1867,22 @@ impl EngineSession {
         _context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
-        let mut st = self.core_state.lock().unwrap();
-        let mut s = self.inner.lock().unwrap();
-        s.sync_prev_word(prev_word);
-        s.keys.pop();
-        let slots = (s.keys.len() / 2) as u32;
-        s.locked_syllables.retain(|&slot, _| slot < slots);
-        s.pinned_chars.retain(|&slot, _| slot < slots);
-        let batch = s.decode(&st);
-        s.maybe_enqueue_rerank(&mut st, &batch);
+        let (batch, notify_target) = {
+            let mut st = self.core_state.lock().unwrap();
+            let mut s = self.inner.lock().unwrap();
+            s.sync_prev_word(prev_word);
+            s.keys.pop();
+            let slots = (s.keys.len() / 2) as u32;
+            s.locked_syllables.retain(|&slot, _| slot < slots);
+            s.pinned_chars.retain(|&slot, _| slot < slots);
+            let batch = s.decode(&st);
+            let notify_target = s.maybe_enqueue_rerank(&mut st, &batch);
+            (batch, notify_target)
+        };
+        if let Some(target) = notify_target {
+            self.async_rerank
+                .notify(target, Arc::downgrade(&self.inner));
+        }
         Ok(batch)
     }
 
@@ -1731,11 +1891,18 @@ impl EngineSession {
         _context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
-        let mut st = self.core_state.lock().unwrap();
-        let mut s = self.inner.lock().unwrap();
-        s.sync_prev_word(prev_word);
-        let batch = s.decode(&st);
-        s.maybe_enqueue_rerank(&mut st, &batch);
+        let (batch, notify_target) = {
+            let mut st = self.core_state.lock().unwrap();
+            let mut s = self.inner.lock().unwrap();
+            s.sync_prev_word(prev_word);
+            let batch = s.decode(&st);
+            let notify_target = s.maybe_enqueue_rerank(&mut st, &batch);
+            (batch, notify_target)
+        };
+        if let Some(target) = notify_target {
+            self.async_rerank
+                .notify(target, Arc::downgrade(&self.inner));
+        }
         Ok(batch)
     }
 
