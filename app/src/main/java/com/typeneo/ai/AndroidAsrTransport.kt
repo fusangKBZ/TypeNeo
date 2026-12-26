@@ -1,0 +1,1036 @@
+package com.typeneo.ai
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import com.typeneo.contracts.AsrScopeTag
+import com.typeneo.contracts.AsrStreamListener
+import com.typeneo.contracts.worker.IAiWorkerService
+import com.typeneo.contracts.worker.IAsrWorkerCallback
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Callback events emitted by [SystemSpeechRecognizerPort] (Android native `SpeechRecognizer`).
+ */
+interface SystemSpeechRecognizerCallback {
+    fun onPartial(text: String)
+    fun onFinal(text: String)
+    fun onError(errorCode: Int, message: String)
+}
+
+/**
+ * Injectable abstraction over Android `SpeechRecognizer` for clean JVM unit testing.
+ * All methods MUST be invoked on the main Looper thread.
+ */
+interface SystemSpeechRecognizerPort {
+    fun startListening(hotwords: List<String>, callback: SystemSpeechRecognizerCallback)
+    fun stopListening()
+    fun cancel()
+    fun destroy()
+}
+
+/**
+ * Real Android `SpeechRecognizer` adapter. NEVER opens `AudioRecord`; the system owns the mic.
+ */
+class AndroidSystemSpeechRecognizer(
+    private val context: Context,
+) : SystemSpeechRecognizerPort {
+
+    private var recognizer: SpeechRecognizer? = null
+
+    override fun startListening(hotwords: List<String>, callback: SystemSpeechRecognizerCallback) {
+        destroy()
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            callback.onError(SpeechRecognizer.ERROR_CLIENT, "RECOGNITION_UNAVAILABLE")
+            return
+        }
+        val instance = SpeechRecognizer.createSpeechRecognizer(context)
+        recognizer = instance
+        instance.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) = Unit
+            override fun onBeginningOfSpeech() = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() = Unit
+
+            override fun onError(error: Int) {
+                callback.onError(error, mapSpeechErrorCode(error))
+            }
+
+            override fun onResults(results: Bundle?) {
+                val text = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                callback.onFinal(text)
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val text = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (text.isNotEmpty()) {
+                    callback.onPartial(text)
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        })
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        }
+        instance.startListening(intent)
+    }
+
+    override fun stopListening() {
+        try {
+            recognizer?.stopListening()
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun cancel() {
+        try {
+            recognizer?.cancel()
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun destroy() {
+        val current = recognizer ?: return
+        recognizer = null
+        try {
+            current.destroy()
+        } catch (_: Throwable) {
+        }
+    }
+
+    companion object {
+        fun mapSpeechErrorCode(code: Int): String = when (code) {
+            SpeechRecognizer.ERROR_AUDIO -> "ERROR_AUDIO"
+            SpeechRecognizer.ERROR_CLIENT -> "ERROR_CLIENT"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "ERROR_INSUFFICIENT_PERMISSIONS"
+            SpeechRecognizer.ERROR_NETWORK -> "ERROR_NETWORK"
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ERROR_NETWORK_TIMEOUT"
+            SpeechRecognizer.ERROR_NO_MATCH -> "ERROR_NO_MATCH"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ERROR_RECOGNIZER_BUSY"
+            SpeechRecognizer.ERROR_SERVER -> "ERROR_SERVER"
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ERROR_SPEECH_TIMEOUT"
+            else -> "ERROR_$code"
+        }
+    }
+}
+
+/**
+ * Callback bridge for `:ai_worker` Binder callbacks so IPC tests run on JVM.
+ */
+interface WorkerBinderAsrCallback {
+    fun onPartialResult(voiceTxnId: Long, captureId: Long, partialText: String)
+    fun onFinalResult(voiceTxnId: Long, captureId: Long, finalText: String, droppedFramesAck: Long)
+    fun onAsrError(voiceTxnId: Long, captureId: Long, errorCode: Int, message: String, lastPartial: String)
+}
+
+/**
+ * Injectable port mirroring the ASR subset of `IAiWorkerService`.
+ */
+interface AiWorkerServicePort {
+    fun openAsrSession(
+        voiceTxnId: Long,
+        captureId: Long,
+        readPipeFd: ParcelFileDescriptor?,
+        sampleRateHz: Int,
+        channelCount: Int,
+        pcmBitDepth: Int,
+        localOnlyHotwords: List<String>,
+        callback: WorkerBinderAsrCallback,
+    )
+
+    fun reportDroppedFrames(voiceTxnId: Long, captureId: Long, droppedFramesTotal: Long)
+    fun finishAudioDeadline(voiceTxnId: Long, captureId: Long, deadlineMs: Long)
+    fun cancelAsrSession(voiceTxnId: Long, captureId: Long)
+}
+
+/**
+ * Production adapter wrapping the real AIDL [IAiWorkerService] binder proxy.
+ */
+class AidlAiWorkerServiceAdapter(
+    private val service: IAiWorkerService,
+) : AiWorkerServicePort {
+
+    override fun openAsrSession(
+        voiceTxnId: Long,
+        captureId: Long,
+        readPipeFd: ParcelFileDescriptor?,
+        sampleRateHz: Int,
+        channelCount: Int,
+        pcmBitDepth: Int,
+        localOnlyHotwords: List<String>,
+        callback: WorkerBinderAsrCallback,
+    ) {
+        val stub = object : IAsrWorkerCallback.Stub() {
+            override fun onPartialResult(voiceTxnId: Long, captureId: Long, partialText: String?) {
+                callback.onPartialResult(voiceTxnId, captureId, partialText.orEmpty())
+            }
+
+            override fun onFinalResult(
+                voiceTxnId: Long,
+                captureId: Long,
+                finalText: String?,
+                droppedFramesAck: Long,
+            ) {
+                callback.onFinalResult(voiceTxnId, captureId, finalText.orEmpty(), droppedFramesAck)
+            }
+
+            override fun onAsrError(
+                voiceTxnId: Long,
+                captureId: Long,
+                errorCode: Int,
+                message: String?,
+                lastPartial: String?,
+            ) {
+                callback.onAsrError(
+                    voiceTxnId,
+                    captureId,
+                    errorCode,
+                    message.orEmpty(),
+                    lastPartial.orEmpty(),
+                )
+            }
+        }
+        service.openAsrSession(
+            voiceTxnId,
+            captureId,
+            readPipeFd,
+            sampleRateHz,
+            channelCount,
+            pcmBitDepth,
+            localOnlyHotwords,
+            stub,
+        )
+    }
+
+    override fun reportDroppedFrames(voiceTxnId: Long, captureId: Long, droppedFramesTotal: Long) {
+        service.reportDroppedFrames(voiceTxnId, captureId, droppedFramesTotal)
+    }
+
+    override fun finishAudioDeadline(voiceTxnId: Long, captureId: Long, deadlineMs: Long) {
+        service.finishAudioDeadline(voiceTxnId, captureId, deadlineMs)
+    }
+
+    override fun cancelAsrSession(voiceTxnId: Long, captureId: Long) {
+        service.cancelAsrSession(voiceTxnId, captureId)
+    }
+}
+
+/**
+ * Full Contract C-3 / C-4 [AsrSessionTransport] implementation covering:
+ * - [AsrScopeTag.SYSTEM_ASR]: Android `SpeechRecognizer` on main Looper (`SYSTEM_OWNED_MIC`, NEVER opens `AudioRecord`).
+ * - [AsrScopeTag.OFFLINE_SENSEVOICE]: Non-blocking AIDL dispatch to `:ai_worker` with mandatory immediate
+ *   `:ime`-side `readPipeFd.close()` right after `openAsrSession(...)` returns (prevents 64 KB pipe deadlock).
+ * - [AsrScopeTag.CLOUD_ASR]: Reads PCM stream to EOF on background executor, wraps 16kHz/16-bit/mono WAV header,
+ *   enforces [ByokGateway.resolveAuthorizedCredential] (`ENDPOINT_REAUTH_REQUIRED` & missing key guards),
+ *   uploads via OkHttp Multipart to `<baseUrl>/audio/transcriptions` with filtered `prompt` hotwords only.
+ * - Post-release batch fallback for `OFFLINE_SENSEVOICE` and `CLOUD_ASR` (NEVER `SYSTEM_ASR`).
+ */
+class AndroidAsrSessionTransport(
+    private val gateway: ByokGateway,
+    private val workerProvider: () -> AiWorkerServicePort? = { null },
+    private val systemRecognizerFactory: () -> SystemSpeechRecognizerPort? = { null },
+    private val httpClient: OkHttpClient = defaultCloudAsrHttpClient(),
+    private val mainLooperExecutor: Executor = defaultMainLooperExecutor(),
+    private val workerIpcExecutor: ExecutorService = defaultSingleExecutor("typeneo-asr-worker-ipc"),
+    private val cloudExecutor: ExecutorService = defaultCachedExecutor("typeneo-asr-cloud-io"),
+    private val pipeStreamOpener: (ParcelFileDescriptor) -> InputStream = { fd ->
+        ParcelFileDescriptor.AutoCloseInputStream(fd)
+    },
+    private val pipeCloser: (ParcelFileDescriptor) -> Unit = { fd ->
+        try {
+            fd.close()
+        } catch (_: Throwable) {
+        }
+    },
+    private val pipeFactory: () -> Pair<ParcelFileDescriptor, ParcelFileDescriptor>? = { createAndroidPipe() },
+    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) : AsrSessionTransport {
+
+    private data class SystemSession(
+        val voiceTxnId: Long,
+        val captureId: Long,
+        val recognizer: SystemSpeechRecognizerPort,
+        val listener: AsrStreamListener,
+        val terminated: AtomicBoolean = AtomicBoolean(false),
+        val destroyed: AtomicBoolean = AtomicBoolean(false),
+        @Volatile var lastPartial: String? = null,
+    )
+
+    private data class OfflineSession(
+        val voiceTxnId: Long,
+        val captureId: Long,
+        val worker: AiWorkerServicePort,
+        val terminated: AtomicBoolean = AtomicBoolean(false),
+    )
+
+    private data class CloudSession(
+        val voiceTxnId: Long,
+        val captureId: Long,
+        val terminated: AtomicBoolean = AtomicBoolean(false),
+        @Volatile var inputStream: InputStream? = null,
+        @Volatile var readPipeFd: ParcelFileDescriptor? = null,
+        @Volatile var httpCall: Call? = null,
+        @Volatile var ioFuture: Future<*>? = null,
+    )
+
+    private val systemSessions = ConcurrentHashMap<String, SystemSession>()
+    private val offlineSessions = ConcurrentHashMap<String, OfflineSession>()
+    private val cloudSessions = ConcurrentHashMap<String, CloudSession>()
+
+    override fun openSystemSession(
+        voiceTxnId: Long,
+        captureId: Long,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    ) {
+        val recognizer = systemRecognizerFactory()
+        if (recognizer == null) {
+            listener.onIncompleteOrFailed(voiceTxnId, captureId, null, "SYSTEM_RECOGNIZER_UNAVAILABLE")
+            return
+        }
+
+        val key = sessionKey(voiceTxnId, captureId)
+        val session = SystemSession(
+            voiceTxnId = voiceTxnId,
+            captureId = captureId,
+            recognizer = recognizer,
+            listener = listener,
+        )
+        systemSessions.put(key, session)?.let { previous ->
+            terminateSystemSession(previous, cancelRecognizer = true)
+        }
+
+        mainLooperExecutor.execute {
+            if (session.terminated.get()) {
+                destroySystemRecognizerOnce(session)
+                return@execute
+            }
+            try {
+                recognizer.startListening(
+                    hotwords = hotwords,
+                    callback = object : SystemSpeechRecognizerCallback {
+                        override fun onPartial(text: String) {
+                            if (session.terminated.get()) return
+                            session.lastPartial = text
+                            listener.onPartial(voiceTxnId, captureId, text)
+                        }
+
+                        override fun onFinal(text: String) {
+                            if (!session.terminated.compareAndSet(false, true)) return
+                            systemSessions.remove(key, session)
+                            destroySystemRecognizerOnce(session)
+                            if (text.isBlank()) {
+                                listener.onIncompleteOrFailed(
+                                    voiceTxnId,
+                                    captureId,
+                                    session.lastPartial,
+                                    "SYSTEM_ASR_EMPTY_RESULT",
+                                )
+                            } else {
+                                listener.onFinal(voiceTxnId, captureId, text, monotonicClockMs())
+                            }
+                        }
+
+                        override fun onError(errorCode: Int, message: String) {
+                            if (!session.terminated.compareAndSet(false, true)) return
+                            systemSessions.remove(key, session)
+                            destroySystemRecognizerOnce(session)
+                            listener.onIncompleteOrFailed(
+                                voiceTxnId,
+                                captureId,
+                                session.lastPartial,
+                                "SYSTEM_ASR_ERROR_$errorCode: $message",
+                            )
+                        }
+                    },
+                )
+            } catch (e: Throwable) {
+                if (session.terminated.compareAndSet(false, true)) {
+                    systemSessions.remove(key, session)
+                    destroySystemRecognizerOnce(session)
+                    listener.onIncompleteOrFailed(
+                        voiceTxnId,
+                        captureId,
+                        session.lastPartial,
+                        "SYSTEM_ASR_START_FAILED: ${e.message ?: e::class.java.simpleName}",
+                    )
+                }
+            }
+        }
+    }
+
+    override fun openOfflineSession(
+        voiceTxnId: Long,
+        captureId: Long,
+        readPipeFd: ParcelFileDescriptor?,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    ) {
+        val worker = workerProvider()
+        if (worker == null) {
+            if (readPipeFd != null) pipeCloser(readPipeFd)
+            listener.onIncompleteOrFailed(voiceTxnId, captureId, null, "WORKER_UNAVAILABLE")
+            return
+        }
+        if (readPipeFd == null) {
+            listener.onIncompleteOrFailed(voiceTxnId, captureId, null, "OFFLINE_PCM_PIPE_NULL")
+            return
+        }
+
+        val key = sessionKey(voiceTxnId, captureId)
+        val session = OfflineSession(
+            voiceTxnId = voiceTxnId,
+            captureId = captureId,
+            worker = worker,
+        )
+        offlineSessions[key] = session
+
+        val adaptedCallback = object : WorkerBinderAsrCallback {
+            override fun onPartialResult(voiceTxnId: Long, captureId: Long, partialText: String) {
+                if (session.terminated.get()) return
+                listener.onPartial(voiceTxnId, captureId, partialText)
+            }
+
+            override fun onFinalResult(
+                voiceTxnId: Long,
+                captureId: Long,
+                finalText: String,
+                droppedFramesAck: Long,
+            ) {
+                if (!session.terminated.compareAndSet(false, true)) return
+                offlineSessions.remove(key, session)
+                listener.onFinal(voiceTxnId, captureId, finalText, monotonicClockMs())
+            }
+
+            override fun onAsrError(
+                voiceTxnId: Long,
+                captureId: Long,
+                errorCode: Int,
+                message: String,
+                lastPartial: String,
+            ) {
+                if (!session.terminated.compareAndSet(false, true)) return
+                offlineSessions.remove(key, session)
+                listener.onIncompleteOrFailed(
+                    voiceTxnId,
+                    captureId,
+                    lastPartial.takeIf { it.isNotEmpty() },
+                    "WORKER_ASR_ERROR_$errorCode: $message",
+                )
+            }
+        }
+
+        // Non-blocking Binder dispatch: never run synchronous openAsrSession on the caller/main thread.
+        workerIpcExecutor.execute {
+            try {
+                if (session.terminated.get()) {
+                    worker.cancelAsrSession(voiceTxnId, captureId)
+                    return@execute
+                }
+                worker.openAsrSession(
+                    voiceTxnId = voiceTxnId,
+                    captureId = captureId,
+                    readPipeFd = readPipeFd,
+                    sampleRateHz = SAMPLE_RATE_HZ,
+                    channelCount = CHANNEL_COUNT,
+                    pcmBitDepth = PCM_BIT_DEPTH,
+                    localOnlyHotwords = hotwords,
+                    callback = adaptedCallback,
+                )
+            } catch (e: Throwable) {
+                if (session.terminated.compareAndSet(false, true)) {
+                    offlineSessions.remove(key, session)
+                    listener.onIncompleteOrFailed(
+                        voiceTxnId,
+                        captureId,
+                        null,
+                        "WORKER_IPC_FAILED: ${e.message ?: e::class.java.simpleName}",
+                    )
+                }
+            } finally {
+                // MANDATORY Contract C-4 Invariant #1:
+                // Immediately close :ime's local copy of readPipeFd after openAsrSession(...) returns
+                // (or throws) so :ime's writer thread receives EPIPE instead of deadlocking at 64 KB.
+                pipeCloser(readPipeFd)
+            }
+        }
+    }
+
+    override fun openCloudSession(
+        providerId: String,
+        voiceTxnId: Long,
+        captureId: Long,
+        readPipeFd: ParcelFileDescriptor?,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    ) {
+        if (readPipeFd == null) {
+            listener.onIncompleteOrFailed(voiceTxnId, captureId, null, "CLOUD_PCM_PIPE_NULL")
+            return
+        }
+
+        // Early authorization gate before opening the stream.
+        val initialAuth = gateway.resolveAuthorizedCredential(providerId)
+        if (initialAuth is CredentialAuthResult.Denied) {
+            pipeCloser(readPipeFd)
+            listener.onIncompleteOrFailed(
+                voiceTxnId,
+                captureId,
+                null,
+                "${initialAuth.errorKind}: ${initialAuth.detail}",
+            )
+            return
+        }
+        val initialProvider = (initialAuth as CredentialAuthResult.Authorized).provider
+        if (initialProvider.asrModelId.isNullOrBlank()) {
+            pipeCloser(readPipeFd)
+            listener.onIncompleteOrFailed(
+                voiceTxnId,
+                captureId,
+                null,
+                "UNSUPPORTED_ASR: Provider '$providerId' has no asrModelId",
+            )
+            return
+        }
+
+        val key = sessionKey(voiceTxnId, captureId)
+        val session = CloudSession(
+            voiceTxnId = voiceTxnId,
+            captureId = captureId,
+            readPipeFd = readPipeFd,
+        )
+        cloudSessions[key] = session
+
+        val future = cloudExecutor.submit {
+            val pcmBuffer = ByteArrayOutputStream()
+            val chunk = ByteArray(PIPE_READ_BUFFER_SIZE)
+            var stream: InputStream? = null
+            try {
+                stream = pipeStreamOpener(readPipeFd)
+                session.inputStream = stream
+                while (!session.terminated.get()) {
+                    val read = stream.read(chunk)
+                    if (read == -1) break
+                    if (read > 0) {
+                        pcmBuffer.write(chunk, 0, read)
+                    }
+                }
+                if (session.terminated.get()) return@submit
+
+                val pcmBytes = pcmBuffer.toByteArray()
+                if (pcmBytes.isEmpty()) {
+                    if (session.terminated.compareAndSet(false, true)) {
+                        cloudSessions.remove(key, session)
+                        listener.onIncompleteOrFailed(voiceTxnId, captureId, null, "EMPTY_AUDIO")
+                    }
+                    return@submit
+                }
+
+                executeCloudUpload(
+                    session = session,
+                    key = key,
+                    providerId = providerId,
+                    pcmBytes = pcmBytes,
+                    hotwords = hotwords,
+                    listener = listener,
+                )
+            } catch (e: IOException) {
+                if (session.terminated.compareAndSet(false, true)) {
+                    cloudSessions.remove(key, session)
+                    listener.onIncompleteOrFailed(
+                        voiceTxnId,
+                        captureId,
+                        null,
+                        "CLOUD_PIPE_IO_ERROR: ${e.message ?: e::class.java.simpleName}",
+                    )
+                }
+            } catch (e: Throwable) {
+                if (session.terminated.compareAndSet(false, true)) {
+                    cloudSessions.remove(key, session)
+                    listener.onIncompleteOrFailed(
+                        voiceTxnId,
+                        captureId,
+                        null,
+                        "CLOUD_ASR_ERROR: ${e.message ?: e::class.java.simpleName}",
+                    )
+                }
+            } finally {
+                try {
+                    stream?.close()
+                } catch (_: Throwable) {
+                }
+                session.inputStream = null
+                session.readPipeFd = null
+                pipeCloser(readPipeFd)
+            }
+        }
+        session.ioFuture = future
+    }
+
+    override fun reportDroppedFrames(
+        scope: AsrScopeTag,
+        voiceTxnId: Long,
+        captureId: Long,
+        droppedFramesTotal: Long,
+    ) {
+        if (scope != AsrScopeTag.OFFLINE_SENSEVOICE) return
+        val session = offlineSessions[sessionKey(voiceTxnId, captureId)] ?: return
+        if (session.terminated.get()) return
+        workerIpcExecutor.execute {
+            try {
+                session.worker.reportDroppedFrames(voiceTxnId, captureId, droppedFramesTotal)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    override fun finishAudio(
+        scope: AsrScopeTag,
+        voiceTxnId: Long,
+        captureId: Long,
+        deadlineMs: Long,
+    ) {
+        val key = sessionKey(voiceTxnId, captureId)
+        when (scope) {
+            AsrScopeTag.SYSTEM_ASR -> {
+                val session = systemSessions[key] ?: return
+                if (session.terminated.get()) return
+                mainLooperExecutor.execute {
+                    if (!session.terminated.get()) {
+                        session.recognizer.stopListening()
+                    }
+                }
+            }
+            AsrScopeTag.OFFLINE_SENSEVOICE -> {
+                val session = offlineSessions[key] ?: return
+                if (session.terminated.get()) return
+                workerIpcExecutor.execute {
+                    try {
+                        session.worker.finishAudioDeadline(voiceTxnId, captureId, deadlineMs)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            AsrScopeTag.CLOUD_ASR -> {
+                // Pipe EOF is the primary end-of-audio signal; deadline is enforced by AsrRouter.
+            }
+        }
+    }
+
+    override fun cancelSession(
+        scope: AsrScopeTag,
+        voiceTxnId: Long,
+        captureId: Long,
+    ) {
+        val key = sessionKey(voiceTxnId, captureId)
+        when (scope) {
+            AsrScopeTag.SYSTEM_ASR -> {
+                val session = systemSessions.remove(key) ?: return
+                terminateSystemSession(session, cancelRecognizer = true)
+            }
+            AsrScopeTag.OFFLINE_SENSEVOICE -> {
+                val session = offlineSessions.remove(key)
+                session?.terminated?.set(true)
+                val worker = session?.worker ?: workerProvider() ?: return
+                workerIpcExecutor.execute {
+                    try {
+                        worker.cancelAsrSession(voiceTxnId, captureId)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            AsrScopeTag.CLOUD_ASR -> {
+                val session = cloudSessions.remove(key) ?: return
+                if (!session.terminated.compareAndSet(false, true)) return
+                session.httpCall?.cancel()
+                try {
+                    session.inputStream?.close()
+                } catch (_: Throwable) {
+                }
+                session.readPipeFd?.let { pipeCloser(it) }
+                session.ioFuture?.cancel(true)
+            }
+        }
+    }
+
+    override fun submitPostReleaseBatchFallback(
+        targetScope: AsrScopeTag,
+        targetProviderId: String?,
+        voiceTxnId: Long,
+        captureId: Long,
+        bufferedPcm: ByteArray,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    ): Boolean {
+        if (bufferedPcm.isEmpty()) return false
+        return when (targetScope) {
+            // Strict Contract C-3 rule: NEVER submit batch fallback to SYSTEM_ASR.
+            AsrScopeTag.SYSTEM_ASR -> false
+
+            AsrScopeTag.CLOUD_ASR -> {
+                val providerId = targetProviderId?.takeIf { it.isNotBlank() } ?: return false
+                val auth = gateway.resolveAuthorizedCredential(providerId)
+                if (auth !is CredentialAuthResult.Authorized) return false
+                if (auth.provider.asrModelId.isNullOrBlank()) return false
+
+                val key = sessionKey(voiceTxnId, captureId)
+                val session = CloudSession(voiceTxnId = voiceTxnId, captureId = captureId)
+                cloudSessions[key] = session
+                session.ioFuture = cloudExecutor.submit {
+                    executeCloudUpload(
+                        session = session,
+                        key = key,
+                        providerId = providerId,
+                        pcmBytes = bufferedPcm,
+                        hotwords = hotwords,
+                        listener = listener,
+                    )
+                }
+                true
+            }
+
+            AsrScopeTag.OFFLINE_SENSEVOICE -> {
+                val worker = workerProvider() ?: return false
+                val pipePair = pipeFactory() ?: return false
+                val (readFd, writeFd) = pipePair
+                openOfflineSession(voiceTxnId, captureId, readFd, hotwords, listener)
+                cloudExecutor.submit {
+                    try {
+                        ParcelFileDescriptor.AutoCloseOutputStream(writeFd).use { out ->
+                            out.write(bufferedPcm)
+                            out.flush()
+                        }
+                    } catch (_: Throwable) {
+                        pipeCloser(writeFd)
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fun shutdown() {
+        systemSessions.keys.toList().forEach { key ->
+            systemSessions.remove(key)?.let { terminateSystemSession(it, cancelRecognizer = true) }
+        }
+        offlineSessions.keys.toList().forEach { key ->
+            offlineSessions.remove(key)?.let { session ->
+                session.terminated.set(true)
+                try {
+                    session.worker.cancelAsrSession(session.voiceTxnId, session.captureId)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        cloudSessions.keys.toList().forEach { key ->
+            cloudSessions.remove(key)?.let { session ->
+                if (session.terminated.compareAndSet(false, true)) {
+                    session.httpCall?.cancel()
+                    try {
+                        session.inputStream?.close()
+                    } catch (_: Throwable) {
+                    }
+                    session.readPipeFd?.let { pipeCloser(it) }
+                    session.ioFuture?.cancel(true)
+                }
+            }
+        }
+        workerIpcExecutor.shutdownNow()
+        cloudExecutor.shutdownNow()
+    }
+
+    private fun executeCloudUpload(
+        session: CloudSession,
+        key: String,
+        providerId: String,
+        pcmBytes: ByteArray,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    ) {
+        // Re-check authorization immediately before upload (catches mid-session key revoke or URL change).
+        val auth = gateway.resolveAuthorizedCredential(providerId)
+        if (auth is CredentialAuthResult.Denied) {
+            if (session.terminated.compareAndSet(false, true)) {
+                cloudSessions.remove(key, session)
+                listener.onIncompleteOrFailed(
+                    session.voiceTxnId,
+                    session.captureId,
+                    null,
+                    "${auth.errorKind}: ${auth.detail}",
+                )
+            }
+            return
+        }
+        val (provider, apiKey) = auth as CredentialAuthResult.Authorized
+        val asrModel = provider.asrModelId
+        if (asrModel.isNullOrBlank()) {
+            if (session.terminated.compareAndSet(false, true)) {
+                cloudSessions.remove(key, session)
+                listener.onIncompleteOrFailed(
+                    session.voiceTxnId,
+                    session.captureId,
+                    null,
+                    "UNSUPPORTED_ASR: Provider '$providerId' has no asrModelId",
+                )
+            }
+            return
+        }
+
+        val wavBytes = buildWavBytes(
+            pcmBytes = pcmBytes,
+            sampleRateHz = SAMPLE_RATE_HZ,
+            channelCount = CHANNEL_COUNT,
+            bitsPerSample = PCM_BIT_DEPTH,
+        )
+
+        val multipartBuilder = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart(
+                "file",
+                "audio.wav",
+                wavBytes.toRequestBody(WAV_MEDIA_TYPE),
+            )
+            .addFormDataPart("model", asrModel)
+
+        val filteredPrompt = hotwords
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(", ")
+        if (filteredPrompt.isNotEmpty()) {
+            multipartBuilder.addFormDataPart("prompt", filteredPrompt)
+        }
+
+        val endpoint = "${ByokGateway.normalizeBaseUrl(provider.baseUrl)}/audio/transcriptions"
+        val request = Request.Builder()
+            .url(endpoint)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .post(multipartBuilder.build())
+            .build()
+
+        val call = httpClient.newCall(request)
+        session.httpCall = call
+        if (session.terminated.get()) {
+            call.cancel()
+            return
+        }
+
+        try {
+            call.execute().use { response ->
+                if (session.terminated.get()) return
+                if (!response.isSuccessful) {
+                    val errorKind = ByokGateway.mapHttpStatusToErrorKind(response.code)
+                    if (session.terminated.compareAndSet(false, true)) {
+                        cloudSessions.remove(key, session)
+                        listener.onIncompleteOrFailed(
+                            session.voiceTxnId,
+                            session.captureId,
+                            null,
+                            "CLOUD_ASR_HTTP_${response.code} ($errorKind): ${response.message}",
+                        )
+                    }
+                    return
+                }
+
+                val bodyText = response.body?.string().orEmpty()
+                val text = extractTranscriptText(bodyText)
+                if (text == null) {
+                    if (session.terminated.compareAndSet(false, true)) {
+                        cloudSessions.remove(key, session)
+                        listener.onIncompleteOrFailed(
+                            session.voiceTxnId,
+                            session.captureId,
+                            null,
+                            "CLOUD_ASR_INVALID_RESPONSE",
+                        )
+                    }
+                    return
+                }
+
+                if (session.terminated.compareAndSet(false, true)) {
+                    cloudSessions.remove(key, session)
+                    listener.onFinal(
+                        session.voiceTxnId,
+                        session.captureId,
+                        text,
+                        monotonicClockMs(),
+                    )
+                }
+            }
+        } catch (e: IOException) {
+            if (session.terminated.compareAndSet(false, true)) {
+                cloudSessions.remove(key, session)
+                listener.onIncompleteOrFailed(
+                    session.voiceTxnId,
+                    session.captureId,
+                    null,
+                    "CLOUD_ASR_NETWORK_ERROR: ${e.message ?: e::class.java.simpleName}",
+                )
+            }
+        } finally {
+            session.httpCall = null
+        }
+    }
+
+    private fun terminateSystemSession(session: SystemSession, cancelRecognizer: Boolean) {
+        if (!session.terminated.compareAndSet(false, true)) return
+        mainLooperExecutor.execute {
+            if (cancelRecognizer) {
+                try {
+                    session.recognizer.cancel()
+                } catch (_: Throwable) {
+                }
+            }
+            destroySystemRecognizerOnce(session)
+        }
+    }
+
+    private fun destroySystemRecognizerOnce(session: SystemSession) {
+        if (!session.destroyed.compareAndSet(false, true)) return
+        try {
+            session.recognizer.destroy()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun sessionKey(voiceTxnId: Long, captureId: Long): String = "$voiceTxnId:$captureId"
+
+    companion object {
+        const val SAMPLE_RATE_HZ = 16_000
+        const val CHANNEL_COUNT = 1
+        const val PCM_BIT_DEPTH = 16
+        const val WAV_HEADER_SIZE_BYTES = 44
+        private const val PIPE_READ_BUFFER_SIZE = 4096
+        private val WAV_MEDIA_TYPE = "audio/wav".toMediaType()
+
+        /**
+         * Wraps raw little-endian PCM bytes in a standard 44-byte RIFF/WAVE header.
+         */
+        fun buildWavBytes(
+            pcmBytes: ByteArray,
+            sampleRateHz: Int = SAMPLE_RATE_HZ,
+            channelCount: Int = CHANNEL_COUNT,
+            bitsPerSample: Int = PCM_BIT_DEPTH,
+        ): ByteArray {
+            val byteRate = sampleRateHz * channelCount * (bitsPerSample / 8)
+            val blockAlign = channelCount * (bitsPerSample / 8)
+            val dataSize = pcmBytes.size
+            val chunkSize = 36 + dataSize
+
+            val out = ByteArray(WAV_HEADER_SIZE_BYTES + dataSize)
+            val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+            // RIFF header
+            buf.put('R'.code.toByte())
+            buf.put('I'.code.toByte())
+            buf.put('F'.code.toByte())
+            buf.put('F'.code.toByte())
+            buf.putInt(chunkSize)
+            buf.put('W'.code.toByte())
+            buf.put('A'.code.toByte())
+            buf.put('V'.code.toByte())
+            buf.put('E'.code.toByte())
+            // fmt subchunk
+            buf.put('f'.code.toByte())
+            buf.put('m'.code.toByte())
+            buf.put('t'.code.toByte())
+            buf.put(' '.code.toByte())
+            buf.putInt(16) // PCM subchunk size
+            buf.putShort(1.toShort()) // AudioFormat = 1 (PCM)
+            buf.putShort(channelCount.toShort())
+            buf.putInt(sampleRateHz)
+            buf.putInt(byteRate)
+            buf.putShort(blockAlign.toShort())
+            buf.putShort(bitsPerSample.toShort())
+            // data subchunk
+            buf.put('d'.code.toByte())
+            buf.put('a'.code.toByte())
+            buf.put('t'.code.toByte())
+            buf.put('a'.code.toByte())
+            buf.putInt(dataSize)
+            buf.put(pcmBytes)
+            return out
+        }
+
+        internal fun extractTranscriptText(bodyJson: String): String? {
+            return try {
+                val obj = JSONObject(bodyJson)
+                if (!obj.has("text") || obj.isNull("text")) return null
+                obj.getString("text")
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        fun defaultCloudAsrHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+
+        private fun defaultMainLooperExecutor(): Executor = Executor { runnable ->
+            val looper = Looper.getMainLooper()
+            if (looper != null && Looper.myLooper() == looper) {
+                runnable.run()
+            } else if (looper != null) {
+                Handler(looper).post(runnable)
+            } else {
+                runnable.run()
+            }
+        }
+
+        private fun defaultSingleExecutor(name: String): ExecutorService =
+            Executors.newSingleThreadExecutor { r ->
+                Thread(r, name).apply { isDaemon = true }
+            }
+
+        private fun defaultCachedExecutor(name: String): ExecutorService =
+            Executors.newCachedThreadPool { r ->
+                Thread(r, name).apply { isDaemon = true }
+            }
+
+        private fun createAndroidPipe(): Pair<ParcelFileDescriptor, ParcelFileDescriptor>? {
+            return try {
+                val fds = ParcelFileDescriptor.createPipe()
+                if (fds != null && fds.size == 2) fds[0] to fds[1] else null
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+}
