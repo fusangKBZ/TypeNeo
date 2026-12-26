@@ -1641,6 +1641,11 @@ impl SessionInner {
                 input_rev: batch.input_rev,
                 prev_word: self.prev_word.clone(),
                 first_pass_batch: batch.clone(),
+                first_pass_breakdowns: self
+                    .recent_breakdowns
+                    .get(&batch.batch_id)
+                    .cloned()
+                    .unwrap_or_default(),
             });
         }
     }
@@ -2353,10 +2358,22 @@ mod tests {
         let def_cand = batch.items.iter().find(|c| c.candidate_id == def_id).unwrap();
         assert!(!def_cand.is_en_whitelist);
         assert_eq!(def_cand.consumed_keys, KeyRange { start: 0, end: 2 });
+        assert!(!batch.items[0].is_en_whitelist);
+        assert_eq!(batch.default_candidate_id, Some(batch.items[0].candidate_id));
 
-        let pdf = batch.items.iter().find(|c| c.text == "pdf").expect("pdf whitelist expected");
-        assert!(pdf.is_en_whitelist);
-        assert_eq!(pdf.consumed_keys, KeyRange { start: 0, end: 3 });
+        // Slot-2 pinning policy (`en_whitelist_slot2_policy`): for total_keys >= 3, top EN hit is pinned at index 1.
+        assert_eq!(batch.items[1].text, "pdf");
+        assert!(batch.items[1].is_en_whitelist);
+        assert_eq!(batch.items[1].consumed_keys, KeyRange { start: 0, end: 3 });
+
+        // Reranking MUST preserve Slot-2 EN whitelist strictly at index 1.
+        let mut neural = HashMap::new();
+        neural.insert(batch.items[0].candidate_id, -1.0);
+        neural.insert(batch.items[2].candidate_id, 10.0);
+        let reranked = s.apply_rerank_to_latest(&neural, 1.0).unwrap();
+        assert!(!reranked.items[0].is_en_whitelist);
+        assert_eq!(reranked.items[1].text, "pdf");
+        assert!(reranked.items[1].is_en_whitelist);
     }
 
     #[test]

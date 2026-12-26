@@ -804,9 +804,12 @@ pub fn decode_beam(
         .find(|c| c.is_full_coverage && !c.is_en_whitelist)
         .map(|c| c.candidate_id);
 
-    // 5. Append TNENW1 English whitelist secondary candidates (NEVER pollutes default_candidate_id).
+    // 5. Collect TNENW1 English whitelist secondary candidates (NEVER pollutes default_candidate_id).
+    // Policy (`en_whitelist_slot2_policy`): when total_keys >= 3 and an exact hit exists,
+    // pin top-scoring EN match strictly at Slot-2 (index 1) while keeping ZH Top-1 untouched.
     if config.allow_en_whitelist && total_keys >= 2 {
         if let Some(seq) = encode_keys_to_14key_seq(config.layout_id, keys) {
+            let mut en_items: Vec<CandidateItem> = Vec::new();
             for en in overlay.lookup_en_whitelist(config.layout_id, &seq) {
                 let physical_ok = keys.iter().zip(en.lower.chars()).all(|(k, c)| match k {
                     KeyInput::PhysicalKey { ch, .. } => {
@@ -825,7 +828,7 @@ pub fn decode_beam(
                 }
                 let cid = next_cand_id;
                 next_cand_id += 1;
-                items.push(CandidateItem {
+                en_items.push(CandidateItem {
                     candidate_id: cid,
                     text: en.display.clone(),
                     syllable_path: Vec::new(),
@@ -842,6 +845,12 @@ pub fn decode_beam(
                     score: en.freq_prior_ln,
                 });
             }
+            en_items.sort_by(|a, b| b.score.total_cmp(&a.score));
+            if total_keys >= 3 && !en_items.is_empty() && !items.is_empty() {
+                let top_en = en_items.remove(0);
+                items.insert(1, top_en);
+            }
+            items.extend(en_items);
         }
     }
 
@@ -918,6 +927,65 @@ pub fn apply_rerank_scores(
     out
 }
 
+/// Applies P3.5 unified PMI fusion scores with runtime-observable short-word gating strictly
+/// inside the Top-8 full-coverage-only Chinese candidate pool.
+///
+/// Matches `colab-pipeline/p35_unified_pmi_fusion.py:432-447` verbatim:
+/// - Sorts `0..cnt` descending by `fused_scores[i]`, tie-break descending by first-pass score,
+///   then ascending by original index `i`.
+/// - When `cnt >= 2 && order[0] != 0` and the first-pass Top-1 Chinese candidate has
+///   `chars().count() <= 2`: keeps original order if `margin < tau_iso_short` (isolated) or
+///   `margin < tau_ctx_short` (contextual).
+/// - Leaves Slot-2 EN whitelist, rank 9+, and partial prefixes untouched in their exact slots.
+pub fn apply_fusion_rerank_scores(
+    first_pass_items: &[CandidateItem],
+    fused_scores: &[f64],
+    has_prev: bool,
+    tau_iso_short: f64,
+    tau_ctx_short: f64,
+    max_pool_size: usize,
+) -> Vec<CandidateItem> {
+    let mut out = first_pass_items.to_vec();
+    let limit = max_pool_size.clamp(1, RERANK_POOL_TOP_K);
+    let pool_slots: Vec<usize> = out
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.is_full_coverage && !c.is_en_whitelist)
+        .take(limit)
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let cnt = pool_slots.len();
+    if cnt < 2 || fused_scores.len() != cnt {
+        return out;
+    }
+
+    let orig_scores: Vec<f32> = pool_slots.iter().map(|&idx| out[idx].score).collect();
+    let mut order: Vec<usize> = (0..cnt).collect();
+    order.sort_by(|&a, &b| {
+        fused_scores[b]
+            .total_cmp(&fused_scores[a])
+            .then_with(|| orig_scores[b].total_cmp(&orig_scores[a]))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let top1_is_short = out[pool_slots[0]].text.chars().count() <= 2;
+    if order[0] != 0 {
+        let margin = fused_scores[order[0]] - fused_scores[0];
+        if !has_prev && top1_is_short && margin < tau_iso_short {
+            return out;
+        } else if has_prev && top1_is_short && margin < tau_ctx_short {
+            return out;
+        }
+    }
+
+    let orig_items: Vec<CandidateItem> = pool_slots.iter().map(|&idx| out[idx].clone()).collect();
+    for (slot_pos, &orig_i) in order.iter().enumerate() {
+        out[pool_slots[slot_pos]] = orig_items[orig_i].clone();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,5 +1044,233 @@ mod tests {
         assert_eq!(reranked[10].score, -0.5);
         assert_eq!(reranked[11].candidate_id, 12);
         assert_eq!(reranked[11].score, -0.2);
+    }
+
+    #[test]
+    fn fusion_rerank_short_word_gate_and_slot2_en_preservation() {
+        // Pool: ZH short top-1 ("电脑"), EN pinned at Slot-2 ("pdf"), ZH ("电报"), ZH ("电池")
+        let items = vec![
+            mk_cand(1, "电脑", -1.0, true, false),
+            mk_cand(99, "pdf", -0.8, true, true),
+            mk_cand(2, "电报", -1.2, true, false),
+            mk_cand(3, "电池", -1.5, true, false),
+            mk_cand(10, "prefix", -0.3, false, false),
+        ];
+        // Isolated short-word gate (tau_iso_short = 2.0): margin 1.5 < 2.0 keeps L1 order
+        let fused_small = [0.0, 1.5, -0.5];
+        let gated = apply_fusion_rerank_scores(&items, &fused_small, false, 2.0, 0.0, 8);
+        assert_eq!(gated[0].text, "电脑");
+        assert_eq!(gated[1].text, "pdf");
+        assert_eq!(gated[2].text, "电报");
+        assert_eq!(gated[4].text, "prefix");
+
+        // Isolated short-word gate: margin 2.5 >= 2.0 allows reorder, Slot-2 EN stays pinned at index 1!
+        let fused_large = [0.0, 2.5, -0.5];
+        let reordered_iso = apply_fusion_rerank_scores(&items, &fused_large, false, 2.0, 0.0, 8);
+        assert_eq!(reordered_iso[0].text, "电报");
+        assert_eq!(reordered_iso[1].text, "pdf");
+        assert_eq!(reordered_iso[2].text, "电脑");
+        assert_eq!(reordered_iso[4].text, "prefix");
+
+        // Contextual short-word gate (tau_ctx_short = 0.0): margin 0.1 >= 0.0 allows reorder
+        let fused_ctx = [0.0, 0.1, -0.5];
+        let reordered_ctx = apply_fusion_rerank_scores(&items, &fused_ctx, true, 2.0, 0.0, 8);
+        assert_eq!(reordered_ctx[0].text, "电报");
+        assert_eq!(reordered_ctx[1].text, "pdf");
+        assert_eq!(reordered_ctx[2].text, "电脑");
+
+        // Contextual short-word gate with tau_ctx_short > 0.0 gates small margin and allows >= tau
+        let gated_ctx = apply_fusion_rerank_scores(&items, &fused_ctx, true, 2.0, 0.5, 8);
+        assert_eq!(gated_ctx[0].text, "电脑");
+        assert_eq!(gated_ctx[1].text, "pdf");
+        let fused_ctx_eq = [0.0, 0.5, -0.5];
+        let reordered_ctx_eq = apply_fusion_rerank_scores(&items, &fused_ctx_eq, true, 2.0, 0.5, 8);
+        assert_eq!(reordered_ctx_eq[0].text, "电报");
+        assert_eq!(reordered_ctx_eq[1].text, "pdf");
+
+        // Exact boundary margin == tau_iso_short (2.0) allows reorder
+        let fused_iso_eq = [0.0, 2.0, -0.5];
+        let reordered_iso_eq = apply_fusion_rerank_scores(&items, &fused_iso_eq, false, 2.0, 0.0, 8);
+        assert_eq!(reordered_iso_eq[0].text, "电报");
+
+        // order[0] == 0 with short Top-1 still allows rank 2+ to reorder
+        let fused_tail_swap = [1.0, 0.0, 0.5];
+        let tail_swapped = apply_fusion_rerank_scores(&items, &fused_tail_swap, false, 2.0, 0.0, 8);
+        assert_eq!(tail_swapped[0].text, "电脑");
+        assert_eq!(tail_swapped[1].text, "pdf");
+        assert_eq!(tail_swapped[2].text, "电池");
+        assert_eq!(tail_swapped[3].text, "电报");
+
+        // Long Top-1 (chars >= 3) bypasses short-word gate even with tiny margin
+        let long_items = vec![
+            mk_cand(1, "计算机", -1.0, true, false),
+            mk_cand(99, "pdf", -0.8, true, true),
+            mk_cand(2, "电脑", -1.2, true, false),
+        ];
+        let long_reordered = apply_fusion_rerank_scores(&long_items, &[0.0, 0.01], false, 2.0, 2.0, 8);
+        assert_eq!(long_reordered[0].text, "电脑");
+        assert_eq!(long_reordered[1].text, "pdf");
+        assert_eq!(long_reordered[2].text, "计算机");
+
+        // Exact fused tie breaks by first-pass score desc, then original index asc
+        let tie_items = vec![
+            mk_cand(1, "电脑", -1.5, true, false),
+            mk_cand(2, "电报", -1.0, true, false),
+            mk_cand(3, "电池", -1.5, true, false),
+        ];
+        let tie_out = apply_fusion_rerank_scores(&tie_items, &[1.0, 1.0, 1.0], false, 0.0, 0.0, 8);
+        assert_eq!(tie_out[0].candidate_id, 2);
+        assert_eq!(tie_out[1].candidate_id, 1);
+        assert_eq!(tie_out[2].candidate_id, 3);
+
+        // Mismatched fused_scores length and cnt == 1 return unchanged
+        assert_eq!(apply_fusion_rerank_scores(&items, &[1.0, 2.0], false, 2.0, 0.0, 8)[0].text, "电脑");
+        let one_zh = vec![mk_cand(1, "电脑", -1.0, true, false), mk_cand(99, "pdf", -0.5, true, true)];
+        assert_eq!(apply_fusion_rerank_scores(&one_zh, &[1.0], false, 2.0, 0.0, 8)[0].text, "电脑");
+    }
+
+    #[test]
+    fn en_whitelist_slot2_policy_pins_only_at_len_ge_3() {
+        use std::collections::BTreeMap;
+        use crate::binary_format::{
+            CommonHeader, TndatWordEntry, TnenwEntry, TnenwFile, TngmFile, TngmQuantMode,
+            TngmUnigram, FORMAT_VERSION_V1, MAGIC_TNGM1, TNGM1_HEADER_SIZE,
+        };
+        use crate::FLOW_ALL;
+        use crate::overlay_trie::CoreDict;
+        use crate::xiaohe_table::xiaohe_table_sha256;
+
+        let special = vec![
+            TndatWordEntry { word_id: 0, text: "<unk>".into(), syllable_count: 0, base_log_prob_ln: -10.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 1, text: "<bos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 2, text: "<eos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+        ];
+        let words = vec![
+            ("an".into(), TndatWordEntry { word_id: 3, text: "安".into(), syllable_count: 1, base_log_prob_ln: -1.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL }),
+            ("an".into(), TndatWordEntry { word_id: 4, text: "按".into(), syllable_count: 1, base_log_prob_ln: -1.1, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL }),
+            ("an".into(), TndatWordEntry { word_id: 5, text: "案".into(), syllable_count: 1, base_log_prob_ln: -1.2, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL }),
+            ("pd".into(), TndatWordEntry { word_id: 6, text: "牌".into(), syllable_count: 1, base_log_prob_ln: -1.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL }),
+            ("pd".into(), TndatWordEntry { word_id: 7, text: "拍".into(), syllable_count: 1, base_log_prob_ln: -1.1, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL }),
+            ("pd".into(), TndatWordEntry { word_id: 8, text: "排".into(), syllable_count: 1, base_log_prob_ln: -1.2, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL }),
+        ];
+        let tndat = CoreDict::build_tndat_file(special, words);
+        let core = CoreDict::from_bytes(&tndat.encode()).unwrap();
+
+        let en = TnenwFile::build(
+            xiaohe_table_sha256(),
+            vec![
+                TnenwEntry {
+                    display: "an".into(),
+                    lower: "an".into(),
+                    freq_prior_ln: -0.5,
+                    min_key_len: 2,
+                },
+                TnenwEntry {
+                    display: "pdf".into(),
+                    lower: "pdf".into(),
+                    freq_prior_ln: -0.4,
+                    min_key_len: 3,
+                },
+            ],
+        );
+        let overlay = OverlayTrie::new(core, Some(en));
+        let empty_lm = TngmLm::from_file(TngmFile {
+            common: CommonHeader {
+                magic: MAGIC_TNGM1.into(),
+                format_version: FORMAT_VERSION_V1,
+                header_size: TNGM1_HEADER_SIZE as u32,
+                flags: 0,
+                payload_size: 0,
+                xiaohe_table_sha256: xiaohe_table_sha256(),
+            },
+            order: 2,
+            quant_mode: TngmQuantMode::F32Ln,
+            vocab_size: 9,
+            unk_word_id: 0,
+            bos_word_id: 1,
+            eos_word_id: 2,
+            quant_params: vec![],
+            unigrams: (0..9)
+                .map(|_| TngmUnigram {
+                    prob_ln: -2.0,
+                    bow_ln: 0.0,
+                })
+                .collect(),
+            higher_orders: vec![vec![]],
+            higher_order_counts: vec![0],
+            higher_order_slot_counts: vec![0],
+        });
+        let touch = TouchModel::default();
+        let weights = ScoringWeights::default();
+        let config = SessionConfig::default();
+
+        struct NoPersonal;
+        impl PersonalLookup for NoPersonal {
+            fn unigram_freq(&self, _: &str) -> f64 { 0.0 }
+            fn bigram_freq(&self, _: &str, _: &str) -> f64 { 0.0 }
+            fn penalty_count(&self, _: &str) -> f64 { 0.0 }
+            fn user_words_for_code(&self, _: &str) -> Vec<(String, f32, u32, u32)> { Vec::new() }
+            fn has_user_prefix(&self, _: &str) -> bool { false }
+        }
+
+        // total_keys == 2 ("an") -> EN MUST NOT displace Slot-2 Chinese candidate!
+        let keys2 = [
+            KeyInput::PhysicalKey { ch: "a".into(), monotonic_ts_ms: 1 },
+            KeyInput::PhysicalKey { ch: "n".into(), monotonic_ts_ms: 2 },
+        ];
+        let out2 = decode_beam(
+            &keys2, &config, &BTreeMap::new(), &BTreeMap::new(), None,
+            &overlay, &empty_lm, &touch, &NoPersonal, &weights,
+        );
+        assert!(out2.items.len() >= 4);
+        assert!(!out2.items[0].is_en_whitelist);
+        assert!(!out2.items[1].is_en_whitelist, "total_keys == 2 must not pin EN at index 1");
+        assert!(out2.items.last().unwrap().is_en_whitelist);
+        assert_eq!(out2.items.last().unwrap().text, "an");
+
+        // total_keys == 3 ("pdf") -> "pdf" MUST be pinned strictly at index 1; ZH Top-1 untouched!
+        let keys3 = [
+            KeyInput::PhysicalKey { ch: "p".into(), monotonic_ts_ms: 1 },
+            KeyInput::PhysicalKey { ch: "d".into(), monotonic_ts_ms: 2 },
+            KeyInput::PhysicalKey { ch: "f".into(), monotonic_ts_ms: 3 },
+        ];
+        let out3 = decode_beam(
+            &keys3, &config, &BTreeMap::new(), &BTreeMap::new(), None,
+            &overlay, &empty_lm, &touch, &NoPersonal, &weights,
+        );
+        assert!(!out3.items[0].is_en_whitelist);
+        assert_eq!(out3.default_candidate_id, Some(out3.items[0].candidate_id));
+        assert_eq!(out3.items[1].text, "pdf");
+        assert!(out3.items[1].is_en_whitelist);
+
+        // Multiple competing TNENW1 hits for total_keys >= 3 (soft keys): highest score pinned at Slot-2,
+        // ties stay stable, remaining EN hits appended in descending score order at the tail.
+        let en_multi = TnenwFile::build(
+            xiaohe_table_sha256(),
+            vec![
+                TnenwEntry { display: "pdf".into(), lower: "pdf".into(), freq_prior_ln: -1.5, min_key_len: 3 },
+                TnenwEntry { display: "peg".into(), lower: "peg".into(), freq_prior_ln: -0.3, min_key_len: 3 },
+                TnenwEntry { display: "odf".into(), lower: "odf".into(), freq_prior_ln: -0.3, min_key_len: 3 },
+            ],
+        );
+        let core_multi = CoreDict::from_bytes(&tndat.encode()).unwrap();
+        let overlay_multi = OverlayTrie::new(core_multi, Some(en_multi));
+        let keys3_soft = [
+            KeyInput::SoftKeyTouch { key_id: "OP".into(), norm_x: 0.5, norm_y: 0.5, monotonic_ts_ms: 1 },
+            KeyInput::SoftKeyTouch { key_id: "DF".into(), norm_x: 0.5, norm_y: 0.5, monotonic_ts_ms: 2 },
+            KeyInput::SoftKeyTouch { key_id: "DF".into(), norm_x: 0.5, norm_y: 0.5, monotonic_ts_ms: 3 },
+        ];
+        // Note: "odf" matches OP+DF+DF, "pdf" matches OP+DF+DF, "peg" does NOT match DF at pos 1 ("e" is ER).
+        let out_multi = decode_beam(
+            &keys3_soft, &config, &BTreeMap::new(), &BTreeMap::new(), None,
+            &overlay_multi, &empty_lm, &touch, &NoPersonal, &weights,
+        );
+        assert!(!out_multi.items[0].is_en_whitelist);
+        assert_eq!(out_multi.default_candidate_id, Some(out_multi.items[0].candidate_id));
+        assert_eq!(out_multi.items[1].text, "odf", "highest-scoring physical-verified EN must win Slot-2");
+        assert!(out_multi.items[1].is_en_whitelist);
+        assert_eq!(out_multi.items.last().unwrap().text, "pdf", "remaining EN hit must append to tail");
+        assert!(out_multi.items.last().unwrap().is_en_whitelist);
+        assert!(!out_multi.items.iter().any(|c| c.text == "peg"), "non-matching EN must be filtered out");
     }
 }

@@ -17,8 +17,8 @@ pub use backup_crypto::{
     DEFAULT_ARGON2_M_KIB, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, KDF_ID_ARGON2ID,
 };
 pub use decoder::{
-    apply_rerank_scores, compute_path_score_breakdown, decode_beam, DecodeOutput, PersonalLookup,
-    ScoreBreakdown, ScoringWeights, BEAM_WIDTH, RERANK_POOL_TOP_K,
+    apply_fusion_rerank_scores, apply_rerank_scores, compute_path_score_breakdown, decode_beam,
+    DecodeOutput, PersonalLookup, ScoreBreakdown, ScoringWeights, BEAM_WIDTH, RERANK_POOL_TOP_K,
 };
 pub use dict_importer::{
     import_dict_to_tnshd, ImportCancellationToken, ImportLimits, DEFAULT_MAX_ENTRIES,
@@ -26,9 +26,10 @@ pub use dict_importer::{
 };
 pub use engine::*;
 pub use neural_rerank::{
-    extract_rerank_features, ManifestRerankBackend, OnnxRerankBackend, RerankBackend,
+    extract_rerank_features, extract_unified_pmi_features, ManifestRerankBackend,
+    OnnxRerankBackend, P35FusionHead, P35HeadSpec, P35UnifiedFusionSpec, RerankBackend,
     RerankModelManifest, RerankRequest, RerankScheduler, DEFAULT_LATENCY_GUARD_MS,
-    DEFAULT_RERANK_INPUT_DIM, MAX_RERANK_CACHE_ENTRIES,
+    DEFAULT_RERANK_INPUT_DIM, MAX_RERANK_CACHE_ENTRIES, P35_FEATURE_COUNT,
 };
 pub use persistence::{
     load_shards_registry, load_touch_calib, load_user_dict, read_active_restore_pointer,

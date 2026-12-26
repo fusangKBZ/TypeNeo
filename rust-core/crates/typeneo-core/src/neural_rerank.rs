@@ -4,7 +4,7 @@
 //! When disabled, unloaded, missing manifest, or auto-paused due to latency guard, the engine
 //! falls back seamlessly to pure L1 first-pass decoding.
 
-use crate::decoder::{apply_rerank_scores, RERANK_POOL_TOP_K};
+use crate::decoder::{apply_fusion_rerank_scores, apply_rerank_scores, ScoreBreakdown, RERANK_POOL_TOP_K};
 use crate::engine::{CandidateBatch, CandidateItem, ImeCoreError, InputTarget, RerankCallback};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -22,6 +22,32 @@ pub const DEFAULT_LATENCY_GUARD_MS: f64 = 50.0;
 pub const MAX_RERANK_CACHE_ENTRIES: usize = 256;
 pub const DEFAULT_RERANK_INPUT_DIM: usize = 5;
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 64;
+pub const P35_FEATURE_COUNT: usize = 15;
+
+/// Head artifact specification inside `p35_unified_fusion`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct P35HeadSpec {
+    pub file: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub tau_iso_short: f64,
+    #[serde(default)]
+    pub tau_ctx_short: f64,
+}
+
+/// Optional P3.5 unified 15-feature contextual PMI fusion metadata.
+#[derive(Debug, Clone, Deserialize)]
+pub struct P35UnifiedFusionSpec {
+    #[serde(default)]
+    pub selected_winner_dev_only: Option<String>,
+    #[serde(default)]
+    pub feature_count: usize,
+    #[serde(default)]
+    pub fusion_head_unified_pmi_mlp: Option<P35HeadSpec>,
+    #[serde(default)]
+    pub fusion_head_unified_pmi_linear: Option<P35HeadSpec>,
+}
 
 /// Optional tokenizer metadata for character-level causal LM reranker manifests.
 #[derive(Debug, Clone, Deserialize)]
@@ -63,6 +89,8 @@ pub struct RerankModelManifest {
     pub latency_guard_ms: f64,
     #[serde(default)]
     pub candidate_biases: HashMap<String, f64>,
+    #[serde(default)]
+    pub p35_unified_fusion: Option<P35UnifiedFusionSpec>,
 }
 
 fn default_input_dim() -> usize {
@@ -242,6 +270,50 @@ impl CharVocab {
         (ids, mask)
     }
 
+    /// Encodes `[<bos>, ctx..., cand..., <eos>]` with `attention_mask = 0` on `ctx` tokens.
+    ///
+    /// Matches `colab-pipeline/p3_contextual_pmi_fusion.py:116-141` verbatim so candidate
+    /// tokens still attend to `ctx` under the causal mask while the summed log-prob covers
+    /// `ln P(cand, <eos> | <bos>, ctx)` exactly.
+    pub fn encode_candidate_masked_ctx(
+        &self,
+        text: &str,
+        prev_word: Option<&str>,
+    ) -> (Vec<i64>, Vec<i64>) {
+        let max_body = self.max_context_tokens.saturating_sub(2).max(1);
+        let all_cand: Vec<char> = text.chars().collect();
+        let (ctx_chars, cand_chars): (Vec<char>, &[char]) = if all_cand.len() >= max_body {
+            (Vec::new(), &all_cand[all_cand.len() - max_body..])
+        } else if let Some(ctx) = prev_word.filter(|s| !s.is_empty()) {
+            let max_ctx = 8.min(max_body / 3).min(max_body - all_cand.len());
+            if max_ctx > 0 {
+                let all_ctx: Vec<char> = ctx.chars().collect();
+                let start = all_ctx.len().saturating_sub(max_ctx);
+                (all_ctx[start..].to_vec(), &all_cand[..])
+            } else {
+                (Vec::new(), &all_cand[..])
+            }
+        } else {
+            (Vec::new(), &all_cand[..])
+        };
+
+        let mut ids = Vec::with_capacity(ctx_chars.len() + cand_chars.len() + 2);
+        let mut mask = Vec::with_capacity(ctx_chars.len() + cand_chars.len() + 2);
+        ids.push(self.bos_id);
+        mask.push(1i64);
+        for ch in &ctx_chars {
+            ids.push(self.token_to_id.get(ch).copied().unwrap_or(self.unk_id));
+            mask.push(0i64);
+        }
+        for ch in cand_chars {
+            ids.push(self.token_to_id.get(ch).copied().unwrap_or(self.unk_id));
+            mask.push(1i64);
+        }
+        ids.push(self.eos_id);
+        mask.push(1i64);
+        (ids, mask)
+    }
+
     /// Right-pads a batch identically to `03_rerank_train.py::CharVocab.pad_batch`.
     /// Returns `(flat_ids, flat_mask, batch_size, seq_len)`.
     pub fn pad_batch(&self, encoded: &[(Vec<i64>, Vec<i64>)]) -> (Vec<i64>, Vec<i64>, usize, usize) {
@@ -301,6 +373,251 @@ pub fn extract_rerank_features(
         out.push(base.get(i).copied().unwrap_or(0.0));
     }
     out
+}
+
+/// Extracts the 15 non-collinear unified PMI fusion features for a Chinese candidate pool.
+///
+/// Matches `colab-pipeline/p35_unified_pmi_fusion.py:181-237` verbatim.
+pub fn extract_unified_pmi_features(
+    pool: &[CandidateItem],
+    breakdowns: &HashMap<u64, ScoreBreakdown>,
+    cond_ln: &[f64],
+    uncond_ln: &[f64],
+    has_prev: bool,
+) -> Vec<[f32; P35_FEATURE_COUNT]> {
+    let m = pool.len();
+    if m == 0 || cond_ln.len() != m || uncond_ln.len() != m {
+        return Vec::new();
+    }
+    let get_bd = |cand: &CandidateItem| -> (f64, f64, f64, f64) {
+        if let Some(bd) = breakdowns.get(&cand.candidate_id) {
+            (bd.touch_ln, bd.ngram_ln, bd.user_bonus_ln, bd.total_score)
+        } else {
+            (0.0, 0.0, 0.0, cand.score as f64)
+        }
+    };
+    let has_prev_f = if has_prev { 1.0_f64 } else { 0.0_f64 };
+    let (t0, g0, u0, fp0) = get_bd(&pool[0]);
+    let l0 = (pool[0].text.chars().count().max(1)) as f64;
+    let c0 = cond_ln[0];
+    let uc0 = uncond_ln[0];
+    let pmi0 = c0 - uc0;
+    let cm0 = c0 / l0;
+    let pmim0 = pmi0 / l0;
+
+    let mut rows = Vec::with_capacity(m);
+    for i in 0..m {
+        let c = &pool[i];
+        let (ti, gi, ui, fpi) = get_bd(c);
+        let clen = (c.text.chars().count().max(1)) as f64;
+        let ci = cond_ln[i];
+        let uci = uncond_ln[i];
+        let pmii = ci - uci;
+        let fp_d = fpi - fp0;
+        let cond_d = ci - c0;
+        let pmi_d = pmii - pmi0;
+        let is_long = if clen >= 3.0 { 1.0_f64 } else { 0.0_f64 };
+        let is_short = if clen <= 2.0 { 1.0_f64 } else { 0.0_f64 };
+        let is_iso_short = if clen <= 2.0 && !has_prev {
+            1.0_f64
+        } else {
+            0.0_f64
+        };
+        let is_ctx_short = if clen <= 2.0 && has_prev {
+            1.0_f64
+        } else {
+            0.0_f64
+        };
+        rows.push([
+            (ti - t0) as f32,
+            (gi - g0) as f32,
+            (ui - u0) as f32,
+            fp_d as f32,
+            cond_d as f32,
+            ((ci / clen) - cm0) as f32,
+            (uci - uc0) as f32,
+            pmi_d as f32,
+            ((pmii / clen) - pmim0) as f32,
+            (i as f64 / 7.0) as f32,
+            (cond_d * has_prev_f) as f32,
+            (cond_d * is_long) as f32,
+            (cond_d * is_iso_short) as f32,
+            (pmi_d * is_ctx_short) as f32,
+            (fp_d * is_short) as f32,
+        ]);
+    }
+    rows
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct P35LinearHeadFile {
+    weights_f32: Vec<f32>,
+    #[serde(default)]
+    intercept_f32: f32,
+}
+
+/// P3.5 unified fusion head: ONNX residual MLP or JSON linear fallback.
+pub enum P35FusionHead {
+    Mlp {
+        runnable: Arc<TypedRunnableModel>,
+        tau_iso_short: f64,
+        tau_ctx_short: f64,
+    },
+    Linear {
+        weights: [f32; P35_FEATURE_COUNT],
+        intercept: f32,
+        tau_iso_short: f64,
+        tau_ctx_short: f64,
+    },
+}
+
+impl P35FusionHead {
+    pub fn from_mlp_bytes(
+        bytes: &[u8],
+        tau_iso_short: f64,
+        tau_ctx_short: f64,
+    ) -> Result<Self, ImeCoreError> {
+        Self::from_mlp_bytes_with_detail(bytes, tau_iso_short, tau_ctx_short)
+            .map_err(|_| ImeCoreError::ShardLoadFailed)
+    }
+
+    pub fn from_mlp_bytes_with_detail(
+        bytes: &[u8],
+        tau_iso_short: f64,
+        tau_ctx_short: f64,
+    ) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("empty MLP ONNX bytes".to_string());
+        }
+        let mut cursor = Cursor::new(bytes);
+        let runnable = tract_onnx::onnx()
+            .model_for_read(&mut cursor)
+            .map_err(|e| format!("model_for_read: {e:#}"))?
+            .into_optimized()
+            .map_err(|e| format!("into_optimized: {e:#}"))?
+            .into_runnable()
+            .map_err(|e| format!("into_runnable: {e:#}"))?;
+        Ok(Self::Mlp {
+            runnable,
+            tau_iso_short,
+            tau_ctx_short,
+        })
+    }
+
+    pub fn from_mlp_file(
+        path: &Path,
+        expected_sha256: Option<&str>,
+        tau_iso_short: f64,
+        tau_ctx_short: f64,
+    ) -> Result<Self, ImeCoreError> {
+        let bytes = read_verified_file(path, expected_sha256)?;
+        Self::from_mlp_bytes(&bytes, tau_iso_short, tau_ctx_short)
+    }
+
+    pub fn from_linear_json_str(
+        raw: &str,
+        tau_iso_short: f64,
+        tau_ctx_short: f64,
+    ) -> Result<Self, ImeCoreError> {
+        let parsed: P35LinearHeadFile =
+            serde_json::from_str(raw).map_err(|_| ImeCoreError::ShardLoadFailed)?;
+        if parsed.weights_f32.len() != P35_FEATURE_COUNT {
+            return Err(ImeCoreError::ShardLoadFailed);
+        }
+        let mut weights = [0.0_f32; P35_FEATURE_COUNT];
+        for (dst, src) in weights.iter_mut().zip(parsed.weights_f32.into_iter()) {
+            if !src.is_finite() {
+                return Err(ImeCoreError::ShardLoadFailed);
+            }
+            *dst = src;
+        }
+        if !parsed.intercept_f32.is_finite() {
+            return Err(ImeCoreError::ShardLoadFailed);
+        }
+        Ok(Self::Linear {
+            weights,
+            intercept: parsed.intercept_f32,
+            tau_iso_short,
+            tau_ctx_short,
+        })
+    }
+
+    pub fn from_linear_file(
+        path: &Path,
+        expected_sha256: Option<&str>,
+        tau_iso_short: f64,
+        tau_ctx_short: f64,
+    ) -> Result<Self, ImeCoreError> {
+        let bytes = read_verified_file(path, expected_sha256)?;
+        let raw = std::str::from_utf8(&bytes).map_err(|_| ImeCoreError::ShardLoadFailed)?;
+        Self::from_linear_json_str(raw, tau_iso_short, tau_ctx_short)
+    }
+
+    pub fn tau_iso_short(&self) -> f64 {
+        match self {
+            Self::Mlp { tau_iso_short, .. } | Self::Linear { tau_iso_short, .. } => *tau_iso_short,
+        }
+    }
+
+    pub fn tau_ctx_short(&self) -> f64 {
+        match self {
+            Self::Mlp { tau_ctx_short, .. } | Self::Linear { tau_ctx_short, .. } => *tau_ctx_short,
+        }
+    }
+
+    pub fn score_features(
+        &self,
+        features: &[[f32; P35_FEATURE_COUNT]],
+    ) -> Result<Vec<f64>, ImeCoreError> {
+        let n = features.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        match self {
+            Self::Linear {
+                weights, intercept, ..
+            } => {
+                let mut out = Vec::with_capacity(n);
+                for row in features {
+                    let mut sum = *intercept as f64;
+                    for j in 0..P35_FEATURE_COUNT {
+                        sum += (row[j] as f64) * (weights[j] as f64);
+                    }
+                    if !sum.is_finite() {
+                        return Err(ImeCoreError::ShardLoadFailed);
+                    }
+                    out.push(sum);
+                }
+                Ok(out)
+            }
+            Self::Mlp { runnable, .. } => {
+                let mut flat = Vec::with_capacity(n * P35_FEATURE_COUNT);
+                for row in features {
+                    flat.extend_from_slice(row);
+                }
+                let input = Tensor::from_shape(&[n, P35_FEATURE_COUNT], &flat)
+                    .map_err(|_| ImeCoreError::ShardLoadFailed)?;
+                let outputs = runnable
+                    .run(tvec![input.into()])
+                    .map_err(|_| ImeCoreError::ShardLoadFailed)?;
+                let out_tensor = outputs.first().ok_or(ImeCoreError::ShardLoadFailed)?;
+                let view = out_tensor
+                    .to_plain_array_view::<f32>()
+                    .map_err(|_| ImeCoreError::ShardLoadFailed)?;
+                let mut out = Vec::with_capacity(n);
+                for &v in view.iter() {
+                    if !v.is_finite() {
+                        return Err(ImeCoreError::ShardLoadFailed);
+                    }
+                    out.push(v as f64);
+                }
+                if out.len() != n {
+                    return Err(ImeCoreError::ShardLoadFailed);
+                }
+                Ok(out)
+            }
+        }
+    }
 }
 
 /// Real on-device ONNX neural reranker powered by pure-Rust `tract-onnx`.
@@ -502,7 +819,7 @@ impl RerankBackend for OnnxRerankBackend {
 pub struct CharLmOnnxBackend {
     runnable: Arc<TypedRunnableModel>,
     vocab: Arc<CharVocab>,
-    score_cache: Mutex<HashMap<Vec<i64>, f64>>,
+    score_cache: Mutex<HashMap<(Vec<i64>, Vec<i64>), f64>>,
 }
 
 impl CharLmOnnxBackend {
@@ -612,11 +929,11 @@ impl CharLmOnnxBackend {
     pub fn score_text(&self, text: &str, prev_word: Option<&str>) -> Result<f64, ImeCoreError> {
         let enc = self.vocab.encode_candidate(text, prev_word);
         if let Ok(cache) = self.score_cache.lock() {
-            if let Some(&cached) = cache.get(&enc.0) {
+            if let Some(&cached) = cache.get(&enc) {
                 return Ok(cached);
             }
         }
-        let key = enc.0.clone();
+        let key = enc.clone();
         let score = self.run_encoded_batch_uncached(&[enc])?[0];
         if let Ok(mut cache) = self.score_cache.lock() {
             if cache.len() >= MAX_RERANK_CACHE_ENTRIES && !cache.contains_key(&key) {
@@ -625,6 +942,78 @@ impl CharLmOnnxBackend {
             cache.insert(key, score);
         }
         Ok(score)
+    }
+
+    /// Looks up cached masked-context scores without triggering model inference.
+    pub fn lookup_cached_masked_scores(
+        &self,
+        texts: &[&str],
+        prev_word: Option<&str>,
+    ) -> Vec<Option<f64>> {
+        let Ok(cache) = self.score_cache.lock() else {
+            return vec![None; texts.len()];
+        };
+        texts
+            .iter()
+            .map(|&t| {
+                let enc = self.vocab.encode_candidate_masked_ctx(t, prev_word);
+                cache.get(&enc).copied()
+            })
+            .collect()
+    }
+
+    /// Scores candidates using exact masked-context encoding (`encode_candidate_masked_ctx`),
+    /// batching and deduplicating only cache misses.
+    pub fn score_candidates_masked(
+        &self,
+        texts: &[&str],
+        prev_word: Option<&str>,
+    ) -> Result<Vec<f64>, ImeCoreError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = vec![0.0_f64; texts.len()];
+        let mut misses_enc: Vec<(Vec<i64>, Vec<i64>)> = Vec::new();
+        let mut miss_index_by_key: HashMap<(Vec<i64>, Vec<i64>), usize> = HashMap::new();
+        let mut target_miss_idx: Vec<Option<usize>> = Vec::with_capacity(texts.len());
+
+        {
+            let cache_guard = self.score_cache.lock().ok();
+            for (idx, &text) in texts.iter().enumerate() {
+                let enc = self.vocab.encode_candidate_masked_ctx(text, prev_word);
+                if let Some(score) = cache_guard.as_ref().and_then(|c| c.get(&enc).copied()) {
+                    results[idx] = score;
+                    target_miss_idx.push(None);
+                } else if let Some(&mi) = miss_index_by_key.get(&enc) {
+                    target_miss_idx.push(Some(mi));
+                } else {
+                    let mi = misses_enc.len();
+                    miss_index_by_key.insert(enc.clone(), mi);
+                    misses_enc.push(enc);
+                    target_miss_idx.push(Some(mi));
+                }
+            }
+        }
+
+        if misses_enc.is_empty() {
+            return Ok(results);
+        }
+
+        let miss_scores = self.run_encoded_batch_uncached(&misses_enc)?;
+        if let Ok(mut cache) = self.score_cache.lock() {
+            for (enc, &score) in misses_enc.iter().zip(miss_scores.iter()) {
+                if cache.len() >= MAX_RERANK_CACHE_ENTRIES && !cache.contains_key(enc) {
+                    cache.clear();
+                }
+                cache.insert(enc.clone(), score);
+            }
+        }
+        for (idx, maybe_mi) in target_miss_idx.into_iter().enumerate() {
+            if let Some(mi) = maybe_mi {
+                results[idx] = miss_scores[mi];
+            }
+        }
+        Ok(results)
     }
 
     /// Scores multiple `(text, prev_word)` pairs sequentially (batch=1 each), bypassing cache.
@@ -670,7 +1059,7 @@ impl RerankBackend for CharLmOnnxBackend {
                 let enc = self.vocab.encode_candidate(&cand.text, prev_word);
                 if let Some(score) = cache_guard
                     .as_ref()
-                    .and_then(|c| c.get(&enc.0).copied())
+                    .and_then(|c| c.get(&enc).copied())
                 {
                     out.insert(cand.candidate_id, score);
                 } else {
@@ -687,11 +1076,11 @@ impl RerankBackend for CharLmOnnxBackend {
             return out;
         };
         if let Ok(mut cache) = self.score_cache.lock() {
-            for ((cand_id, (ids, _)), score) in misses.into_iter().zip(scores.into_iter()) {
-                if cache.len() >= MAX_RERANK_CACHE_ENTRIES && !cache.contains_key(&ids) {
+            for ((cand_id, enc), score) in misses.into_iter().zip(scores.into_iter()) {
+                if cache.len() >= MAX_RERANK_CACHE_ENTRIES && !cache.contains_key(&enc) {
                     cache.clear();
                 }
-                cache.insert(ids, score);
+                cache.insert(enc, score);
                 out.insert(cand_id, score);
             }
         } else {
@@ -760,11 +1149,18 @@ pub struct RerankRequest {
     pub input_rev: u64,
     pub prev_word: Option<String>,
     pub first_pass_batch: CandidateBatch,
+    pub first_pass_breakdowns: HashMap<u64, ScoreBreakdown>,
+}
+
+struct P35Runtime {
+    lm: Arc<CharLmOnnxBackend>,
+    head: Arc<P35FusionHead>,
 }
 
 /// Single-target Last-Wins async rerank scheduler with `> 50 ms` latency guard.
 pub struct RerankScheduler {
     backend: Option<Arc<dyn RerankBackend>>,
+    p35_runtime: Option<P35Runtime>,
     gamma_neural: f64,
     max_pool_size: usize,
     latency_guard_ms: f64,
@@ -783,6 +1179,7 @@ impl RerankScheduler {
     pub fn new() -> Self {
         Self {
             backend: None,
+            p35_runtime: None,
             gamma_neural: 1.0,
             max_pool_size: RERANK_POOL_TOP_K,
             latency_guard_ms: DEFAULT_LATENCY_GUARD_MS,
@@ -820,6 +1217,7 @@ impl RerankScheduler {
             .as_ref()
             .map(|t| t.tokenizer_type.as_str() == "char_level")
             .unwrap_or(false);
+        let mut p35_runtime: Option<P35Runtime> = None;
         let backend: Arc<dyn RerankBackend> = if is_char_level {
             let tok = manifest
                 .tokenizer
@@ -837,13 +1235,13 @@ impl RerankScheduler {
             }
             let model_path = resolve_manifest_rel_path(path, model_file);
             let vocab_path = resolve_manifest_rel_path(path, tok_file);
-            let char_lm = CharLmOnnxBackend::from_files(
+            let char_lm = Arc::new(CharLmOnnxBackend::from_files(
                 &model_path,
                 manifest.sha256.as_deref(),
                 &vocab_path,
                 tok.sha256.as_deref(),
                 manifest.max_context_tokens,
-            )?;
+            )?);
             if tok.vocab_size > 0 && char_lm.vocab().vocab_size() != tok.vocab_size {
                 return Err(ImeCoreError::ShardLoadFailed);
             }
@@ -854,7 +1252,60 @@ impl RerankScheduler {
             {
                 return Err(ImeCoreError::ShardLoadFailed);
             }
-            Arc::new(char_lm)
+            if let Some(ref p35) = manifest.p35_unified_fusion {
+                if p35.feature_count != 0 && p35.feature_count != P35_FEATURE_COUNT {
+                    return Err(ImeCoreError::ShardLoadFailed);
+                }
+                let winner = p35.selected_winner_dev_only.as_deref();
+                let load_mlp = |spec: &P35HeadSpec| -> Result<P35FusionHead, ImeCoreError> {
+                    let hpath = resolve_manifest_rel_path(path, spec.file.trim());
+                    P35FusionHead::from_mlp_file(
+                        &hpath,
+                        spec.sha256.as_deref(),
+                        spec.tau_iso_short,
+                        spec.tau_ctx_short,
+                    )
+                };
+                let load_linear = |spec: &P35HeadSpec| -> Result<P35FusionHead, ImeCoreError> {
+                    let hpath = resolve_manifest_rel_path(path, spec.file.trim());
+                    P35FusionHead::from_linear_file(
+                        &hpath,
+                        spec.sha256.as_deref(),
+                        spec.tau_iso_short,
+                        spec.tau_ctx_short,
+                    )
+                };
+                let head = match winner {
+                    Some("p35_unified_pmi_linear") => {
+                        let spec = p35
+                            .fusion_head_unified_pmi_linear
+                            .as_ref()
+                            .ok_or(ImeCoreError::ShardLoadFailed)?;
+                        load_linear(spec)?
+                    }
+                    Some("p35_unified_pmi_mlp") => {
+                        let spec = p35
+                            .fusion_head_unified_pmi_mlp
+                            .as_ref()
+                            .ok_or(ImeCoreError::ShardLoadFailed)?;
+                        load_mlp(spec)?
+                    }
+                    _ => {
+                        if let Some(spec) = p35.fusion_head_unified_pmi_mlp.as_ref() {
+                            load_mlp(spec)?
+                        } else if let Some(spec) = p35.fusion_head_unified_pmi_linear.as_ref() {
+                            load_linear(spec)?
+                        } else {
+                            return Err(ImeCoreError::ShardLoadFailed);
+                        }
+                    }
+                };
+                p35_runtime = Some(P35Runtime {
+                    lm: char_lm.clone(),
+                    head: Arc::new(head),
+                });
+            }
+            char_lm
         } else if let Some(ref model_file) = manifest.onnx_model_file {
             if manifest.input_dim == 0 {
                 return Err(ImeCoreError::ShardLoadFailed);
@@ -877,6 +1328,7 @@ impl RerankScheduler {
             Arc::new(ManifestRerankBackend::from_manifest(&manifest))
         };
         self.backend = Some(backend);
+        self.p35_runtime = p35_runtime;
         self.gamma_neural = manifest.gamma_neural;
         self.max_pool_size = manifest.max_pool_size.clamp(1, RERANK_POOL_TOP_K);
         self.latency_guard_ms = manifest.latency_guard_ms.max(1.0);
@@ -892,6 +1344,7 @@ impl RerankScheduler {
         latency_guard_ms: f64,
     ) {
         self.backend = Some(backend);
+        self.p35_runtime = None;
         self.gamma_neural = gamma_neural;
         self.max_pool_size = RERANK_POOL_TOP_K;
         self.latency_guard_ms = latency_guard_ms.max(1.0);
@@ -900,6 +1353,7 @@ impl RerankScheduler {
     }
 
     pub fn unload(&mut self) {
+        self.p35_runtime = None;
         if let Some(b) = self.backend.take() {
             b.release_cache();
         }
@@ -975,19 +1429,73 @@ impl RerankScheduler {
         }
 
         let t0 = Instant::now();
-        let scores = backend.score_candidates(&pool, req.prev_word.as_deref());
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        self.last_latency_ms = elapsed_ms;
+        let items = if let Some(ref rt) = self.p35_runtime {
+            let pool_texts: Vec<&str> = pool.iter().map(|c| c.text.as_str()).collect();
+            let prev_opt = req.prev_word.as_deref().filter(|s| !s.is_empty());
+            let has_prev = prev_opt.is_some();
 
-        if elapsed_ms > self.latency_guard_ms {
-            // Latency guard tripped: pause rerank, release recyclable cache, fall back to first-pass.
-            self.paused_for_latency = true;
-            backend.release_cache();
-            self.pending_by_target.clear();
-            return None;
-        }
+            let cond_ln = rt.lm.score_candidates_masked(&pool_texts, prev_opt).ok()?;
+            let uncond_ln = if !has_prev {
+                cond_ln.clone()
+            } else {
+                let cached = rt.lm.lookup_cached_masked_scores(&pool_texts, None);
+                let has_miss = cached.iter().any(|v| v.is_none());
+                if !has_miss {
+                    cached.into_iter().map(|v| v.unwrap_or(0.0)).collect()
+                } else if t0.elapsed().as_secs_f64() * 1000.0 > self.latency_guard_ms * 0.55 {
+                    // Protect the 50 ms global latency guard: reuse cached uncond_ln if any,
+                    // otherwise set uncond_ln = cond_ln (pmi = 0.0) and skip uncached pass 2.
+                    cached
+                        .into_iter()
+                        .zip(cond_ln.iter())
+                        .map(|(c, &ci)| c.unwrap_or(ci))
+                        .collect()
+                } else {
+                    rt.lm.score_candidates_masked(&pool_texts, None).ok()?
+                }
+            };
 
-        let items = apply_rerank_scores(&req.first_pass_batch.items, &scores, self.gamma_neural);
+            let feats = extract_unified_pmi_features(
+                &pool,
+                &req.first_pass_breakdowns,
+                &cond_ln,
+                &uncond_ln,
+                has_prev,
+            );
+            let fused_scores = rt.head.score_features(&feats).ok()?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.last_latency_ms = elapsed_ms;
+
+            if elapsed_ms > self.latency_guard_ms {
+                self.paused_for_latency = true;
+                backend.release_cache();
+                self.pending_by_target.clear();
+                return None;
+            }
+
+            apply_fusion_rerank_scores(
+                &req.first_pass_batch.items,
+                &fused_scores,
+                has_prev,
+                rt.head.tau_iso_short(),
+                rt.head.tau_ctx_short(),
+                self.max_pool_size,
+            )
+        } else {
+            let scores = backend.score_candidates(&pool, req.prev_word.as_deref());
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.last_latency_ms = elapsed_ms;
+
+            if elapsed_ms > self.latency_guard_ms {
+                // Latency guard tripped: pause rerank, release recyclable cache, fall back to first-pass.
+                self.paused_for_latency = true;
+                backend.release_cache();
+                self.pending_by_target.clear();
+                return None;
+            }
+
+            apply_rerank_scores(&req.first_pass_batch.items, &scores, self.gamma_neural)
+        };
         let default_candidate_id = items
             .iter()
             .find(|c| c.is_full_coverage && !c.is_en_whitelist)
@@ -1004,5 +1512,145 @@ impl RerankScheduler {
             cb.on_rerank_batch(reranked.clone());
         }
         Some(reranked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{KeyRange, FLOW_LOCAL_DECODE, SOURCE_CORE};
+    use std::path::PathBuf;
+
+    fn mk_cand(id: u64, text: &str, score: f32) -> CandidateItem {
+        CandidateItem {
+            candidate_id: id,
+            text: text.into(),
+            syllable_path: vec![],
+            alt_paths: vec![],
+            consumed_keys: KeyRange { start: 0, end: 4 },
+            word_segments: vec![],
+            is_full_coverage: true,
+            is_en_whitelist: false,
+            source_flags: SOURCE_CORE,
+            allowed_flows: FLOW_LOCAL_DECODE,
+            score,
+        }
+    }
+
+    #[test]
+    fn p35_pass2_skip_guard_reuses_cached_and_skips_uncached_misses() {
+        let fusion_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../assets-prebuilt/rerank_v2_fusion");
+        let manifest_path = fusion_dir.join("rerank_manifest.json");
+        if !manifest_path.is_file() {
+            return;
+        }
+        let raw = std::fs::read_to_string(&manifest_path).unwrap();
+        let manifest: RerankModelManifest = serde_json::from_str(&raw).unwrap();
+        let model_path = fusion_dir.join(manifest.onnx_model_file.as_deref().unwrap());
+        if !model_path.is_file() {
+            return;
+        }
+        let tok = manifest.tokenizer.as_ref().unwrap();
+        let vocab_path = fusion_dir.join(&tok.file);
+        let p35 = manifest.p35_unified_fusion.as_ref().unwrap();
+        let lin_spec = p35.fusion_head_unified_pmi_linear.as_ref().unwrap();
+        let lin_path = fusion_dir.join(&lin_spec.file);
+
+        let lm = Arc::new(
+            CharLmOnnxBackend::from_files(
+                &model_path,
+                manifest.sha256.as_deref(),
+                &vocab_path,
+                tok.sha256.as_deref(),
+                manifest.max_context_tokens,
+            )
+            .unwrap(),
+        );
+        let head = Arc::new(
+            P35FusionHead::from_linear_file(
+                &lin_path,
+                lin_spec.sha256.as_deref(),
+                lin_spec.tau_iso_short,
+                lin_spec.tau_ctx_short,
+            )
+            .unwrap(),
+        );
+
+        let items = vec![mk_cand(1, "电脑", -1.0), mk_cand(2, "电报", -1.2)];
+        let mk_req = |rev: u64, prev: &str| RerankRequest {
+            target: InputTarget::HostEditor,
+            session_id: 1,
+            input_rev: rev,
+            prev_word: Some(prev.into()),
+            first_pass_batch: CandidateBatch {
+                target: InputTarget::HostEditor,
+                session_id: 1,
+                input_rev: rev,
+                batch_id: rev,
+                is_reranked: false,
+                default_candidate_id: Some(1),
+                items: items.clone(),
+                active_display_path: vec!["dm".into(), "nc".into()],
+                has_odd_tail_key: false,
+                odd_tail_display: None,
+            },
+            first_pass_breakdowns: HashMap::new(),
+        };
+
+        // Case 1: Full cold miss with ultra-tight guard so pass 1 > 0.55 * guard (pass 2 must be skipped).
+        // Set guard to 1.0 ms (0.55 ms threshold) -> pass 2 skipped -> uncond stays None in cache.
+        lm.release_cache();
+        let mut sched = RerankScheduler::new();
+        sched.backend = Some(lm.clone());
+        sched.p35_runtime = Some(P35Runtime {
+            lm: lm.clone(),
+            head: head.clone(),
+        });
+        sched.latency_guard_ms = 1.0;
+        sched.submit(mk_req(1, "我想买"));
+        // Even though total > 1.0 ms trips the global guard at the end, pass 2 MUST have been skipped
+        // before running so neither unconditional entry was inserted into score_cache.
+        let res_tripped = sched.execute_next(InputTarget::HostEditor, 10, None);
+        assert!(res_tripped.is_none());
+        assert!(sched.is_paused_for_latency());
+        assert_eq!(lm.cache_len(), 0);
+
+        // Case 2: Measure pass 1 time and choose guard so pass1 in (0.55*guard, guard):
+        // pre-cache ONLY "电脑" uncond_ln; after execute_next returns Some(_),
+        // "电脑" uncond_ln must remain cached and "电报" uncond_ln must remain None (pass 2 skipped!).
+        lm.release_cache();
+        let _ = lm.score_candidates_masked(&["电脑"], None).unwrap(); // warmup + pre-cache
+        let t1_start = Instant::now();
+        let _ = lm.score_candidates_masked(&["电脑", "电报"], Some("去修")).unwrap();
+        let pass1_ms = t1_start.elapsed().as_secs_f64() * 1000.0;
+        // Choose guard = pass1_ms * 1.4 so pass1_ms / guard ≈ 0.71 (> 0.55 and < 1.0)
+        // Use a fresh context "来看" so pass 1 is uncached and takes ~pass1_ms.
+        let guard_ms = (pass1_ms * 1.4).max(5.0);
+        lm.release_cache();
+        let pre_uncond = lm.score_candidates_masked(&["电脑"], None).unwrap()[0];
+        let mut sched2 = RerankScheduler::new();
+        sched2.backend = Some(lm.clone());
+        sched2.p35_runtime = Some(P35Runtime {
+            lm: lm.clone(),
+            head,
+        });
+        sched2.latency_guard_ms = guard_ms;
+        sched2.submit(mk_req(2, "来看"));
+        let res_ok = sched2.execute_next(InputTarget::HostEditor, 11, None);
+        if let Some(batch) = res_ok {
+            assert!(batch.is_reranked);
+            let cached_after = lm.lookup_cached_masked_scores(&["电脑", "电报"], None);
+            assert_eq!(cached_after[0], Some(pre_uncond));
+            assert_eq!(
+                cached_after[1], None,
+                "pass 2 must be skipped when pass 1 > 0.55 * latency_guard_ms (pass1={pass1_ms:.2}, guard={guard_ms:.2}, elapsed={:.2})",
+                sched2.last_latency_ms()
+            );
+        } else {
+            // Only acceptable if CPU jitter pushed pass 1 itself above guard_ms
+            assert!(sched2.is_paused_for_latency());
+            assert!(sched2.last_latency_ms() > guard_ms);
+        }
     }
 }

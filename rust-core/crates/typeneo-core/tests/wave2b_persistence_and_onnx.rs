@@ -670,6 +670,7 @@ fn onnx_rerank_backend_parity_under_1e5_fallback_timeout_and_zero_leak() {
         input_rev: 1,
         prev_word: Some("去见".into()),
         first_pass_batch: first_batch.clone(),
+        first_pass_breakdowns: Default::default(),
     });
     let reranked = sched.execute_next(InputTarget::HostEditor, 2, None).unwrap();
     assert!(reranked.is_reranked);
@@ -783,6 +784,7 @@ fn onnx_rerank_backend_parity_under_1e5_fallback_timeout_and_zero_leak() {
         input_rev: 2,
         prev_word: None,
         first_pass_batch: first_batch,
+        first_pass_breakdowns: Default::default(),
     });
     assert!(sched.execute_next(InputTarget::HostEditor, 3, None).is_none());
     assert!(sched.is_paused_for_latency());

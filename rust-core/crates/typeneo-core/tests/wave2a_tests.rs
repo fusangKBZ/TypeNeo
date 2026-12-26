@@ -857,6 +857,7 @@ fn rerank_scheduler_last_wins_top8_isolation_and_50ms_latency_guard() {
         input_rev: 1,
         prev_word: None,
         first_pass_batch: make_batch(InputTarget::HostEditor, 1, 10),
+        first_pass_breakdowns: Default::default(),
     });
     assert!(sched.execute_next(InputTarget::HostEditor, 99, None).is_none());
 
@@ -888,6 +889,7 @@ fn rerank_scheduler_last_wins_top8_isolation_and_50ms_latency_guard() {
         input_rev: 1,
         prev_word: None,
         first_pass_batch: make_batch(InputTarget::HostEditor, 1, 10),
+        first_pass_breakdowns: Default::default(),
     });
     sched.submit(RerankRequest {
         target: InputTarget::HostEditor,
@@ -895,6 +897,7 @@ fn rerank_scheduler_last_wins_top8_isolation_and_50ms_latency_guard() {
         input_rev: 2,
         prev_word: None,
         first_pass_batch: make_batch(InputTarget::HostEditor, 2, 10),
+        first_pass_breakdowns: Default::default(),
     });
     sched.submit(RerankRequest {
         target: InputTarget::HostEditor,
@@ -902,6 +905,7 @@ fn rerank_scheduler_last_wins_top8_isolation_and_50ms_latency_guard() {
         input_rev: 3,
         prev_word: None,
         first_pass_batch: make_batch(InputTarget::HostEditor, 3, 10),
+        first_pass_breakdowns: Default::default(),
     });
     sched.submit(RerankRequest {
         target: InputTarget::AskPanel,
@@ -909,6 +913,7 @@ fn rerank_scheduler_last_wins_top8_isolation_and_50ms_latency_guard() {
         input_rev: 7,
         prev_word: None,
         first_pass_batch: make_batch(InputTarget::AskPanel, 7, 10),
+        first_pass_breakdowns: Default::default(),
     });
     assert_eq!(sched.pending_input_rev(InputTarget::HostEditor), Some(3));
     assert_eq!(sched.pending_input_rev(InputTarget::AskPanel), Some(7));
@@ -944,6 +949,7 @@ fn rerank_scheduler_last_wins_top8_isolation_and_50ms_latency_guard() {
         input_rev: 4,
         prev_word: None,
         first_pass_batch: make_batch(InputTarget::HostEditor, 4, 10),
+        first_pass_breakdowns: Default::default(),
     });
     assert!(sched.execute_next(InputTarget::HostEditor, 101, None).is_none());
     assert!(sched.is_paused_for_latency());
@@ -956,6 +962,7 @@ fn rerank_scheduler_last_wins_top8_isolation_and_50ms_latency_guard() {
         input_rev: 5,
         prev_word: None,
         first_pass_batch: make_batch(InputTarget::HostEditor, 5, 10),
+        first_pass_breakdowns: Default::default(),
     });
     assert_eq!(sched.pending_count(), 0);
 
