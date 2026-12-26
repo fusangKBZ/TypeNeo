@@ -22,6 +22,13 @@ android {
         }
     }
 
+    buildTypes {
+        debug {
+            applicationIdSuffix = ".dev"
+            versionNameSuffix = "-dev"
+        }
+    }
+
     buildFeatures {
         aidl = true
     }
