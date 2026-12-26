@@ -25,6 +25,7 @@ import com.typeneo.ai.AsrRouter
 import com.typeneo.ai.ByokGateway
 import com.typeneo.ai.ContextProvider
 import com.typeneo.ai.PrivacySanitizer
+import com.typeneo.contracts.AsrScopeTag
 import com.typeneo.contracts.ClipboardStorePort
 import com.typeneo.contracts.DefaultKeyboardKind
 import com.typeneo.contracts.GraphemeCount
@@ -106,6 +107,10 @@ class TypeNeoImeServiceDelegate(
     private val clipboardStore: ClipboardStorePort = TypeNeoAppGraph.get(service).clipboardStore,
     private val phraseStore: PhraseStorePort = TypeNeoAppGraph.get(service).phraseStore,
     private val byokGateway: ByokGateway = TypeNeoAppGraph.get(service).byokGateway,
+    private val asrRouter: AsrRouter = TypeNeoAppGraph.get(service).asrRouter,
+    private val hotwordProvider: (AsrScopeTag) -> List<String> = { scope ->
+        TypeNeoAppGraph.get(service).hotwordsForAsrScope(scope)
+    },
     private val engineFactory: () -> ImeCoreEngineBridge = { TypeNeoAppGraph.get(service).engineBridge },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -139,7 +144,6 @@ class TypeNeoImeServiceDelegate(
 
     private val privacySanitizer = PrivacySanitizer()
     private val aiTextClient = AiTextClient(gateway = byokGateway, sanitizer = privacySanitizer)
-    private val asrRouter = AsrRouter(gateway = byokGateway, sanitizer = privacySanitizer, aiTextClient = aiTextClient)
     private val askBuffer = InMemoryAskBuffer()
     private val contextProvider: ContextProvider by lazy { ContextProvider(editorGuard) }
     private val systemClipboard: AndroidSystemClipboard by lazy { AndroidSystemClipboard(service) }
@@ -780,7 +784,7 @@ class TypeNeoImeServiceDelegate(
             overlay.syncLanguages(prefStore.prefs.value)
             overlay.showOverlay()
             voiceController.startVoiceSession(
-                hotwordProvider = { _ -> emptyList() },
+                hotwordProvider = hotwordProvider,
                 onAsrHandleReady = { txn, handle ->
                     pcmRecorder.start(txn.voiceTxnId, txn.captureId, handle)
                 },

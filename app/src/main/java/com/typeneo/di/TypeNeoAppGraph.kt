@@ -1,21 +1,40 @@
 package com.typeneo.di
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.IBinder
 import android.util.Log
+import com.typeneo.ai.AiTextClient
+import com.typeneo.ai.AidlAiWorkerServiceAdapter
+import com.typeneo.ai.AiWorkerServicePort
+import com.typeneo.ai.AndroidAsrSessionTransport
 import com.typeneo.ai.AndroidKeystoreCredentialVault
+import com.typeneo.ai.AndroidSystemSpeechRecognizer
+import com.typeneo.ai.AsrRouter
 import com.typeneo.ai.ByokGateway
 import com.typeneo.ai.ByokStateStore
 import com.typeneo.ai.CredentialVault
 import com.typeneo.ai.FileByokStateStore
 import com.typeneo.ai.FileLegacyRevocationStore
 import com.typeneo.ai.LegacyRevocationStore
+import com.typeneo.ai.PrivacySanitizer
 import com.typeneo.contracts.ActiveRestoreRecord
+import com.typeneo.contracts.AiScene
+import com.typeneo.contracts.AsrScopeTag
 import com.typeneo.contracts.BackupCoordinatorPort
 import com.typeneo.contracts.BackupRestoreMode
 import com.typeneo.contracts.BackupResult
 import com.typeneo.contracts.ClipboardStorePort
 import com.typeneo.contracts.PhraseStorePort
 import com.typeneo.contracts.PrefStorePort
+import com.typeneo.contracts.TypeNeoPrefs
+import com.typeneo.contracts.worker.IAiWorkerService
+import com.typeneo.dict.LocalEcoEntry
+import com.typeneo.dict.LocalEcoLexiconSink
+import com.typeneo.dict.LocalEcoScanner
+import com.typeneo.dict.LocalEcoSyncCoordinator
 import com.typeneo.ime.host.ImeCoreEngineBridge
 import com.typeneo.ime.host.NoOpImeCoreEngineBridge
 import com.typeneo.ime.host.UniffiImeCoreEngineBridge
@@ -24,24 +43,140 @@ import com.typeneo.settings.PersonalDictRepository
 import com.typeneo.settings.SettingsDependencies
 import com.typeneo.storage.FileClipboardStore
 import com.typeneo.storage.FilePhraseStore
+import com.typeneo.worker.AiWorkerService
+import com.typeneo.worker.ModelDownloader
+import com.typeneo.worker.ModelPackKind
+import com.typeneo.worker.ModelPackRegistry
+import uniffi.rust_ime_core.AsrEngineScope
 import uniffi.rust_ime_core.TypeNeoCore
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Pure-Kotlin ASR hotword gate enforcing user preference toggles and `LOCAL_ONLY` contacts isolation.
+ */
+fun filterHotwordsForScope(
+    prefs: TypeNeoPrefs,
+    scope: AsrScopeTag,
+    rustHotwordsProvider: (AsrScopeTag, Int) -> List<String>,
+    ecoCoordinator: LocalEcoSyncCoordinator,
+    limit: Int = 64,
+): List<String> {
+    if (limit <= 0) return emptyList()
+    if (scope == AsrScopeTag.OFFLINE_SENSEVOICE && !prefs.hotwordToOfflineAsrOn) {
+        return emptyList()
+    }
+    if (scope == AsrScopeTag.CLOUD_ASR && !prefs.hotwordToCloudAsrOn) {
+        return emptyList()
+    }
+    val merged = LinkedHashSet<String>()
+    val rustWords = runCatching { rustHotwordsProvider(scope, limit) }.getOrDefault(emptyList())
+    for (w in rustWords) {
+        val t = w.trim()
+        if (t.isNotEmpty()) merged.add(t)
+        if (merged.size >= limit) return merged.toList()
+    }
+    val ecoWords = ecoCoordinator.getHotwordsForScope(scope)
+    for (w in ecoWords) {
+        val t = w.trim()
+        if (t.isNotEmpty()) merged.add(t)
+        if (merged.size >= limit) break
+    }
+    return merged.toList()
+}
+
+private class InMemoryLocalEcoSink : LocalEcoLexiconSink {
+    private val bySource = ConcurrentHashMap<Int, List<LocalEcoEntry>>()
+    override fun replaceSourceEntries(sourceFlag: Int, entries: List<LocalEcoEntry>) {
+        bySource[sourceFlag] = entries
+    }
+}
+
+/**
+ * Non-blocking binder client for `:ai_worker` (`IAiWorkerService`).
+ * Never blocks the caller or main thread waiting for service binding.
+ */
+class AiWorkerBinderClient(
+    private val appContext: Context,
+) {
+    private val reclaimExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "typeneo-worker-reclaim").apply { isDaemon = true }
+    }
+    private val bindingRequested = AtomicBoolean(false)
+
+    @Volatile
+    private var rawService: IAiWorkerService? = null
+
+    @Volatile
+    private var servicePort: AiWorkerServicePort? = null
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val proxy = IAiWorkerService.Stub.asInterface(service)
+            rawService = proxy
+            servicePort = proxy?.let { AidlAiWorkerServiceAdapter(it) }
+            Log.i("TypeNeo", "Connected to :ai_worker service")
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            rawService = null
+            servicePort = null
+            bindingRequested.set(false)
+            Log.w("TypeNeo", ":ai_worker service disconnected")
+        }
+    }
+
+    fun getServicePortOrBind(): AiWorkerServicePort? {
+        servicePort?.let { return it }
+        if (bindingRequested.compareAndSet(false, true)) {
+            runCatching {
+                val intent = Intent(appContext, AiWorkerService::class.java)
+                val bound = appContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+                if (!bound) {
+                    bindingRequested.set(false)
+                }
+            }.onFailure {
+                bindingRequested.set(false)
+            }
+        }
+        return servicePort
+    }
+
+    fun reclaim() {
+        val current = rawService
+        rawService = null
+        servicePort = null
+        val wasBound = bindingRequested.getAndSet(false)
+        reclaimExecutor.execute {
+            runCatching { current?.shutdownNow() }
+            if (wasBound) {
+                runCatching { appContext.unbindService(connection) }
+            }
+        }
+    }
+}
 
 /**
  * Process-wide persistent dependency graph shared between [com.typeneo.ime.host.TypeNeoImeService]
  * and [com.typeneo.settings.SettingsActivity].
  *
  * Ensures single-writer ownership over `SharedPreferences`, `filesDir/storage/`, Android Keystore
- * vault, Rust `TypeNeoCore`, and `BackupCoordinator` across the entire `:ime` process.
+ * vault, Rust `TypeNeoCore`, `BackupCoordinator`, `:ai_worker` binder, and `AsrRouter`.
  */
 class TypeNeoAppGraph private constructor(appContext: Context) {
 
     val storageDir: File = File(appContext.filesDir, "storage").apply { mkdirs() }
     val dataDir: File = File(appContext.filesDir, "typeneo_data").apply { mkdirs() }
+    val modelsDir: File = File(appContext.filesDir, "models").apply { mkdirs() }
 
     val prefStore: PrefStorePort = SharedPreferencesPrefStore(appContext)
     val phraseStore: PhraseStorePort = FilePhraseStore(storageDir)
     val clipboardStore: ClipboardStorePort = FileClipboardStore(storageDir)
+
+    val modelPackRegistry: ModelPackRegistry = ModelPackRegistry(modelsDir)
+    val modelDownloader: ModelDownloader = ModelDownloader(modelPackRegistry)
 
     val credentialVault: CredentialVault = AndroidKeystoreCredentialVault(storageDir)
     val revocationStore: LegacyRevocationStore =
@@ -52,8 +187,38 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     val byokGateway: ByokGateway = ByokGateway(
         vault = credentialVault,
         prefsProvider = { prefStore.prefs.value },
+        offlinePackReadyProvider = { scene ->
+            when (scene) {
+                AiScene.ONLINE_ASR -> modelPackRegistry.isKindReady(ModelPackKind.OFFLINE_ASR)
+                AiScene.THINK_REWRITE_ASK, AiScene.VOICE_POST_PROCESS ->
+                    modelPackRegistry.isKindReady(ModelPackKind.OFFLINE_SLM)
+            }
+        },
         legacyRevocationStore = revocationStore,
         stateStore = byokStateStore,
+    )
+
+    val privacySanitizer: PrivacySanitizer = PrivacySanitizer()
+    val aiTextClient: AiTextClient = AiTextClient(gateway = byokGateway, sanitizer = privacySanitizer)
+
+    val aiWorkerClient: AiWorkerBinderClient = AiWorkerBinderClient(appContext)
+    val asrTransport: AndroidAsrSessionTransport = AndroidAsrSessionTransport(
+        gateway = byokGateway,
+        workerProvider = { aiWorkerClient.getServicePortOrBind() },
+        systemRecognizerFactory = { AndroidSystemSpeechRecognizer(appContext) },
+    )
+    val asrRouter: AsrRouter = AsrRouter(
+        gateway = byokGateway,
+        aiTextClient = aiTextClient,
+        sanitizer = privacySanitizer,
+        transport = asrTransport,
+        prefsProvider = { prefStore.prefs.value },
+        offlinePackReadyProvider = { modelPackRegistry.isKindReady(ModelPackKind.OFFLINE_ASR) },
+    )
+
+    val localEcoSyncCoordinator: LocalEcoSyncCoordinator = LocalEcoSyncCoordinator(
+        scanner = LocalEcoScanner.fromContext(appContext),
+        sink = InMemoryLocalEcoSink(),
     )
 
     val rustCore: TypeNeoCore? = runCatching {
@@ -82,6 +247,27 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
             .onFailure { t -> Log.w("TypeNeo", "Startup restore reconciliation failed", t) }
     }
 
+    fun hotwordsForAsrScope(scope: AsrScopeTag, limit: Int = 64): List<String> {
+        return filterHotwordsForScope(
+            prefs = prefStore.prefs.value,
+            scope = scope,
+            rustHotwordsProvider = { s, max ->
+                val rustScope = when (s) {
+                    AsrScopeTag.OFFLINE_SENSEVOICE -> AsrEngineScope.OFFLINE_SENSE_VOICE
+                    AsrScopeTag.CLOUD_ASR -> AsrEngineScope.CLOUD_ASR
+                    AsrScopeTag.SYSTEM_ASR -> AsrEngineScope.SYSTEM_ASR
+                }
+                rustCore?.exportHotwords(rustScope, max.toUInt()).orEmpty()
+            },
+            ecoCoordinator = localEcoSyncCoordinator,
+            limit = limit,
+        )
+    }
+
+    fun reclaimWorker() {
+        aiWorkerClient.reclaim()
+    }
+
     companion object {
         @Volatile
         private var instance: TypeNeoAppGraph? = null
@@ -107,6 +293,7 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
                 byokGateway = graph.byokGateway,
                 dictRepository = graph.dictRepository,
                 backupCoordinator = graph.backupCoordinator,
+                workerReclaimAction = { graph.reclaimWorker() },
             )
         }
 
