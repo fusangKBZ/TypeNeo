@@ -9,3 +9,10 @@ default-members = [
     "crates/typeneo-core",
     "crates/typeneo-uniffi",
 ]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -260,4 +260,389 @@ class ModelDownloaderTest {
         val badHash = traversal.copy(fileName = "ok.bin", expectedSha256Hex = "not-a-sha256")
         assertTrue(downloader.downloadPack(badHash, userInitiated = true) is DownloadResult.Failed)
     }
+
+    @Test
+    fun multiFilePackDownloadsVerifiesBothChecksMissingCompanionAndCleansUpOnDelete() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val tokensBytes = "token-0\ntoken-1\ntoken-2\n".toByteArray(Charsets.UTF_8)
+            val modelBytes = ByteArray(1024 * 32) { ((it * 17) and 0xFF).toByte() }
+            val tokensSha = ModelDownloader.sha256Hex(tokensBytes)
+            val modelSha = ModelDownloader.sha256Hex(modelBytes)
+
+            // Companion file downloaded first, primary second.
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(tokensBytes)))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(modelBytes)))
+
+            val modelsDir = tempFolder.newFolder("models-multifile")
+            val registry = ModelPackRegistry(modelsDir)
+            val downloader = ModelDownloader(registry)
+
+            val spec = ModelPackSpec(
+                packId = "sensevoice-multi-test",
+                kind = ModelPackKind.OFFLINE_ASR,
+                version = "2024-07-17",
+                downloadUrl = server.url("/model.int8.onnx").toString(),
+                fileName = "sensevoice_model.int8.onnx",
+                expectedSha256Hex = modelSha,
+                expectedBytes = modelBytes.size.toLong(),
+                companionFiles = listOf(
+                    ModelPackCompanionFile(
+                        fileName = "sensevoice_tokens.txt",
+                        downloadUrl = server.url("/tokens.txt").toString(),
+                        expectedSha256Hex = tokensSha,
+                        expectedBytes = tokensBytes.size.toLong(),
+                    ),
+                ),
+            )
+
+            val totalExpected = (tokensBytes.size + modelBytes.size).toLong()
+            var lastDownloaded = -1L
+            var sawTotal = -1L
+            val result = downloader.downloadPack(spec, userInitiated = true) { _, done, total ->
+                assertTrue("Progress must be monotonic", done >= lastDownloaded)
+                lastDownloaded = done
+                sawTotal = total
+            }
+
+            assertTrue("Expected Success, got $result", result is DownloadResult.Success)
+            assertEquals(totalExpected, sawTotal)
+            assertEquals(totalExpected, lastDownloaded)
+            assertTrue(registry.isPackReady(spec))
+            assertTrue(registry.isKindReady(ModelPackKind.OFFLINE_ASR))
+            assertNotNull(registry.getReadyPackFile(spec))
+
+            val tokensFile = java.io.File(modelsDir, "sensevoice_tokens.txt")
+            val modelFile = java.io.File(modelsDir, "sensevoice_model.int8.onnx")
+            assertTrue(tokensFile.isFile)
+            assertTrue(modelFile.isFile)
+            assertFalse(java.io.File(modelsDir, "sensevoice_tokens.txt.tmp").exists())
+            assertFalse(java.io.File(modelsDir, "sensevoice_model.int8.onnx.tmp").exists())
+
+            // Removing companion file must invalidate both isKindReady and getReadyPackFile.
+            assertTrue(tokensFile.delete())
+            assertFalse(registry.isKindReady(ModelPackKind.OFFLINE_ASR))
+            assertFalse(registry.isPackReady(spec))
+            assertNull(registry.getReadyPackFile(spec))
+
+            // deletePacksByKind must delete remaining primary payload and metadata.
+            assertEquals(1, registry.deletePacksByKind(ModelPackKind.OFFLINE_ASR))
+            assertFalse(modelFile.exists())
+            assertFalse(registry.metadataFileFor(spec).exists())
+
+            // Re-download and verify deletePacksByKind cleans BOTH files when both exist.
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(tokensBytes)))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(modelBytes)))
+            assertTrue(downloader.downloadPack(spec, userInitiated = true) is DownloadResult.Success)
+            assertTrue(tokensFile.isFile && modelFile.isFile)
+            assertEquals(1, registry.deletePacksByKind(ModelPackKind.OFFLINE_ASR))
+            assertFalse(tokensFile.exists())
+            assertFalse(modelFile.exists())
+            assertFalse(registry.metadataFileFor(spec).exists())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun mirrorFallbackSwitchesAutomaticallyOn503And404() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val tokensBytes = "ok-tokens".toByteArray(Charsets.UTF_8)
+            val modelBytes = "ok-model-payload-bytes".toByteArray(Charsets.UTF_8)
+
+            // Companion: mirror1 -> 503, mirror2 -> 200
+            server.enqueue(MockResponse().setResponseCode(503).setBody("Service Unavailable"))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(tokensBytes)))
+            // Primary: mirror1 -> 404, mirror2 -> 200
+            server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(modelBytes)))
+
+            val modelsDir = tempFolder.newFolder("models-mirror")
+            val registry = ModelPackRegistry(modelsDir)
+            val downloader = ModelDownloader(registry)
+
+            val spec = ModelPackSpec(
+                packId = "sensevoice-mirror-test",
+                kind = ModelPackKind.OFFLINE_ASR,
+                version = "2024-07-17",
+                downloadUrl = server.url("/m1/model.int8.onnx").toString(),
+                fallbackUrls = listOf(server.url("/m2/model.int8.onnx").toString()),
+                fileName = "sensevoice_model.int8.onnx",
+                expectedSha256Hex = ModelDownloader.sha256Hex(modelBytes),
+                expectedBytes = modelBytes.size.toLong(),
+                companionFiles = listOf(
+                    ModelPackCompanionFile(
+                        fileName = "sensevoice_tokens.txt",
+                        downloadUrl = server.url("/m1/tokens.txt").toString(),
+                        fallbackUrls = listOf(server.url("/m2/tokens.txt").toString()),
+                        expectedSha256Hex = ModelDownloader.sha256Hex(tokensBytes),
+                        expectedBytes = tokensBytes.size.toLong(),
+                    ),
+                ),
+            )
+
+            val res = downloader.downloadPack(spec, userInitiated = true)
+            assertTrue("Expected Success via fallback mirror, got $res", res is DownloadResult.Success)
+            assertEquals(4, server.requestCount)
+            assertEquals("/m1/tokens.txt", server.takeRequest().path)
+            assertEquals("/m2/tokens.txt", server.takeRequest().path)
+            assertEquals("/m1/model.int8.onnx", server.takeRequest().path)
+            assertEquals("/m2/model.int8.onnx", server.takeRequest().path)
+            assertTrue(registry.isPackReady(spec))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun offlineModelCatalogBuildsSenseVoiceSpecWithCustomMirrorFirstAndVerifiedChecksums() {
+        val defaultSpec = OfflineModelCatalog.senseVoiceAsrSpec()
+        assertEquals("sensevoice_small_int8_2024_07_17", defaultSpec.packId)
+        assertEquals("2024-07-17", defaultSpec.version)
+        assertEquals("sensevoice_model.int8.onnx", defaultSpec.fileName)
+        assertEquals("c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51", defaultSpec.normalizedSha256)
+        assertEquals(239_233_841L, defaultSpec.expectedBytes)
+        assertTrue(defaultSpec.downloadUrl.startsWith("https://hf-mirror.com/"))
+        assertEquals(1, defaultSpec.fallbackUrls.size)
+        assertTrue(defaultSpec.fallbackUrls[0].startsWith("https://huggingface.co/"))
+        assertEquals(1, defaultSpec.companionFiles.size)
+        val tokens = defaultSpec.companionFiles[0]
+        assertEquals("sensevoice_tokens.txt", tokens.fileName)
+        assertEquals("f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc", tokens.normalizedSha256)
+        assertEquals(315_894L, tokens.expectedBytes)
+        assertTrue(tokens.downloadUrl.startsWith("https://hf-mirror.com/"))
+        assertTrue(tokens.fallbackUrls[0].startsWith("https://huggingface.co/"))
+
+        val customSpec = OfflineModelCatalog.senseVoiceAsrSpec("  https://my-cdn.example.com/sv///  ")
+        assertEquals("https://my-cdn.example.com/sv/model.int8.onnx", customSpec.downloadUrl)
+        assertEquals(2, customSpec.fallbackUrls.size)
+        assertTrue(customSpec.fallbackUrls[0].startsWith("https://hf-mirror.com/"))
+        assertTrue(customSpec.fallbackUrls[1].startsWith("https://huggingface.co/"))
+        assertEquals("https://my-cdn.example.com/sv/tokens.txt", customSpec.companionFiles[0].downloadUrl)
+        assertEquals(2, customSpec.companionFiles[0].fallbackUrls.size)
+        assertTrue(customSpec.companionFiles[0].fallbackUrls[0].startsWith("https://hf-mirror.com/"))
+        assertTrue(customSpec.companionFiles[0].fallbackUrls[1].startsWith("https://huggingface.co/"))
+    }
+
+    @Test
+    fun sherpaPcm16LeToFloatArrayNormalizesSigned16BitSamples() {
+        // Little-endian signed 16-bit PCM: 0, +32767, -32768
+        val pcm = byteArrayOf(
+            0x00, 0x00, // 0
+            0xFF.toByte(), 0x7F, // +32767
+            0x00, 0x80.toByte(), // -32768
+        )
+        val floats = SherpaSenseVoiceAsrBackend.pcm16LeToFloatArray(pcm)
+        assertEquals(3, floats.size)
+        assertEquals(0.0f, floats[0], 1e-6f)
+        assertEquals(32767.0f / 32768.0f, floats[1], 1e-6f)
+        assertEquals(-1.0f, floats[2], 1e-6f)
+    }
+
+    @Test
+    fun multiFilePackRejectsTamperedCompanionMetadataAndCleansTempOnPrimaryFailure() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val tokensBytes = "tokens-data".toByteArray(Charsets.UTF_8)
+            val modelBytes = "model-data".toByteArray(Charsets.UTF_8)
+            val modelsDir = tempFolder.newFolder("models-fail-primary")
+            val registry = ModelPackRegistry(modelsDir)
+            val downloader = ModelDownloader(registry)
+
+            val spec = ModelPackSpec(
+                packId = "sensevoice-fail-primary",
+                kind = ModelPackKind.OFFLINE_ASR,
+                version = "2024-07-17",
+                downloadUrl = server.url("/model.onnx").toString(),
+                fileName = "model.onnx",
+                expectedSha256Hex = ModelDownloader.sha256Hex(modelBytes),
+                expectedBytes = modelBytes.size.toLong(),
+                companionFiles = listOf(
+                    ModelPackCompanionFile(
+                        fileName = "tokens.txt",
+                        downloadUrl = server.url("/tokens.txt").toString(),
+                        expectedSha256Hex = ModelDownloader.sha256Hex(tokensBytes),
+                        expectedBytes = tokensBytes.size.toLong(),
+                    ),
+                ),
+            )
+
+            // Companion succeeds, primary fails with HTTP 500 -> NO orphaned files or .tmp left!
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(tokensBytes)))
+            server.enqueue(MockResponse().setResponseCode(500).setBody("boom"))
+            val res = downloader.downloadPack(spec, userInitiated = true)
+            assertTrue(res is DownloadResult.Failed)
+            assertFalse(java.io.File(modelsDir, "tokens.txt").exists())
+            assertFalse(java.io.File(modelsDir, "tokens.txt.tmp").exists())
+            assertFalse(java.io.File(modelsDir, "model.onnx").exists())
+            assertFalse(java.io.File(modelsDir, "model.onnx.tmp").exists())
+            assertFalse(registry.isKindReady(ModelPackKind.OFFLINE_ASR))
+
+            // Now succeed, then tamper companion sha256 in .ready.json -> getReadyPackFile must reject it!
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(tokensBytes)))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(modelBytes)))
+            assertTrue(downloader.downloadPack(spec, userInitiated = true) is DownloadResult.Success)
+            assertNotNull(registry.getReadyPackFile(spec))
+            val metaFile = registry.metadataFileFor(spec)
+            val tamperedJson = org.json.JSONObject(metaFile.readText(Charsets.UTF_8))
+            tamperedJson.getJSONArray("companionFiles").getJSONObject(0)
+                .put("sha256", "0".repeat(64))
+            metaFile.writeText(tamperedJson.toString(), Charsets.UTF_8)
+            assertNull(registry.getReadyPackFile(spec))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun mirrorFallbackRecoversFromCorrupt200Truncated200AndMalformedPrimaryUrl() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val expectedBytes = "valid-sensevoice-model-payload".toByteArray(Charsets.UTF_8)
+            val expectedSha = ModelDownloader.sha256Hex(expectedBytes)
+
+            val modelsDir = tempFolder.newFolder("models-mirror-corrupt")
+            val registry = ModelPackRegistry(modelsDir)
+            val downloader = ModelDownloader(registry)
+
+            // 1. Primary returns HTTP 200 with corrupt body (SHA256 mismatch), fallback returns valid body.
+            server.enqueue(MockResponse().setResponseCode(200).setBody("<html>soft-404-error-page</html>"))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(expectedBytes)))
+            val corruptSpec = ModelPackSpec(
+                packId = "mirror-corrupt-200",
+                kind = ModelPackKind.OFFLINE_ASR,
+                version = "1.0",
+                downloadUrl = server.url("/m1/model.onnx").toString(),
+                fallbackUrls = listOf(server.url("/m2/model.onnx").toString()),
+                fileName = "model_corrupt.onnx",
+                expectedSha256Hex = expectedSha,
+                expectedBytes = expectedBytes.size.toLong(),
+            )
+            val res1 = downloader.downloadPack(corruptSpec, userInitiated = true)
+            assertTrue("Expected fallback success after corrupt 200, got $res1", res1 is DownloadResult.Success)
+            assertEquals(2, server.requestCount)
+            assertEquals("/m1/model.onnx", server.takeRequest().path)
+            assertEquals("/m2/model.onnx", server.takeRequest().path)
+            assertTrue(registry.isPackReady(corruptSpec))
+
+            // 2. Primary returns HTTP 200 truncated body (size mismatch), fallback returns valid body.
+            server.enqueue(MockResponse().setResponseCode(200).setBody("short"))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(expectedBytes)))
+            val truncatedSpec = corruptSpec.copy(
+                packId = "mirror-truncated-200",
+                fileName = "model_trunc.onnx",
+            )
+            val res2 = downloader.downloadPack(truncatedSpec, userInitiated = true)
+            assertTrue("Expected fallback success after truncated 200, got $res2", res2 is DownloadResult.Success)
+            assertEquals(4, server.requestCount)
+
+            // 3. Primary URL is malformed (OkHttp throws IllegalArgumentException), fallback succeeds.
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(expectedBytes)))
+            val malformedSpec = corruptSpec.copy(
+                packId = "mirror-malformed-url",
+                fileName = "model_malformed.onnx",
+                downloadUrl = "https://bad host name/model.onnx",
+                fallbackUrls = listOf(server.url("/m3/model.onnx").toString()),
+            )
+            val res3 = downloader.downloadPack(malformedSpec, userInitiated = true)
+            assertTrue("Expected fallback success after malformed URL, got $res3", res3 is DownloadResult.Success)
+            assertTrue(registry.isPackReady(malformedSpec))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun manifestBackendReleasesDelegateWhenDeletedAndRegistryRejectsTraversalMetadata() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val payload = "backend-payload".toByteArray(Charsets.UTF_8)
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(payload)))
+            val modelsDir = tempFolder.newFolder("models-release-stale")
+            val registry = ModelPackRegistry(modelsDir)
+            val downloader = ModelDownloader(registry)
+            val spec = ModelPackSpec(
+                packId = "release-stale-pack",
+                kind = ModelPackKind.OFFLINE_ASR,
+                version = "1.0",
+                downloadUrl = server.url("/m.onnx").toString(),
+                fileName = "m.onnx",
+                expectedSha256Hex = ModelDownloader.sha256Hex(payload),
+                expectedBytes = payload.size.toLong(),
+            )
+            assertTrue(downloader.downloadPack(spec, userInitiated = true) is DownloadResult.Success)
+
+            val releasedCount = AtomicInteger(0)
+            val backend = ManifestCheckedAsrBackend(registry, spec) { modelFile ->
+                object : WorkerAsrBackend {
+                    override val isReady: Boolean = modelFile.isFile
+                    override fun finalizeSession(
+                        voiceTxnId: Long,
+                        captureId: Long,
+                        pcmBytes: ByteArray,
+                        hotwords: List<String>,
+                        droppedFramesAck: Long,
+                    ): String = "ok"
+                    override fun release() {
+                        releasedCount.incrementAndGet()
+                    }
+                }
+            }
+            assertEquals("ok", backend.finalizeSession(1L, 1L, byteArrayOf(1, 2), emptyList(), 0L))
+            assertTrue(registry.deletePack(spec))
+            assertFalse(backend.isReady)
+            assertNull(backend.onAudioChunk(1L, 1L, byteArrayOf(1, 2), 2, emptyList()))
+            assertEquals("Deleted pack must release stale cached delegate", 1, releasedCount.get())
+
+            // Path traversal inside .ready.json must be rejected by isKindReady & ignored by deletePacksByKind.
+            val outsideFile = java.io.File(modelsDir.parentFile, "outside_secret.txt")
+            outsideFile.writeText("do-not-delete", Charsets.UTF_8)
+            val evilMeta = java.io.File(modelsDir, "evil.ready.json")
+            evilMeta.writeText(
+                org.json.JSONObject()
+                    .put("packId", "evil")
+                    .put("kind", ModelPackKind.OFFLINE_ASR.name)
+                    .put("version", "1")
+                    .put("fileName", "../outside_secret.txt")
+                    .put("sha256", "0".repeat(64))
+                    .put("sizeBytes", outsideFile.length())
+                    .toString(),
+                Charsets.UTF_8,
+            )
+            assertFalse(registry.isKindReady(ModelPackKind.OFFLINE_ASR))
+            registry.deletePacksByKind(ModelPackKind.OFFLINE_ASR)
+            assertTrue("Traversal target outside modelsDir must not be deleted", outsideFile.isFile)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun sherpaBackendSkipsShortAudioWithoutLoadingNativeAndHandlesOddPcmLength() {
+        val modelsDir = tempFolder.newFolder("models-short-audio")
+        val backend = SherpaSenseVoiceAsrBackend(
+            modelsDir = modelsDir,
+            modelFile = java.io.File(modelsDir, "model.onnx"),
+            tokensFile = java.io.File(modelsDir, "tokens.txt"),
+        )
+        assertFalse(backend.isReady)
+        assertEquals("", backend.finalizeSession(1L, 1L, ByteArray(0), emptyList(), 0L))
+        assertEquals("", backend.finalizeSession(1L, 1L, ByteArray(319), emptyList(), 0L))
+
+        val oddPcm = byteArrayOf(
+            0x01, 0x00, // +1
+            0xFF.toByte(), 0xFF.toByte(), // -1
+            0x7F, // trailing odd byte ignored
+        )
+        val floats = SherpaSenseVoiceAsrBackend.pcm16LeToFloatArray(oddPcm)
+        assertEquals(2, floats.size)
+        assertEquals(1.0f / 32768.0f, floats[0], 1e-6f)
+        assertEquals(-1.0f / 32768.0f, floats[1], 1e-6f)
+    }
 }

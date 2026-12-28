@@ -67,8 +67,8 @@ class PolicySynthesizer : PolicySynthesizerPort {
         val baseAllowRewrite = !isPassword && !isNumber && !isPhone
         val baseAllowAskAi = !isPassword && !isNumber && !isPhone
         val baseAskEmptyPrompt = isEmail || isUri
-        val baseAllowClipAutoPresent = !isPassword
-        val baseAllowClipHistoryWrite = !isPassword
+        val baseAllowClipAutoPresent = true
+        val baseAllowClipHistoryWrite = true
 
         // 2. IncognitoOverride (tighten only)
         val incAllowLearn = baseAllowLearn && !isIncognito

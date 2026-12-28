@@ -16,6 +16,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import androidx.appcompat.widget.SwitchCompat
 import kotlin.math.ceil
@@ -1586,6 +1587,110 @@ object ZeroClipComponents {
                 },
             )
         }
+    }
+
+    fun createSliderRow(
+        context: Context,
+        theme: ZeroClipTheme,
+        title: String,
+        initialPercent: Int,
+        onProgressChanged: (Int) -> Unit,
+        onStopTracking: (Int) -> Unit,
+    ): LinearLayout {
+        val clampedInitial = initialPercent.coerceIn(0, 100)
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            minimumHeight = dp(context, ZeroClipDefaults.MIN_ROW_HEIGHT_DP)
+            setPadding(
+                dp(context, ZeroClipDefaults.ROW_HORIZONTAL_PADDING_DP),
+                dp(context, ZeroClipDefaults.ROW_VERTICAL_PADDING_DP),
+                dp(context, ZeroClipDefaults.ROW_HORIZONTAL_PADDING_DP),
+                dp(context, ZeroClipDefaults.ROW_VERTICAL_PADDING_DP),
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(context, 6) }
+        }
+
+        val titleView = TextView(context).apply {
+            text = title
+            applyMultiLineStyle(
+                this,
+                ZeroClipDefaults.ROW_TITLE_SP,
+                ZeroClipDefaults.TITLE_LINE_HEIGHT_MULT,
+                theme.text,
+                bold = false,
+            )
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(context, 12)
+            }
+        }
+
+        val percentView = TextView(context).apply {
+            text = if (clampedInitial == 0) "关闭" else "${clampedInitial}%"
+            gravity = Gravity.END
+            applyMultiLineStyle(
+                this,
+                ZeroClipDefaults.ROW_TITLE_SP,
+                ZeroClipDefaults.TITLE_LINE_HEIGHT_MULT,
+                theme.accent,
+                bold = true,
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        headerRow.addView(titleView)
+        headerRow.addView(percentView)
+        container.addView(headerRow)
+
+        val accentTint = ColorStateList.valueOf(theme.accent)
+        val trackTint = ColorStateList.valueOf(theme.border)
+        val seekBar = SeekBar(context).apply {
+            max = 100
+            progress = clampedInitial
+            progressTintList = accentTint
+            thumbTintList = accentTint
+            progressBackgroundTintList = trackTint
+            minimumHeight = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
+            setPadding(dp(context, 8), 0, dp(context, 8), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            setOnSeekBarChangeListener(
+                object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        val pct = progress.coerceIn(0, 100)
+                        percentView.text = if (pct == 0) "关闭" else "${pct}%"
+                        if (fromUser) {
+                            onProgressChanged(pct)
+                        }
+                    }
+
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                        val pct = (seekBar?.progress ?: 0).coerceIn(0, 100)
+                        onStopTracking(pct)
+                    }
+                },
+            )
+        }
+        container.addView(seekBar)
+        return container
     }
 
     /** API 26-safe check ensuring no ellipsize or single-line clipping on multi-line TextViews. */

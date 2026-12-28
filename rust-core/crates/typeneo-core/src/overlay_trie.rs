@@ -12,7 +12,7 @@ use crate::binary_format::{
     TnenwEntry, TnenwFile, TnshdEntry, TnshdFile, FORMAT_VERSION_V1, MAGIC_TNDAT1,
     TNDAT1_HEADER_SIZE,
 };
-use crate::engine::{FLOW_LOCAL_DECODE, SOURCE_CONTACTS, SOURCE_CORE, SOURCE_USER};
+use crate::engine::{FLOW_LOCAL_DECODE, SOURCE_APPS, SOURCE_CONTACTS, SOURCE_CORE, SOURCE_USER};
 use crate::xiaohe_table::{xiaohe_table_sha256, LayoutId, XiaoheTable};
 use std::collections::{BTreeMap, HashMap};
 
@@ -110,6 +110,10 @@ impl CoreDict {
         self.file.word_entries.get(idx)
     }
 
+    pub fn word_entries(&self) -> &[TndatWordEntry] {
+        &self.file.word_entries
+    }
+
     #[inline]
     pub fn step(&self, curr: usize, byte_val: u8) -> Option<usize> {
         let base = *self.file.dat_base.get(curr)?;
@@ -126,12 +130,6 @@ impl CoreDict {
         } else {
             None
         }
-    }
-
-    #[inline]
-    pub fn step_syllable(&self, curr: usize, code_pair: &[u8; 2]) -> Option<usize> {
-        let n1 = self.step(curr, code_pair[0])?;
-        self.step(n1, code_pair[1])
     }
 
     /// Resolves terminal entries at `node`.
@@ -473,12 +471,71 @@ impl OverlayTrie {
         &self.core
     }
 
-    pub fn en_whitelist(&self) -> Option<&TnenwFile> {
-        self.en_whitelist.as_ref()
+    pub fn core_word_id(&self, text: &str) -> Option<u32> {
+        self.core.word_id_for_text(text)
     }
 
-    pub fn set_en_whitelist(&mut self, en: Option<TnenwFile>) {
-        self.en_whitelist = en;
+    pub fn core_word_entry(&self, word_id: u32) -> Option<&TndatWordEntry> {
+        self.core.word_entry(word_id)
+    }
+
+    pub fn core_word_entries(&self) -> &[TndatWordEntry] {
+        self.core.word_entries()
+    }
+
+    /// Scans enabled non-core overlay shards for 3..=4 char words starting with `prefix`,
+    /// returning `(suffix, source_flags, allowed_flows, freq_score_ln)` bounded to `limit`.
+    pub fn enabled_ext_prefix_continuations(
+        &self,
+        prefix: &str,
+        readable_source_mask: u32,
+        limit: usize,
+    ) -> Vec<(String, u32, u32, f32)> {
+        if prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let prefix_chars = prefix.chars().count();
+        let mut out: Vec<(String, u32, u32, f32)> = Vec::new();
+        let mut scanned = 0usize;
+        const MAX_SHARD_SCAN: usize = 25_000;
+        for shard in &self.shards {
+            if !shard.enabled {
+                continue;
+            }
+            for e in &shard.entries {
+                scanned += 1;
+                if scanned > MAX_SHARD_SCAN {
+                    break;
+                }
+                if e.source_flags & readable_source_mask == 0 {
+                    continue;
+                }
+                if let Some(suffix) = e.word.strip_prefix(prefix) {
+                    if suffix.is_empty() {
+                        continue;
+                    }
+                    let total_chars = prefix_chars + suffix.chars().count();
+                    if (3..=4).contains(&total_chars) {
+                        out.push((
+                            suffix.to_string(),
+                            e.source_flags,
+                            sanitize_entry_flows(e.source_flags, e.allowed_flows),
+                            e.freq_score_ln,
+                        ));
+                    }
+                }
+            }
+            if scanned > MAX_SHARD_SCAN {
+                break;
+            }
+        }
+        out.sort_by(|a, b| b.3.total_cmp(&a.3));
+        out.truncate(limit);
+        out
+    }
+
+    pub fn en_whitelist(&self) -> Option<&TnenwFile> {
+        self.en_whitelist.as_ref()
     }
 
     pub fn mount_shard(&mut self, shard: OverlayShard) {
@@ -616,13 +673,20 @@ impl OverlayTrie {
                     continue;
                 }
                 let core_wid = self.core.word_id_for_text(&e.word).unwrap_or(0);
+                let is_eco_contact_or_app =
+                    (e.source_flags & (SOURCE_CONTACTS | SOURCE_APPS)) != 0;
+                let normalized_ext_bonus = if is_eco_contact_or_app {
+                    e.freq_score_ln.clamp(2.8, 3.5)
+                } else {
+                    e.freq_score_ln.clamp(0.8, 3.2)
+                };
                 insert_or_merge(MergedLexEntry {
                     word_id: core_wid,
                     text: e.word.clone(),
                     code: code.to_string(),
                     syllable_count: syl_count,
                     base_log_prob_ln: e.freq_score_ln,
-                    ext_bonus_ln: e.freq_score_ln.max(0.0),
+                    ext_bonus_ln: normalized_ext_bonus,
                     source_flags: e.source_flags,
                     allowed_flows: e.allowed_flows,
                 });

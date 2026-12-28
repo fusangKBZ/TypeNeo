@@ -1,5 +1,11 @@
 package com.typeneo.settings
 
+import com.typeneo.ai.ByokGateway
+import com.typeneo.ai.gateway.AiGatewayCatalog
+import com.typeneo.ai.gateway.AiGatewayRoutingStore
+import com.typeneo.ai.gateway.ModelCapability
+import com.typeneo.ai.gateway.ModelOption
+import com.typeneo.ai.gateway.SceneModelTarget
 import com.typeneo.contracts.AiScene
 import com.typeneo.contracts.AsrScopeTag
 import com.typeneo.contracts.BackupCoordinatorPort
@@ -69,6 +75,9 @@ data class OfflinePackItem(
     val downloading: Boolean = false,
     val progressPercent: Int = 0,
     val policyNote: String = "仅用户主动点击下载（严禁静默下载）",
+    val roleSummary: String = "",
+    val pros: String = "",
+    val cons: String = "",
 )
 
 data class OverviewUiState(
@@ -83,20 +92,30 @@ data class OverviewUiState(
     val userUnigramCount: Int = 0,
     val userBigramCount: Int = 0,
     val statusMessage: String? = null,
+    val postProcessRouteLabel: String = "未配置",
+    val offlineRouteConflictNotice: String? = null,
+    val autoFallbackOn: Boolean = false,
 ) {
     companion object {
         fun defaultOfflinePacks(): List<OfflinePackItem> = listOf(
             OfflinePackItem(
                 id = "asr",
                 name = "离线 SenseVoice 语音包",
-                sizeLabel = "外置可选包",
+                sizeLabel = "外置可选包 · 约 228 MB（SenseVoice INT8）",
                 downloaded = false,
+                policyNote = "内置 HF-Mirror 国内直连 + HuggingFace 双镜像，仅用户主动点击下载（严禁静默下载）",
+                roleSummary = "端侧离线语音识别（ASR）",
+                pros = "优点：断网/弱网可用、零 API 费用、语音纯本地不离机（高隐私）、无云端排队抖动；内置 HF-Mirror + HuggingFace 双镜像自动切换",
+                cons = "缺点：约占 ~228 MB 存储；专业术语、方言、长句与多说话人分离精度弱于云端大模型（如豆包 / 千问 ASR）",
             ),
             OfflinePackItem(
                 id = "slm",
                 name = "端侧小模型离线包",
-                sizeLabel = "外置可选包",
+                sizeLabel = "外置可选包 · 约 300–500 MB",
                 downloaded = false,
+                roleSummary = "端侧轻量口语顺句、改写与基础问答（SLM）",
+                pros = "优点：无网可用、零 API 费用、文本全程不离机",
+                cons = "缺点：占存储与内存较大（空闲 3 分钟自动回收）、推理耗时较长；长文润色与复杂问答能力明显弱于在线大模型（如 DeepSeek / Qwen）",
             ),
         )
     }
@@ -111,13 +130,36 @@ class OverviewSettingsController(
     private val modelPackRegistry: ModelPackRegistry? = null,
     private val modelDownloader: ModelDownloader? = null,
     private val packSpecsById: Map<String, ModelPackSpec> = emptyMap(),
+    private val packSpecResolver: ((packId: String) -> ModelPackSpec?)? = null,
 ) {
+    private class DownloadSession(
+        val specPackId: String,
+        val cancelled: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
+    )
+
+    private val stateLock = Any()
+    private val activeDownloads = java.util.concurrent.ConcurrentHashMap<String, DownloadSession>()
+
+    private fun resolveSpec(packId: String): ModelPackSpec? =
+        packSpecResolver?.invoke(packId) ?: packSpecsById[packId]
     private val _state = MutableStateFlow(buildState(syncPacksFromRegistry(OverviewUiState.defaultOfflinePacks()), null))
     val state: StateFlow<OverviewUiState> = _state.asStateFlow()
 
-    fun refresh() {
+    fun refresh() = synchronized(stateLock) {
         val current = _state.value
-        _state.value = buildState(syncPacksFromRegistry(current.offlinePacks), current.statusMessage)
+        val rebuilt = buildState(syncPacksFromRegistry(current.offlinePacks), current.statusMessage)
+        val cleanedMessage = if (rebuilt.offlineRouteConflictNotice == null &&
+            current.statusMessage?.contains("当前绑定为“仅离线”") == true
+        ) {
+            null
+        } else {
+            rebuilt.statusMessage
+        }
+        _state.value = if (cleanedMessage != rebuilt.statusMessage) {
+            rebuilt.copy(statusMessage = cleanedMessage)
+        } else {
+            rebuilt
+        }
     }
 
     private fun packKindForId(packId: String): ModelPackKind? = when (packId) {
@@ -134,10 +176,56 @@ class OverviewSettingsController(
         }
     }
 
+    private fun matchingOfflineOnlySceneNames(packId: String?): List<String> {
+        val scenes = when (packId) {
+            "asr" -> listOf(AiScene.ONLINE_ASR to "语音识别")
+            "slm" -> listOf(
+                AiScene.THINK_REWRITE_ASK to "帮写与问 AI",
+                AiScene.VOICE_POST_PROCESS to "语音后处理",
+            )
+            null -> listOf(
+                AiScene.ONLINE_ASR to "语音识别",
+                AiScene.THINK_REWRITE_ASK to "帮写与问 AI",
+                AiScene.VOICE_POST_PROCESS to "语音后处理",
+            )
+            else -> emptyList()
+        }
+        return scenes
+            .filter { (scene, _) -> byokGateway.getBinding(scene) == RouteBinding.OfflineOnly }
+            .map { it.second }
+    }
+
     private fun buildState(packs: List<OfflinePackItem>, message: String?): OverviewUiState {
         val prefs = prefStore.prefs.value
+        val thinkSelected = byokGateway.getBinding(AiScene.THINK_REWRITE_ASK)
+        val postSelected = byokGateway.getBinding(AiScene.VOICE_POST_PROCESS)
+        val asrSelected = byokGateway.getBinding(AiScene.ONLINE_ASR)
+
         val thinkRoute = byokGateway.resolveEffectiveRoute(AiScene.THINK_REWRITE_ASK)
+        val postRoute = byokGateway.resolveEffectiveRoute(AiScene.VOICE_POST_PROCESS)
         val asrRoute = byokGateway.resolveEffectiveRoute(AiScene.ONLINE_ASR)
+
+        val affectedScenes = listOf(
+            Triple("语音识别", asrSelected, asrRoute),
+            Triple("帮写与问 AI", thinkSelected, thinkRoute),
+            Triple("语音后处理", postSelected, postRoute),
+        ).filter { (_, selected, effective) ->
+            selected == RouteBinding.OfflineOnly && (!prefs.workerEnabled || !effective.isAvailable)
+        }
+
+        val offlineConflictNotice = if (affectedScenes.isNotEmpty()) {
+            val names = affectedScenes.joinToString("、") { it.first }
+            val reason = if (!prefs.workerEnabled) {
+                "独立离线进程已关闭"
+            } else {
+                val reasons = affectedScenes.mapNotNull { (_, _, eff) -> eff.reason.takeIf { it.isNotBlank() } }.distinct()
+                if (reasons.isNotEmpty()) reasons.joinToString("；") else "对应离线包未下载或不可用"
+            }
+            "注意：$names 当前绑定为“仅离线”，但$reason；请开启独立离线进程并下载对应离线包，或前往「AI 与语音网关」切回在线模型。"
+        } else {
+            null
+        }
+
         val mem = memoryReader().copy(workerRunning = prefs.workerEnabled)
         return OverviewUiState(
             referenceConfig = ReferenceConfigCard(),
@@ -151,10 +239,13 @@ class OverviewSettingsController(
             userUnigramCount = dictRepository.unigramCount(),
             userBigramCount = dictRepository.bigramCount(),
             statusMessage = message,
+            postProcessRouteLabel = postRoute.actualLabel,
+            offlineRouteConflictNotice = offlineConflictNotice,
+            autoFallbackOn = prefs.autoFallbackOn,
         )
     }
 
-    private fun updatePrefs(message: String? = null, transform: (TypeNeoPrefs) -> TypeNeoPrefs) {
+    private fun updatePrefs(message: String? = null, transform: (TypeNeoPrefs) -> TypeNeoPrefs) = synchronized(stateLock) {
         prefStore.update(transform)
         _state.value = buildState(_state.value.offlinePacks, message)
     }
@@ -167,14 +258,27 @@ class OverviewSettingsController(
     fun setNeuralRerankOn(enabled: Boolean) = updatePrefs { it.copy(neuralRerankOn = enabled) }
     fun setSylRailPolicy(policy: SylRailPolicy) = updatePrefs { it.copy(sylRailPolicy = policy) }
     fun setOptionalEmailRedactionOn(enabled: Boolean) = updatePrefs { it.copy(optionalEmailRedactionOn = enabled) }
-    fun setWorkerEnabled(enabled: Boolean) = updatePrefs(
-        if (enabled) "已启用 :ai_worker 独立进程" else "已关闭 :ai_worker（打字主路径不受影响）",
-    ) { it.copy(workerEnabled = enabled) }
+    fun setWorkerEnabled(enabled: Boolean) {
+        val affected = if (!enabled) matchingOfflineOnlySceneNames(null) else emptyList()
+        val msg = when {
+            enabled -> "已启用 :ai_worker 独立进程"
+            affected.isNotEmpty() ->
+                "已关闭 :ai_worker；注意：${affected.joinToString("、")} 当前绑定为“仅离线”，现已不可用，请重新开启或前往「AI 与语音网关」切回在线模型。"
+            else -> "已关闭 :ai_worker（打字主路径不受影响）"
+        }
+        updatePrefs(msg) { it.copy(workerEnabled = enabled) }
+    }
 
-    fun reclaimWorkerNow() {
+    fun reclaimWorkerNow() = synchronized(stateLock) {
         onWorkerReclaim()
+        val affected = matchingOfflineOnlySceneNames(null)
+        val msg = if (affected.isNotEmpty()) {
+            ":ai_worker 已释放回收（打字零中断）；注意：${affected.joinToString("、")} 当前绑定为“仅离线”，现已不可用，请重新开启或前往「AI 与语音网关」切回在线模型。"
+        } else {
+            ":ai_worker 已释放回收（打字零中断）"
+        }
         prefStore.update { it.copy(workerEnabled = false) }
-        _state.value = buildState(_state.value.offlinePacks, ":ai_worker 已释放回收（打字零中断）")
+        _state.value = buildState(_state.value.offlinePacks, msg)
     }
 
     fun setDarkMode(enabled: Boolean) = updatePrefs { it.copy(darkMode = enabled) }
@@ -193,7 +297,7 @@ class OverviewSettingsController(
      * When backed by a real [ModelPackRegistry], refuses to fake a stuck `10%` progress bar if
      * no remote mirror [ModelPackSpec] is configured.
      */
-    fun requestOfflinePackDownload(packId: String, userInitiated: Boolean): Boolean {
+    fun requestOfflinePackDownload(packId: String, userInitiated: Boolean): Boolean = synchronized(stateLock) {
         if (!userInitiated) {
             _state.value = buildState(
                 _state.value.offlinePacks,
@@ -202,11 +306,18 @@ class OverviewSettingsController(
             return false
         }
         if (modelPackRegistry != null) {
-            val spec = packSpecsById[packId]
+            val spec = resolveSpec(packId)
             if (spec == null || modelDownloader == null) {
                 _state.value = buildState(
                     syncPacksFromRegistry(_state.value.offlinePacks),
                     "离线包远端镜像暂未配置，可先使用 BYOK 在线或系统语音；配置镜像后支持主动下载",
+                )
+                return false
+            }
+            if (activeDownloads.containsKey(packId) || modelDownloader.isDownloading(spec.packId)) {
+                _state.value = buildState(
+                    _state.value.offlinePacks,
+                    "正在处理上一次下载请求，请稍后再试",
                 )
                 return false
             }
@@ -232,47 +343,104 @@ class OverviewSettingsController(
     }
 
     /**
+     * Cancels an active offline pack download and resets its progress UI state.
+     */
+    fun cancelOfflinePackDownload(packId: String) {
+        val session = activeDownloads[packId]
+        session?.cancelled?.set(true)
+        val targetPackId = session?.specPackId ?: resolveSpec(packId)?.packId ?: packId
+        val cancelled = modelDownloader?.cancel(targetPackId) ?: false
+        if (!cancelled && targetPackId != packId) {
+            modelDownloader?.cancel(packId)
+        }
+        synchronized(stateLock) {
+            val packs = syncPacksFromRegistry(_state.value.offlinePacks).map { pack ->
+                if (pack.id == packId) {
+                    pack.copy(downloading = false, progressPercent = 0)
+                } else {
+                    pack
+                }
+            }
+            _state.value = buildState(packs, "已取消下载：$packId")
+        }
+    }
+
+    /**
      * Executes a real streaming download via [ModelDownloader] when a [ModelPackSpec] is configured.
      */
     fun downloadOfflinePack(packId: String, userInitiated: Boolean): DownloadResult {
         if (!userInitiated) {
             return DownloadResult.Failed(packId, "已拦截静默下载")
         }
-        val spec = packSpecsById[packId]
+        val spec = resolveSpec(packId)
         val downloader = modelDownloader
         val registry = modelPackRegistry
         if (spec == null || downloader == null || registry == null) {
             val msg = "离线包远端镜像暂未配置，可先使用 BYOK 在线或系统语音；配置镜像后支持主动下载"
-            _state.value = buildState(syncPacksFromRegistry(_state.value.offlinePacks), msg)
+            synchronized(stateLock) {
+                _state.value = buildState(syncPacksFromRegistry(_state.value.offlinePacks), msg)
+            }
             return DownloadResult.Failed(packId, msg)
         }
-        val result = downloader.downloadPack(spec, userInitiated = true) { _, done, total ->
-            val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 99) else 0
-            val updated = _state.value.offlinePacks.map { pack ->
-                if (pack.id == packId) pack.copy(downloading = true, progressPercent = pct) else pack
+        val session = DownloadSession(specPackId = spec.packId)
+        if (activeDownloads.putIfAbsent(packId, session) != null) {
+            return DownloadResult.Failed(packId, "DOWNLOAD_ALREADY_IN_PROGRESS")
+        }
+        var lastReportedPct = -1
+        val result = try {
+            downloader.downloadPack(spec, userInitiated = true) { _, done, total ->
+                if (session.cancelled.get()) return@downloadPack
+                val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 99) else 0
+                if (pct != lastReportedPct && (lastReportedPct < 0 || pct - lastReportedPct >= 1)) {
+                    lastReportedPct = pct
+                    synchronized(stateLock) {
+                        if (session.cancelled.get() || activeDownloads[packId] !== session) {
+                            return@synchronized
+                        }
+                        val updated = _state.value.offlinePacks.map { pack ->
+                            if (pack.id == packId) pack.copy(downloading = true, progressPercent = pct) else pack
+                        }
+                        _state.value = buildState(updated, _state.value.statusMessage)
+                    }
+                }
             }
-            _state.value = buildState(updated, _state.value.statusMessage)
+        } finally {
+            activeDownloads.remove(packId, session)
+        }
+        val autoEnabledWorker = if (result is DownloadResult.Success && !prefStore.prefs.value.workerEnabled) {
+            prefStore.update { it.copy(workerEnabled = true) }
+            true
+        } else {
+            false
         }
         val msg = when (result) {
-            is DownloadResult.Success -> "离线包已就绪：$packId"
+            is DownloadResult.Success -> if (autoEnabledWorker) {
+                "离线包已就绪：$packId（已自动开启独立离线进程）"
+            } else {
+                "离线包已就绪：$packId"
+            }
             is DownloadResult.Cancelled -> "已取消下载：$packId"
             is DownloadResult.Failed -> "下载失败：${result.reason}"
         }
-        val finalPacks = syncPacksFromRegistry(_state.value.offlinePacks).map { pack ->
-            if (pack.id == packId) {
-                pack.copy(
-                    downloading = false,
-                    progressPercent = if (result is DownloadResult.Success) 100 else 0,
-                )
-            } else {
-                pack
+        synchronized(stateLock) {
+            if (!activeDownloads.containsKey(packId)) {
+                val finalPacks = syncPacksFromRegistry(_state.value.offlinePacks).map { pack ->
+                    if (pack.id == packId) {
+                        pack.copy(
+                            downloading = false,
+                            progressPercent = if (result is DownloadResult.Success) 100 else 0,
+                        )
+                    } else {
+                        pack
+                    }
+                }
+                _state.value = buildState(finalPacks, msg)
             }
         }
-        _state.value = buildState(finalPacks, msg)
         return result
     }
 
-    fun removeOfflinePack(packId: String) {
+    fun removeOfflinePack(packId: String) = synchronized(stateLock) {
         val reg = modelPackRegistry
         val kind = packKindForId(packId)
         if (reg != null && kind != null) {
@@ -285,10 +453,16 @@ class OverviewSettingsController(
                 pack
             }
         }
-        _state.value = buildState(packs, "已移除离线包：$packId")
+        val affected = matchingOfflineOnlySceneNames(packId)
+        val msg = if (affected.isNotEmpty()) {
+            "已移除离线包：$packId；注意：${affected.joinToString("、")} 当前绑定为“仅离线”，现已不可用，请重新下载或前往「AI 与语音网关」切回在线模型。"
+        } else {
+            "已移除离线包：$packId"
+        }
+        _state.value = buildState(packs, msg)
     }
 
-    fun clearStatusMessage() {
+    fun clearStatusMessage() = synchronized(stateLock) {
         _state.value = _state.value.copy(statusMessage = null)
     }
 }
@@ -306,6 +480,10 @@ data class SceneRouteDisplay(
     val isAvailable: Boolean,
     val isFallbackActive: Boolean,
     val offlineUnavailableNotice: String?,
+    val primaryModelId: String = "",
+    val fallbackProviderId: String? = null,
+    val fallbackLabel: String = "无",
+    val fallbackModelId: String = "",
 )
 
 data class ProviderSummaryItem(
@@ -321,11 +499,18 @@ data class ByokGatewayUiState(
     val providers: List<ProviderSummaryItem> = emptyList(),
     val isBatchProbing: Boolean = false,
     val statusMessage: String? = null,
+    val askAiEffort: String = "low",
+    val cachedModelCounts: Map<String, Int> = emptyMap(),
+    val offlineAsrDownloaded: Boolean = false,
+    val offlineSlmDownloaded: Boolean = false,
+    val workerEnabled: Boolean = false,
 )
 
 class ByokGatewayController(
     private val prefStore: PrefStorePort,
     private val byokGateway: ByokGatewayPort,
+    private val routingStore: AiGatewayRoutingStore = AiGatewayRoutingStore(),
+    private val modelPackRegistry: ModelPackRegistry? = null,
 ) {
     private val latestProbes = mutableMapOf<String, ProbeReport>()
     private val _state = MutableStateFlow(buildState(isBatchProbing = false, message = null))
@@ -336,7 +521,21 @@ class ByokGatewayController(
     }
 
     fun bindScene(scene: AiScene, binding: RouteBinding) {
+        val previous = byokGateway.getBinding(scene)
+        if (previous != binding) {
+            routingStore.setPrimaryModelOverride(scene, null)
+        }
         byokGateway.bindScene(scene, binding)
+        if (binding == RouteBinding.OfflineOnly) {
+            val requiredKind = if (scene == AiScene.ONLINE_ASR) {
+                ModelPackKind.OFFLINE_ASR
+            } else {
+                ModelPackKind.OFFLINE_SLM
+            }
+            if (modelPackRegistry?.isKindReady(requiredKind) == true && !prefStore.prefs.value.workerEnabled) {
+                prefStore.update { it.copy(workerEnabled = true) }
+            }
+        }
         val info = byokGateway.resolveEffectiveRoute(scene)
         val msg = if (binding == RouteBinding.OfflineOnly && !info.isAvailable) {
             "纯离线模式不可用：${info.reason}"
@@ -347,8 +546,104 @@ class ByokGatewayController(
     }
 
     fun unbindScene(scene: AiScene) {
+        routingStore.setPrimaryModelOverride(scene, null)
         byokGateway.unbindScene(scene)
         _state.value = buildState(isBatchProbing = false, message = "${sceneTitle(scene)} 已解绑为「未配置」（绝不静默回落）")
+    }
+
+    fun setPrimaryModel(scene: AiScene, modelId: String) {
+        val cleaned = modelId.trim()
+        routingStore.setPrimaryModelOverride(scene, cleaned.ifEmpty { null })
+        _state.value = buildState(
+            isBatchProbing = false,
+            message = "${sceneTitle(scene)} 主模型已切换为 $cleaned",
+        )
+    }
+
+    fun setFallback(scene: AiScene, providerId: String?, modelId: String?) {
+        if (providerId.isNullOrBlank()) {
+            routingStore.setFallback(scene, null)
+            _state.value = buildState(
+                isBatchProbing = false,
+                message = "${sceneTitle(scene)} 已关闭兜底引擎",
+            )
+            return
+        }
+        if (providerId == AiGatewayRoutingStore.OFFLINE_ASR_FALLBACK_PROVIDER_ID) {
+            if (scene != AiScene.ONLINE_ASR) {
+                _state.value = buildState(
+                    isBatchProbing = false,
+                    message = "${sceneTitle(scene)} 不支持使用离线 SenseVoice 作为兜底引擎",
+                )
+                return
+            }
+            routingStore.setFallback(
+                scene,
+                SceneModelTarget(
+                    AiGatewayRoutingStore.OFFLINE_ASR_FALLBACK_PROVIDER_ID,
+                    AiGatewayRoutingStore.OFFLINE_ASR_MODEL_LABEL,
+                ),
+            )
+            if (modelPackRegistry?.isKindReady(ModelPackKind.OFFLINE_ASR) == true &&
+                !prefStore.prefs.value.workerEnabled
+            ) {
+                prefStore.update { it.copy(workerEnabled = true) }
+            }
+            _state.value = buildState(
+                isBatchProbing = false,
+                message = "语音识别兜底引擎已设为 离线 SenseVoice（${AiGatewayRoutingStore.OFFLINE_ASR_MODEL_LABEL}）",
+            )
+            return
+        }
+        val provider = byokGateway.listProviders().firstOrNull { it.id == providerId }
+        val resolvedModel = modelId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (scene == AiScene.ONLINE_ASR) {
+                provider?.asrModelId.orEmpty()
+            } else {
+                provider?.chatModelId.orEmpty()
+            }
+        routingStore.setFallback(scene, SceneModelTarget(providerId, resolvedModel))
+        val pName = provider?.name ?: providerId
+        _state.value = buildState(
+            isBatchProbing = false,
+            message = "${sceneTitle(scene)} 兜底引擎已设为 $pName${if (resolvedModel.isNotBlank()) " ($resolvedModel)" else ""}",
+        )
+    }
+
+    fun setAskAiEffort(effort: String) {
+        routingStore.setAskAiEffort(effort)
+        _state.value = buildState(
+            isBatchProbing = false,
+            message = "Ask AI 思考深度已设为 ${routingStore.askAiEffort()}",
+        )
+    }
+
+    fun applyRecommendedRouting() {
+        routingStore.applyRecommendedRouting(byokGateway)
+        _state.value = buildState(
+            isBatchProbing = false,
+            message = "已应用推荐路由（未改动现有 API Key）",
+        )
+    }
+
+    fun availableModelsFor(providerId: String, scene: AiScene): List<ModelOption> {
+        val cap = if (scene == AiScene.ONLINE_ASR) ModelCapability.ASR else ModelCapability.CHAT
+        val list = routingStore.getAvailableModels(providerId, cap).toMutableList()
+        val cfg = byokGateway.listProviders().firstOrNull { it.id == providerId }
+        val defaultId = if (cap == ModelCapability.ASR) cfg?.asrModelId.orEmpty() else cfg?.chatModelId.orEmpty()
+        if (defaultId.isNotBlank() && list.none { it.id == defaultId }) {
+            list.add(
+                0,
+                ModelOption(
+                    id = defaultId,
+                    displayName = defaultId,
+                    providerId = providerId,
+                    capability = cap,
+                    thinkingPolicy = AiGatewayCatalog.inferThinkingPolicy(providerId, defaultId),
+                ),
+            )
+        }
+        return list
     }
 
     fun setAutoFallbackOn(enabled: Boolean) {
@@ -400,8 +695,13 @@ class ByokGatewayController(
 
     private fun buildState(isBatchProbing: Boolean, message: String?): ByokGatewayUiState {
         val providerList = byokGateway.listProviders()
+            .sortedWith(compareBy({ AiGatewayCatalog.priorityOrderFor(it.id) }, { it.name }))
+        val providerMap = providerList.associateBy { it.id }
         val providerNames = providerList.associate { it.id to it.name }
         val autoFallback = prefStore.prefs.value.autoFallbackOn
+        val offlineAsrDownloaded = modelPackRegistry?.isKindReady(ModelPackKind.OFFLINE_ASR) == true
+        val offlineSlmDownloaded = modelPackRegistry?.isKindReady(ModelPackKind.OFFLINE_SLM) == true
+        val workerEnabled = prefStore.prefs.value.workerEnabled
 
         val routes = AiScene.entries.map { scene ->
             val effective: EffectiveRouteInfo = byokGateway.resolveEffectiveRoute(scene)
@@ -416,6 +716,29 @@ class ByokGatewayController(
                 effective.actualLabel != selectedLabel &&
                 !effective.actualLabel.equals(selectedLabel, ignoreCase = true)
 
+            val primaryModelId = when {
+                scene == AiScene.ONLINE_ASR && effective.selected == RouteBinding.OfflineOnly && offlineAsrDownloaded ->
+                    AiGatewayRoutingStore.OFFLINE_ASR_MODEL_LABEL
+                effective.selected is RouteBinding.Provider -> {
+                    val sel = effective.selected as RouteBinding.Provider
+                    val cfg = providerMap[sel.providerId]
+                    if (cfg != null) routingStore.resolvePrimaryModel(scene, cfg) else ""
+                }
+                else -> ""
+            }
+            val fb = routingStore.getFallback(scene)
+            val isOfflineAsrFb = scene == AiScene.ONLINE_ASR && AiGatewayRoutingStore.isOfflineAsrFallback(fb)
+            val fbLabel = when {
+                isOfflineAsrFb -> if (offlineAsrDownloaded) "离线 SenseVoice（端侧已下载）" else "离线 SenseVoice（未下载）"
+                fb != null -> providerNames[fb.providerId] ?: fb.providerId
+                else -> "无"
+            }
+            val fbModel = if (isOfflineAsrFb) {
+                AiGatewayRoutingStore.OFFLINE_ASR_MODEL_LABEL
+            } else {
+                fb?.modelId.orEmpty()
+            }
+
             SceneRouteDisplay(
                 scene = scene,
                 title = sceneTitle(scene),
@@ -427,6 +750,10 @@ class ByokGatewayController(
                 isAvailable = effective.isAvailable,
                 isFallbackActive = fallbackActive,
                 offlineUnavailableNotice = offlineUnavailable,
+                primaryModelId = primaryModelId,
+                fallbackProviderId = fb?.providerId,
+                fallbackLabel = fbLabel,
+                fallbackModelId = fbModel,
             )
         }
 
@@ -442,12 +769,21 @@ class ByokGatewayController(
             )
         }
 
+        val cachedCounts = providerList.associate { cfg ->
+            cfg.id to routingStore.cachedModelCount(cfg.id)
+        }
+
         return ByokGatewayUiState(
             sceneRoutes = routes,
             autoFallbackOn = autoFallback,
             providers = summaries,
             isBatchProbing = isBatchProbing,
             statusMessage = message,
+            askAiEffort = routingStore.askAiEffort(),
+            cachedModelCounts = cachedCounts,
+            offlineAsrDownloaded = offlineAsrDownloaded,
+            offlineSlmDownloaded = offlineSlmDownloaded,
+            workerEnabled = workerEnabled,
         )
     }
 
@@ -534,6 +870,9 @@ data class ProviderEditorUiState(
     val bindVoice: Boolean = false,
     val bindAsr: Boolean = false,
     val isProbing: Boolean = false,
+    val isFetchingModels: Boolean = false,
+    val availableModels: List<ModelOption> = emptyList(),
+    val supportsModelFetch: Boolean = false,
     val reauthDialog: EndpointReauthDialogState? = null,
     val probeReport: ProbeReportCardState? = null,
     val statusMessage: String? = null,
@@ -562,6 +901,7 @@ class ProviderEditorController(
     private val byokGateway: ByokGatewayPort,
     private val onProbeRecorded: (providerId: String, report: ProbeReport) -> Unit = { _, _ -> },
     private val idGenerator: () -> String = { "custom_${UUID.randomUUID().toString().take(8)}" },
+    private val routingStore: AiGatewayRoutingStore = AiGatewayRoutingStore(),
 ) {
     private val _state = MutableStateFlow(ProviderEditorUiState())
     val state: StateFlow<ProviderEditorUiState> = _state.asStateFlow()
@@ -585,6 +925,8 @@ class ProviderEditorController(
             bindThink = false,
             bindVoice = false,
             bindAsr = false,
+            availableModels = emptyList(),
+            supportsModelFetch = true,
             reauthDialog = null,
             probeReport = null,
             statusMessage = null,
@@ -598,6 +940,7 @@ class ProviderEditorController(
             return
         }
         val target = RouteBinding.Provider(existing.id)
+        val availModels = routingStore.getAvailableModels(existing.id)
         _state.value = ProviderEditorUiState(
             providerId = existing.id,
             isNew = false,
@@ -616,6 +959,8 @@ class ProviderEditorController(
             bindThink = byokGateway.getBinding(AiScene.THINK_REWRITE_ASK) == target,
             bindVoice = byokGateway.getBinding(AiScene.VOICE_POST_PROCESS) == target,
             bindAsr = byokGateway.getBinding(AiScene.ONLINE_ASR) == target,
+            availableModels = availModels,
+            supportsModelFetch = AiGatewayCatalog.modelsPathFor(existing.id) != null,
             reauthDialog = null,
             probeReport = null,
             statusMessage = null,
@@ -778,10 +1123,86 @@ class ProviderEditorController(
         }
     }
 
+    suspend fun fetchRemoteModels(): Result<List<ModelOption>> {
+        val cur = _state.value
+        val normUrl = ProviderEditorUiState.normalizeBaseUrl(cur.baseUrl)
+        if (normUrl.isBlank()) {
+            val msg = "请先填写有效的 Base URL"
+            _state.value = cur.copy(statusMessage = msg)
+            return Result.failure(IllegalArgumentException(msg))
+        }
+        if (cur.requiresEndpointReauth) {
+            val dialog = buildReauthDialog(cur, normUrl, PendingReauthAction.PROBE)
+            _state.value = cur.copy(reauthDialog = dialog)
+            return Result.failure(IllegalStateException("ENDPOINT_REAUTH_REQUIRED"))
+        }
+        if (!cur.hasCredentialOrDraft) {
+            val msg = "请先填写 API Key 后再拉取在线模型"
+            _state.value = cur.copy(statusMessage = msg)
+            return Result.failure(IllegalStateException(msg))
+        }
+        val realGateway = byokGateway as? ByokGateway
+        if (realGateway == null) {
+            val presets = routingStore.getAvailableModels(cur.providerId)
+            _state.value = cur.copy(availableModels = presets, statusMessage = "当前环境仅支持内置预设（${presets.size} 个）")
+            return Result.success(presets)
+        }
+
+        _state.value = cur.copy(isFetchingModels = true, statusMessage = "正在拉取在线 /models 列表…")
+        val keyUpdate: String? = when {
+            cur.clearStoredKeyRequested -> ""
+            cur.apiKeyDraft.isNotBlank() -> cur.apiKeyDraft
+            else -> null
+        }
+        val effectiveAuthUrl = if (cur.isNew) normUrl else (cur.authorizedBaseUrl ?: normUrl)
+        val config = ProviderConfig(
+            id = cur.providerId,
+            name = cur.name.trim().ifEmpty { "自定义供应商" },
+            isBuiltinPreset = cur.isBuiltinPreset,
+            baseUrl = normUrl,
+            authorizedBaseUrl = effectiveAuthUrl,
+            credRef = cur.existingCredRef,
+            chatModelId = cur.chatModelId.trim().ifEmpty { "default" },
+            asrModelId = cur.asrModelId.trim().ifEmpty { null },
+            presetModels = cur.presetModels,
+        )
+        realGateway.saveProvider(config, rawApiKeyUpdate = keyUpdate)
+
+        val result = realGateway.fetchAvailableModels(cur.providerId)
+        val refreshed = realGateway.listProviders().firstOrNull { it.id == cur.providerId }
+        result.onSuccess { models ->
+            routingStore.cacheFetchedModels(cur.providerId, models)
+            _state.value = _state.value.copy(
+                isNew = false,
+                originalBaseUrl = refreshed?.baseUrl ?: normUrl,
+                authorizedBaseUrl = refreshed?.authorizedBaseUrl,
+                existingCredRef = refreshed?.credRef,
+                apiKeyDraft = "",
+                clearStoredKeyRequested = false,
+                isFetchingModels = false,
+                availableModels = routingStore.getAvailableModels(cur.providerId),
+                statusMessage = "已拉取 ${models.size} 个可用模型",
+            )
+        }.onFailure { err ->
+            _state.value = _state.value.copy(
+                isNew = false,
+                originalBaseUrl = refreshed?.baseUrl ?: normUrl,
+                authorizedBaseUrl = refreshed?.authorizedBaseUrl,
+                existingCredRef = refreshed?.credRef,
+                apiKeyDraft = "",
+                clearStoredKeyRequested = false,
+                isFetchingModels = false,
+                statusMessage = "拉取模型失败：${err.message ?: err::class.java.simpleName}",
+            )
+        }
+        return result
+    }
+
     fun deleteCurrentProvider(): Boolean {
         val cur = _state.value
         if (cur.isNew || cur.isBuiltinPreset) return false
         byokGateway.deleteProvider(cur.providerId)
+        routingStore.onProviderDeleted(cur.providerId)
         _state.value = ProviderEditorUiState(statusMessage = "已删除供应商并销毁凭据，原绑定场景已置为「未配置」")
         return true
     }

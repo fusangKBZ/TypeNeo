@@ -147,6 +147,9 @@ class SpaceGestureController(
     private var lastStep = 0
     private var active = false
 
+    val isSwiping: Boolean get() = swiping
+    val isInVoice: Boolean get() = inVoice
+
     fun onDown(x: Float) {
         active = true
         startX = x
@@ -171,10 +174,14 @@ class SpaceGestureController(
             return true
         }
         val dx = x - startX
+        if (isComposingProvider()) {
+            // While composing, never swallow Space commit into cursor-swipe state.
+            return false
+        }
         if (!swiping && abs(dx) > swipeSlopPx) {
             swiping = true
         }
-        if (swiping && !isComposingProvider()) {
+        if (swiping) {
             val step = truncate(dx / cursorStepPx).toInt()
             if (step != lastStep) {
                 val delta = step - lastStep
@@ -206,6 +213,84 @@ class SpaceGestureController(
             inVoice = false
             onVoiceEnd(true)
         }
+    }
+}
+
+/**
+ * Single-active-pointer multi-touch rollover tracker shared by [KeyboardCanvasView] and JVM tests.
+ *
+ * Guarantees:
+ * - On `ACTION_POINTER_DOWN`, an interruptible prior key (letter/punct/idle Space) commits immediately
+ *   using its OWN landing coordinates `(downX, downY)` before the new pointer takes ownership.
+ * - On `ACTION_POINTER_UP` / `ACTION_UP`, ONLY the active pointer id may commit and clear state;
+ *   lifting a non-active finger never steals coordinates or drops the currently held key.
+ */
+class MultiTouchPointerTracker<K : Any> {
+    data class CommittedKey<K : Any>(val key: K, val downX: Float, val downY: Float)
+
+    data class PointerDownOutcome<K : Any>(
+        val committedPrior: CommittedKey<K>?,
+        val secondAccepted: Boolean,
+    )
+
+    var activePointerId: Int = -1
+        private set
+    var activeKey: K? = null
+        private set
+    var downX: Float = 0f
+        private set
+    var downY: Float = 0f
+        private set
+
+    fun onDown(pointerId: Int, x: Float, y: Float, hitKey: K?) {
+        activePointerId = pointerId
+        activeKey = hitKey
+        downX = x
+        downY = y
+    }
+
+    fun onPointerDown(
+        pointerId: Int,
+        x: Float,
+        y: Float,
+        hitKey: K?,
+        canInterruptActive: (K) -> Boolean,
+    ): PointerDownOutcome<K> {
+        val prev = activeKey
+        if (prev != null) {
+            if (!canInterruptActive(prev)) {
+                return PointerDownOutcome(committedPrior = null, secondAccepted = false)
+            }
+            val committed = CommittedKey(prev, downX, downY)
+            activePointerId = pointerId
+            activeKey = hitKey
+            downX = x
+            downY = y
+            return PointerDownOutcome(committedPrior = committed, secondAccepted = true)
+        }
+        activePointerId = pointerId
+        activeKey = hitKey
+        downX = x
+        downY = y
+        return PointerDownOutcome(committedPrior = null, secondAccepted = true)
+    }
+
+    fun onPointerUp(pointerId: Int): CommittedKey<K>? {
+        if (pointerId != activePointerId) {
+            return null
+        }
+        val key = activeKey
+        val committed = key?.let { CommittedKey(it, downX, downY) }
+        activePointerId = -1
+        activeKey = null
+        return committed
+    }
+
+    fun onCancel(): K? {
+        val prev = activeKey
+        activePointerId = -1
+        activeKey = null
+        return prev
     }
 }
 
@@ -345,6 +430,7 @@ interface KeyboardEventListener {
     fun onToggleLanguage()
     fun onOpenSubPanel(panelId: SubPanelId)
     fun onEnterOrResetKey()
+    fun onEnterSwipeUpSend() {}
     fun onSyllableRailSelected(code: String)
     fun onShiftStateChanged(state: EnShiftState)
 }
@@ -385,6 +471,15 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
     var listener: KeyboardEventListener? = null
     var swipeBubbleOverlay: SwipeBubbleOverlay? = null
+    var onKeyTouchFeedback: ((com.typeneo.ime.panels.KeyFeedbackKind) -> Unit)? = null
+
+    var showShuangpinHints: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
 
     var mode: KeyboardMode = KeyboardMode.ZH_14
         set(value) {
@@ -430,6 +525,26 @@ class KeyboardCanvasView @JvmOverloads constructor(
             }
         }
 
+    var isLandscapeMode: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                requestLayout()
+                rebuildLayout()
+                invalidate()
+            }
+        }
+
+    var screenHeightDp: Int = 0
+        set(value) {
+            if (field != value) {
+                field = value
+                requestLayout()
+                rebuildLayout()
+                invalidate()
+            }
+        }
+
     var isDark: Boolean = false
         set(value) {
             if (field != value) {
@@ -452,7 +567,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
             }
         }
 
-    var enterLabel: String = "↵"
+    var enterLabel: String = "换行"
         set(value) {
             field = value
             invalidate()
@@ -477,6 +592,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
     private val railRect = RectF()
     private var showRail = false
 
+    private val pointerTracker = MultiTouchPointerTracker<DrawnKey>()
     private var activeKey: DrawnKey? = null
     private var activePointerId: Int = -1
     private var downX = 0f
@@ -490,7 +606,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
     private val spaceGesture by lazy {
         SpaceGestureController(
-            swipeSlopPx = 12f * density,
+            swipeSlopPx = 16f * density,
             cursorStepPx = 12f * density,
             allowVoiceProvider = { allowVoice },
             isComposingProvider = { isComposing },
@@ -524,6 +640,19 @@ class KeyboardCanvasView @JvmOverloads constructor(
         )
     }
 
+    private fun drawFittedSubHint(canvas: Canvas, text: String, cx: Float, baselineY: Float, maxWidthPx: Float, baseSizePx: Float, color: Int) {
+        if (text.isEmpty()) return
+        subPaint.color = color
+        subPaint.alpha = 210
+        subPaint.textSize = baseSizePx
+        val measured = subPaint.measureText(text)
+        if (measured > maxWidthPx && measured > 0f) {
+            subPaint.textSize = (baseSizePx * (maxWidthPx / measured)).coerceAtLeast(6f * density)
+        }
+        canvas.drawText(text, cx, baselineY, subPaint)
+        subPaint.alpha = 255
+    }
+
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val keyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -545,7 +674,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
         clipToOutline = false
     }
 
-    fun getKeyAreaHeightPx(): Int = keyAreaHeightPx(heightTier, density)
+    fun getKeyAreaHeightPx(): Int = keyAreaHeightPx(heightTier, density, isLandscapeMode, screenHeightDp)
 
     fun getLetterKeyCenterX(keyId: String): Float {
         val k = keys.firstOrNull {
@@ -573,11 +702,13 @@ class KeyboardCanvasView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
+        val estRowH = (h - 6f * density - 18f * density) / 4f
+        val isCompact = estRowH < 36f * density
         val padH = 4f * density
-        val padTop = 4f * density
+        val padTop = (if (isCompact) 2f else 4f) * density
         val padBottom = 2f * density
-        val gapX = 5f * density
-        val gapY = 6f * density
+        val gapX = (if (isCompact) 4f else 5f) * density
+        val gapY = (if (isCompact) 3f else 6f) * density
 
         val innerWidth = when (handMode) {
             HandModePref.OFF -> w
@@ -649,7 +780,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
             )
         }
         val r3 = listOf(
-            Triple(KeyKind.Punct("、"), 0.86f, true),
+            Triple(KeyKind.Punct("、", swipeUp = "“”"), 0.86f, true),
             Triple(KeyKind.Zh14Letter("ZX", "z", "x", "—"), 1.0f, false),
             Triple(KeyKind.Zh14Letter("CV", "c", "v", "!"), 1.0f, false),
             Triple(KeyKind.Zh14Letter("BN", "b", "n", "@"), 1.0f, false),
@@ -709,13 +840,13 @@ class KeyboardCanvasView @JvmOverloads constructor(
     private fun buildBottomRowSpecs(): List<Triple<KeyKind, Float, Boolean>> {
         val isEn = mode == KeyboardMode.EN_26
         return listOf(
-            Triple(KeyKind.Panel("符", SubPanelId.SYMBOLS), 0.90f, true),
-            Triple(KeyKind.Panel("123", SubPanelId.NUMPAD_123), 0.95f, true),
+            Triple(KeyKind.Panel("符", SubPanelId.SYMBOLS), 0.86f, true),
+            Triple(KeyKind.Panel("123", SubPanelId.NUMPAD_123), 0.88f, true),
             Triple(KeyKind.Punct(if (isEn) "," else "，", swipeUp = if (isEn) null else "；"), 0.72f, false),
-            Triple(KeyKind.Space, 2.20f, false),
+            Triple(KeyKind.Space, 1.98f, false),
             Triple(KeyKind.Punct(if (isEn) "." else "。", swipeUp = if (isEn) null else "."), 0.72f, false),
-            Triple(KeyKind.LangToggle, 0.95f, true),
-            Triple(KeyKind.Enter, 1.05f, true),
+            Triple(KeyKind.LangToggle, 0.88f, true),
+            Triple(KeyKind.Enter, 1.42f, true),
         )
     }
 
@@ -744,7 +875,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
         sylHits.clear()
         if (!showRail || railRect.isEmpty || syllableOptions.isEmpty()) return
         val pad = 3f * density
-        val itemH = 26f * density
+        val itemH = (if (railRect.height() < 140f * density) 20f else 26f) * density
         var y = railRect.top + pad
         for (opt in syllableOptions) {
             if (y + itemH > railRect.bottom - pad) break
@@ -770,27 +901,29 @@ class KeyboardCanvasView @JvmOverloads constructor(
         bgPaint.color = bgColor
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
-        val cornerR = 7f * density
+        val rowHeightSample = keys.firstOrNull()?.rect?.height() ?: (48f * density)
+        val isCompactLayout = rowHeightSample < 36f * density
+        val cornerR = (if (isCompactLayout) 5f else 7f) * density
         if (showRail) {
             keyPaint.color = railColor
-            canvas.drawRoundRect(railRect, 8f * density, 8f * density, keyPaint)
+            canvas.drawRoundRect(railRect, cornerR, cornerR, keyPaint)
             if (sylHits.isEmpty()) {
                 subPaint.color = subColor
                 subPaint.alpha = 180
-                subPaint.textSize = 10f * density
+                subPaint.textSize = minOf(10f * density, (railRect.height() * 0.14f).coerceAtLeast(6f * density))
                 canvas.drawText("音节", railRect.centerX(), railRect.centerY() - 3f * density, subPaint)
                 canvas.drawText("预留", railRect.centerX(), railRect.centerY() + 10f * density, subPaint)
                 subPaint.alpha = 255
             } else {
                 for (hit in sylHits) {
                     keyPaint.color = if (hit.option.isLocked) accent else keyNormal
-                    canvas.drawRoundRect(hit.rect, 6f * density, 6f * density, keyPaint)
+                    canvas.drawRoundRect(hit.rect, (if (isCompactLayout) 4f else 6f) * density, (if (isCompactLayout) 4f else 6f) * density, keyPaint)
                     textPaint.color = if (hit.option.isLocked) 0xFFFFFFFF.toInt() else textColor
-                    textPaint.textSize = 11.5f * density
+                    textPaint.textSize = minOf(11.5f * density, hit.rect.height() * 0.56f)
                     canvas.drawText(
                         hit.option.displayPinyin,
                         hit.rect.centerX(),
-                        hit.rect.centerY() + 4f * density,
+                        hit.rect.centerY() + textPaint.textSize * 0.35f,
                         textPaint,
                     )
                 }
@@ -808,7 +941,10 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 cornerR, cornerR, shadowPaint,
             )
 
+            val accentPressed = if (isDark) 0xFF3A7FE6.toInt() else 0xFF1D64D8.toInt()
             keyPaint.color = when {
+                k.kind is KeyKind.Enter && !isComposing -> if (pressed) accentPressed else accent
+                k.kind is KeyKind.Enter && isComposing -> if (pressed) keyFnPress else accentSoft
                 k.kind is KeyKind.Shift && shiftController.state == EnShiftState.CAPS_LOCK -> accent
                 k.kind is KeyKind.Shift && shiftController.state == EnShiftState.SHIFT_ONCE -> accentSoft
                 pressed && k.isFn -> keyFnPress
@@ -820,48 +956,124 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
             val cx = rect.centerX()
             val cy = rect.centerY()
+            val rh = rect.height()
+            val compactRow = rh < 36f * density
             when (val kind = k.kind) {
                 is KeyKind.Zh14Letter -> {
-                    subPaint.color = subColor
-                    subPaint.textSize = 9.5f * density * keyFontScale
-                    canvas.drawText(kind.swipeUp, cx, rect.top + 11f * density, subPaint)
+                    if (showShuangpinHints) {
+                        val compactHints = rh < 34f * density
+                        if (compactHints) {
+                            if (rh >= 28f * density) {
+                                subPaint.color = subColor
+                                subPaint.alpha = 150
+                                subPaint.textSize = minOf(7f * density, rh * 0.22f)
+                                subPaint.textAlign = Paint.Align.RIGHT
+                                canvas.drawText(kind.swipeUp, rect.right - 3f * density, rect.top + rh * 0.24f, subPaint)
+                                subPaint.textAlign = Paint.Align.CENTER
+                                subPaint.alpha = 255
+                            }
+                        } else {
+                            subPaint.color = subColor
+                            subPaint.alpha = 155
+                            subPaint.textSize = minOf(8f * density * keyFontScale, rh * 0.24f)
+                            canvas.drawText(kind.swipeUp, cx, rect.top + 9.5f * density, subPaint)
+                            subPaint.alpha = 255
+                        }
 
-                    val label = if (kind.right.isEmpty()) {
-                        kind.left.uppercase()
+                        val hintColor = if (isDark) 0xFF7CB4FF.toInt() else 0xFF2B6FD6.toInt()
+                        val letterSize = minOf(14.5f * density * keyFontScale, rh * 0.44f)
+                        val hintSize = minOf(8.2f * density * keyFontScale.coerceAtMost(1.08f), rh * 0.26f)
+                        val letterBaseline = if (compactHints) rect.top + rh * 0.50f else cy + 2.5f * density
+                        val hintBaseline = if (compactHints) rect.bottom - rh * 0.11f else rect.bottom - 4.5f * density
+
+                        textPaint.color = textColor
+                        textPaint.textSize = letterSize
+                        if (kind.right.isEmpty()) {
+                            canvas.drawText(kind.left.uppercase(), cx, letterBaseline, textPaint)
+                            val h = XIAOHE_LETTER_HINTS[kind.left.lowercase()].orEmpty()
+                            drawFittedSubHint(canvas, h, cx, hintBaseline, rect.width() * 0.86f, hintSize, hintColor)
+                        } else {
+                            val lx = rect.left + rect.width() * 0.27f
+                            val rx = rect.left + rect.width() * 0.73f
+                            val maxColW = rect.width() * 0.45f
+                            canvas.drawText(kind.left.uppercase(), lx, letterBaseline, textPaint)
+                            canvas.drawText(kind.right.uppercase(), rx, letterBaseline, textPaint)
+                            val hl = XIAOHE_LETTER_HINTS[kind.left.lowercase()].orEmpty()
+                            val hr = XIAOHE_LETTER_HINTS[kind.right.lowercase()].orEmpty()
+                            drawFittedSubHint(canvas, hl, lx, hintBaseline, maxColW, hintSize, hintColor)
+                            drawFittedSubHint(canvas, hr, rx, hintBaseline, maxColW, hintSize, hintColor)
+                        }
+                    } else if (compactRow) {
+                        subPaint.color = subColor
+                        subPaint.textSize = minOf(8f * density, rh * 0.25f)
+                        subPaint.textAlign = Paint.Align.RIGHT
+                        canvas.drawText(kind.swipeUp, rect.right - 3f * density, rect.top + rh * 0.28f, subPaint)
+                        subPaint.textAlign = Paint.Align.CENTER
+
+                        val label = if (kind.right.isEmpty()) {
+                            kind.left.uppercase()
+                        } else {
+                            "${kind.left.uppercase()} ${kind.right.uppercase()}"
+                        }
+                        textPaint.color = textColor
+                        textPaint.textSize = minOf(16.5f * density * keyFontScale, rh * 0.52f)
+                        canvas.drawText(label, cx, cy + textPaint.textSize * 0.34f, textPaint)
                     } else {
-                        "${kind.left.uppercase()} ${kind.right.uppercase()}"
+                        subPaint.color = subColor
+                        subPaint.textSize = 9.5f * density * keyFontScale
+                        canvas.drawText(kind.swipeUp, cx, rect.top + 11f * density, subPaint)
+
+                        val label = if (kind.right.isEmpty()) {
+                            kind.left.uppercase()
+                        } else {
+                            "${kind.left.uppercase()} ${kind.right.uppercase()}"
+                        }
+                        textPaint.color = textColor
+                        textPaint.textSize = 16.5f * density * keyFontScale
+                        canvas.drawText(label, cx, cy + 7.5f * density, textPaint)
                     }
-                    textPaint.color = textColor
-                    textPaint.textSize = 16.5f * density * keyFontScale
-                    canvas.drawText(label, cx, cy + 7.5f * density, textPaint)
                 }
 
                 is KeyKind.En26Letter -> {
                     subPaint.color = subColor
                     subPaint.alpha = 199
-                    subPaint.textSize = 8.5f * density * keyFontScale
+                    subPaint.textSize = minOf(8.5f * density * keyFontScale, rh * 0.26f)
                     subPaint.textAlign = Paint.Align.RIGHT
-                    canvas.drawText(kind.swipeUp, rect.right - 3.5f * density, rect.top + 10f * density, subPaint)
+                    val subY = if (compactRow) rect.top + rh * 0.28f else rect.top + 10f * density
+                    canvas.drawText(kind.swipeUp, rect.right - 3.5f * density, subY, subPaint)
                     subPaint.textAlign = Paint.Align.CENTER
                     subPaint.alpha = 255
 
                     val ch = if (isUpper) kind.ch.uppercase() else kind.ch.lowercase()
                     textPaint.color = textColor
-                    textPaint.textSize = 18.5f * density * keyFontScale
-                    canvas.drawText(ch, cx, cy + 8f * density, textPaint)
+                    textPaint.textSize = minOf(18.5f * density * keyFontScale, rh * 0.48f)
+                    val mainY = if (compactRow) cy + textPaint.textSize * 0.36f else cy + 8f * density
+                    canvas.drawText(ch, cx, mainY, textPaint)
                 }
 
                 is KeyKind.Punct -> {
                     if (kind.swipeUp != null) {
                         subPaint.color = subColor
                         subPaint.alpha = 200
-                        subPaint.textSize = 9.5f * density * keyFontScale
-                        canvas.drawText(kind.swipeUp, cx, rect.top + 11f * density, subPaint)
+                        if (compactRow) {
+                            subPaint.textSize = minOf(8f * density, rh * 0.25f)
+                            subPaint.textAlign = Paint.Align.RIGHT
+                            canvas.drawText(kind.swipeUp, rect.right - 3f * density, rect.top + rh * 0.28f, subPaint)
+                            subPaint.textAlign = Paint.Align.CENTER
+                        } else {
+                            subPaint.textSize = 9.5f * density * keyFontScale
+                            canvas.drawText(kind.swipeUp, cx, rect.top + 11f * density, subPaint)
+                        }
                         subPaint.alpha = 255
                     }
                     textPaint.color = textColor
-                    textPaint.textSize = 16f * density * keyFontScale
-                    canvas.drawText(kind.label, cx, cy + (if (kind.swipeUp != null) 7.5f else 5.5f) * density, textPaint)
+                    textPaint.textSize = minOf(16f * density * keyFontScale, rh * 0.48f)
+                    val punctY = if (compactRow) {
+                        cy + textPaint.textSize * 0.34f
+                    } else {
+                        cy + (if (kind.swipeUp != null) 7.5f else 5.5f) * density
+                    }
+                    canvas.drawText(kind.label, cx, punctY, textPaint)
                 }
 
                 is KeyKind.Shift -> {
@@ -871,20 +1083,22 @@ class KeyboardCanvasView @JvmOverloads constructor(
                         EnShiftState.LOWER -> textColor
                     }
                     val filled = shiftController.state == EnShiftState.CAPS_LOCK
-                    val shiftOffsetY = if (filled) -2.5f * density else 0f
-                    drawShiftIcon(canvas, cx, cy + shiftOffsetY, 18f * density, shiftColor, filled)
+                    val shiftOffsetY = if (filled) -minOf(2.5f * density, rh * 0.08f) else 0f
+                    drawShiftIcon(canvas, cx, cy + shiftOffsetY, minOf(18f * density, rh * 0.56f), shiftColor, filled)
                     if (filled) {
                         accentPaint.color = 0xFFFFFFFF.toInt()
+                        val barBottom = rect.bottom - minOf(5f * density, rh * 0.12f)
+                        val barH = minOf(2.5f * density, rh * 0.08f)
                         canvas.drawRoundRect(
-                            cx - 7f * density, rect.bottom - 7.5f * density,
-                            cx + 7f * density, rect.bottom - 5f * density,
+                            cx - 7f * density, barBottom - barH,
+                            cx + 7f * density, barBottom,
                             density, density, accentPaint,
                         )
                     }
                 }
 
                 is KeyKind.Backspace -> {
-                    drawBackspaceIcon(canvas, cx, cy, 20f * density, textColor)
+                    drawBackspaceIcon(canvas, cx, cy, minOf(20f * density, rh * 0.56f), textColor)
                 }
 
                 is KeyKind.Space -> {
@@ -892,24 +1106,32 @@ class KeyboardCanvasView @JvmOverloads constructor(
                     when {
                         mode == KeyboardMode.EN_26 -> {
                             textPaint.color = spaceColor
-                            textPaint.textSize = 10.5f * density * keyFontScale
-                            canvas.drawText("English", cx, cy + 1f * density, textPaint)
+                            textPaint.textSize = minOf(10.5f * density * keyFontScale, rh * 0.42f)
+                            canvas.drawText("English", cx, cy + if (compactRow) rh * 0.05f else 1f * density, textPaint)
                         }
 
                         allowVoice -> {
-                            drawMicIcon(canvas, cx, cy - 3.5f * density, 14f * density, spaceColor)
+                            drawMicIcon(
+                                canvas,
+                                cx,
+                                cy - if (compactRow) rh * 0.12f else 3.5f * density,
+                                minOf(14f * density, rh * 0.50f),
+                                spaceColor,
+                            )
                         }
 
                         else -> {
                             textPaint.color = spaceColor
-                            textPaint.textSize = 10.5f * density * keyFontScale
-                            canvas.drawText("空格", cx, cy + 1f * density, textPaint)
+                            textPaint.textSize = minOf(10.5f * density * keyFontScale, rh * 0.42f)
+                            canvas.drawText("空格", cx, cy + if (compactRow) rh * 0.05f else 1f * density, textPaint)
                         }
                     }
                     accentPaint.color = spaceColor
+                    val barTop = cy + if (compactRow) rh * 0.22f else 5.5f * density
+                    val barBottom = cy + if (compactRow) rh * 0.29f else 7.5f * density
                     canvas.drawRoundRect(
-                        cx - 12f * density, cy + 5.5f * density,
-                        cx + 12f * density, cy + 7.5f * density,
+                        cx - 12f * density, barTop,
+                        cx + 12f * density, barBottom,
                         density, density, accentPaint,
                     )
                 }
@@ -918,12 +1140,12 @@ class KeyboardCanvasView @JvmOverloads constructor(
                     val primaryPart = if (mode == KeyboardMode.ZH_14) "中" else "中/"
                     val secondPart = if (mode == KeyboardMode.ZH_14) "/英" else "英"
                     val isZh = mode == KeyboardMode.ZH_14
-                    textPaint.textSize = 13f * density * keyFontScale
+                    textPaint.textSize = minOf(13f * density * keyFontScale, rh * 0.48f)
                     textPaint.textAlign = Paint.Align.LEFT
                     val w1 = textPaint.measureText(primaryPart)
                     val w2 = textPaint.measureText(secondPart)
                     val startX = cx - (w1 + w2) * 0.5f
-                    val baseY = cy + 4.5f * density
+                    val baseY = if (compactRow) cy + textPaint.textSize * 0.35f else cy + 4.5f * density
 
                     textPaint.color = if (isZh) textColor else (textColor and 0x00FFFFFF) or (115 shl 24)
                     canvas.drawText(primaryPart, startX, baseY, textPaint)
@@ -934,17 +1156,67 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
                 is KeyKind.Panel -> {
                     textPaint.color = textColor
-                    textPaint.textSize = 13f * density * keyFontScale
-                    canvas.drawText(kind.label, cx, cy + 4.5f * density, textPaint)
+                    textPaint.textSize = minOf(13f * density * keyFontScale, rh * 0.48f)
+                    val baseY = if (compactRow) cy + textPaint.textSize * 0.35f else cy + 4.5f * density
+                    canvas.drawText(kind.label, cx, baseY, textPaint)
                 }
 
                 is KeyKind.Enter -> {
-                    textPaint.color = textColor
-                    textPaint.textSize = 13f * density * keyFontScale
-                    canvas.drawText(if (isComposing) "重输" else enterLabel, cx, cy + 4.5f * density, textPaint)
+                    val prevBold = textPaint.isFakeBoldText
+                    textPaint.isFakeBoldText = true
+                    if (isComposing) {
+                        textPaint.color = accent
+                        textPaint.textSize = minOf(14f * density * keyFontScale, rh * 0.48f)
+                        val baseY = if (compactRow) cy + textPaint.textSize * 0.35f else cy + 5f * density
+                        canvas.drawText("重输", cx, baseY, textPaint)
+                    } else if (enterLabel == "↵") {
+                        drawReturnIcon(canvas, cx, cy, minOf(26f * density, rh * 0.56f), 0xFFFFFFFF.toInt())
+                    } else {
+                        textPaint.color = 0xFFFFFFFF.toInt()
+                        textPaint.textSize = minOf(15f * density * keyFontScale, rh * 0.48f)
+                        val baseY = if (compactRow) cy + textPaint.textSize * 0.35f else cy + 5.2f * density
+                        canvas.drawText(enterLabel, cx, baseY, textPaint)
+                    }
+                    if (!compactRow && !isComposing && enterLabel != "发送") {
+                        subPaint.color = 0xB8FFFFFF.toInt()
+                        subPaint.textSize = 8.5f * density * keyFontScale
+                        subPaint.textAlign = Paint.Align.RIGHT
+                        canvas.drawText("发送", rect.right - 5f * density, rect.top + 11f * density, subPaint)
+                        subPaint.textAlign = Paint.Align.CENTER
+                        subPaint.alpha = 255
+                    }
+                    textPaint.isFakeBoldText = prevBold
                 }
             }
         }
+    }
+
+    private fun drawReturnIcon(canvas: Canvas, cx: Float, cy: Float, size: Float, color: Int) {
+        val s = size / 24f
+        val prevWidth = iconStrokePaint.strokeWidth
+        val prevCap = iconStrokePaint.strokeCap
+        val prevJoin = iconStrokePaint.strokeJoin
+        iconStrokePaint.color = color
+        iconStrokePaint.strokeWidth = 2.6f
+        iconStrokePaint.strokeCap = Paint.Cap.ROUND
+        iconStrokePaint.strokeJoin = Paint.Join.ROUND
+        canvas.save()
+        canvas.translate(cx - size * 0.5f, cy - size * 0.5f)
+        canvas.scale(s, s)
+        val path = Path().apply {
+            moveTo(20f, 6f)
+            lineTo(20f, 13f)
+            quadTo(20f, 15f, 18f, 15f)
+            lineTo(5f, 15f)
+            moveTo(10f, 10f)
+            lineTo(4.5f, 15f)
+            lineTo(10f, 20f)
+        }
+        canvas.drawPath(path, iconStrokePaint)
+        canvas.restore()
+        iconStrokePaint.strokeWidth = prevWidth
+        iconStrokePaint.strokeCap = prevCap
+        iconStrokePaint.strokeJoin = prevJoin
     }
 
     private fun drawBackspaceIcon(canvas: Canvas, cx: Float, cy: Float, size: Float, color: Int) {
@@ -1012,16 +1284,63 @@ class KeyboardCanvasView @JvmOverloads constructor(
         canvas.restore()
     }
 
+    private fun canInterruptHeldKey(key: DrawnKey): Boolean = when (key.kind) {
+        is KeyKind.Space -> !spaceGesture.isInVoice && !spaceGesture.isSwiping
+        is KeyKind.Backspace -> backspaceGesture.terminal == BackspaceGestureController.Terminal.NONE
+        is KeyKind.Shift -> false
+        else -> true
+    }
+
+    private fun beginKeyPress(key: DrawnKey, x: Float, y: Float) {
+        val fbKind = when (key.kind) {
+            is KeyKind.Zh14Letter,
+            is KeyKind.En26Letter,
+            is KeyKind.Punct,
+            -> com.typeneo.ime.panels.KeyFeedbackKind.LETTER
+            else -> com.typeneo.ime.panels.KeyFeedbackKind.MODIFIER
+        }
+        onKeyTouchFeedback?.invoke(fbKind)
+        listener?.onSoftKeyDown()
+
+        when (key.kind) {
+            is KeyKind.Space -> {
+                spaceGesture.onDown(x)
+                val r = Runnable { spaceGesture.onLongPressTimeout() }
+                spaceLongPressRunnable = r
+                mainHandler.postDelayed(r, SpaceGestureController_LONG_PRESS_MS)
+            }
+
+            is KeyKind.Backspace -> {
+                activeBackspaceKey = key
+                backspaceDownTsMs = android.os.SystemClock.uptimeMillis()
+                backspaceGesture.onDown(x, y)
+                scheduleBackspaceRepeat(initialDelayMs = 380L)
+            }
+
+            is KeyKind.Shift -> {
+                shiftController.onShiftDown()
+                val r = Runnable {
+                    val next = shiftController.onShiftLongPress()
+                    listener?.onShiftStateChanged(next)
+                    invalidate()
+                }
+                shiftLongPressRunnable = r
+                mainHandler.postDelayed(r, ShiftStateController.LONG_PRESS_THRESHOLD_MS)
+            }
+
+            else -> Unit
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
-        val x = event.x
-        val y = event.y
 
         when (action) {
             MotionEvent.ACTION_DOWN -> {
-                activePointerId = event.getPointerId(0)
-                downX = x
-                downY = y
+                val idx = event.actionIndex
+                val pid = event.getPointerId(idx)
+                val x = event.getX(idx)
+                val y = event.getY(idx)
                 swipedUpSymbol = null
 
                 // Check syllable rail first
@@ -1034,56 +1353,79 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 }
 
                 val hitKey = findNearestKey(x, y)
+                pointerTracker.onDown(pid, x, y, hitKey)
+                activePointerId = pointerTracker.activePointerId
                 activeKey = hitKey
+                downX = x
+                downY = y
                 if (hitKey == null) return true
 
-                listener?.onSoftKeyDown()
+                beginKeyPress(hitKey, x, y)
+                invalidate()
+                return true
+            }
 
-                when (hitKey.kind) {
-                    is KeyKind.Space -> {
-                        spaceGesture.onDown(x)
-                        val r = Runnable { spaceGesture.onLongPressTimeout() }
-                        spaceLongPressRunnable = r
-                        mainHandler.postDelayed(r, SpaceGestureController_LONG_PRESS_MS)
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val idx = event.actionIndex
+                val pid = event.getPointerId(idx)
+                val px = event.getX(idx)
+                val py = event.getY(idx)
+
+                val currentHeld = pointerTracker.activeKey
+                if (currentHeld != null && !canInterruptHeldKey(currentHeld)) {
+                    return true
+                }
+                if (showRail && railRect.contains(px, py)) {
+                    val hit = sylHits.firstOrNull { it.rect.contains(px, py) }
+                    if (hit != null) {
+                        listener?.onSyllableRailSelected(hit.option.code)
                     }
+                    return true
+                }
 
-                    is KeyKind.Backspace -> {
-                        activeBackspaceKey = hitKey
-                        backspaceDownTsMs = android.os.SystemClock.uptimeMillis()
-                        backspaceGesture.onDown(x, y)
-                        scheduleBackspaceRepeat(initialDelayMs = 380L)
-                    }
-
-                    is KeyKind.Shift -> {
-                        shiftController.onShiftDown()
-                        val r = Runnable {
-                            val next = shiftController.onShiftLongPress()
-                            listener?.onShiftStateChanged(next)
-                            invalidate()
-                        }
-                        shiftLongPressRunnable = r
-                        mainHandler.postDelayed(r, ShiftStateController.LONG_PRESS_THRESHOLD_MS)
-                    }
-
-                    else -> Unit
+                val hitKey = findNearestKey(px, py)
+                val outcome = pointerTracker.onPointerDown(pid, px, py, hitKey, ::canInterruptHeldKey)
+                if (!outcome.secondAccepted) {
+                    return true
+                }
+                outcome.committedPrior?.let { prior ->
+                    cancelTimers()
+                    swipeBubbleOverlay?.hideSwipeBubble()
+                    activeBackspaceKey = null
+                    dispatchKeyUp(prior.key, prior.downX, prior.downY)
+                    listener?.onSoftKeyUpOrCancel()
+                }
+                activePointerId = pointerTracker.activePointerId
+                activeKey = hitKey
+                downX = px
+                downY = py
+                swipedUpSymbol = null
+                if (hitKey != null) {
+                    beginKeyPress(hitKey, px, py)
                 }
                 invalidate()
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
-                val key = activeKey ?: return true
+                val pid = pointerTracker.activePointerId
+                if (pid < 0) return true
+                val idx = event.findPointerIndex(pid)
+                if (idx < 0) return true
+                val mx = event.getX(idx)
+                val my = event.getY(idx)
+                val key = pointerTracker.activeKey ?: return true
                 when (key.kind) {
                     is KeyKind.Space -> {
-                        val moved = spaceGesture.onMove(x, event.rawX, event.rawY)
+                        val moved = spaceGesture.onMove(mx, mx, my)
                         if (moved) cancelSpaceTimer()
                     }
 
                     is KeyKind.Backspace -> {
-                        if (kotlin.math.hypot(x - downX, y - downY) > 14f * density) {
+                        if (kotlin.math.hypot(mx - pointerTracker.downX, my - pointerTracker.downY) > 14f * density) {
                             cancelBackspaceTimer()
                         }
-                        backspaceGesture.onMove(x, y)
+                        backspaceGesture.onMove(mx, my)
                         if (backspaceGesture.terminal != BackspaceGestureController.Terminal.NONE &&
                             backspaceGesture.terminal != BackspaceGestureController.Terminal.REPEATING
                         ) {
@@ -1091,23 +1433,42 @@ class KeyboardCanvasView @JvmOverloads constructor(
                         }
                     }
 
-                    is KeyKind.Zh14Letter -> handleSwipeUpPreview(key, y, key.kind.swipeUp)
-                    is KeyKind.En26Letter -> handleSwipeUpPreview(key, y, key.kind.swipeUp)
-                    is KeyKind.Punct -> key.kind.swipeUp?.let { handleSwipeUpPreview(key, y, it) }
+                    is KeyKind.Zh14Letter -> handleSwipeUpPreview(key, mx, my, key.kind.swipeUp)
+                    is KeyKind.En26Letter -> handleSwipeUpPreview(key, mx, my, key.kind.swipeUp)
+                    is KeyKind.Punct -> key.kind.swipeUp?.let { handleSwipeUpPreview(key, mx, my, it) }
+                    is KeyKind.Enter -> handleSwipeUpPreview(key, mx, my, "发送")
                     else -> Unit
                 }
                 return true
             }
 
-            MotionEvent.ACTION_UP -> {
-                val key = activeKey
+            MotionEvent.ACTION_POINTER_UP -> {
+                val idx = event.actionIndex
+                val pid = event.getPointerId(idx)
+                val committed = pointerTracker.onPointerUp(pid) ?: return true
                 activeKey = null
+                activeBackspaceKey = null
+                activePointerId = -1
+                cancelTimers()
+                swipeBubbleOverlay?.hideSwipeBubble()
+                dispatchKeyUp(committed.key, committed.downX, committed.downY)
+                listener?.onSoftKeyUpOrCancel()
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_UP -> {
+                val idx = event.actionIndex
+                val pid = event.getPointerId(idx)
+                val committed = pointerTracker.onPointerUp(pid)
+                activeKey = null
+                activeBackspaceKey = null
                 activePointerId = -1
                 cancelTimers()
                 swipeBubbleOverlay?.hideSwipeBubble()
 
-                if (key != null) {
-                    dispatchKeyUp(key, x, y)
+                if (committed != null) {
+                    dispatchKeyUp(committed.key, committed.downX, committed.downY)
                 }
                 listener?.onSoftKeyUpOrCancel()
                 invalidate()
@@ -1115,14 +1476,17 @@ class KeyboardCanvasView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                val key = activeKey
+                val key = pointerTracker.onCancel()
                 activeKey = null
                 activeBackspaceKey = null
                 activePointerId = -1
                 cancelTimers()
                 swipeBubbleOverlay?.hideSwipeBubble()
                 when (key?.kind) {
-                    is KeyKind.Space -> spaceGesture.onCancel()
+                    is KeyKind.Space -> {
+                        runCatching { android.util.Log.i("TypeNeo", "KeyboardCanvasView ACTION_CANCEL on Space") }
+                        spaceGesture.onCancel()
+                    }
                     is KeyKind.Backspace -> backspaceGesture.onCancel()
                     is KeyKind.Shift -> shiftController.onShiftCancel()
                     else -> Unit
@@ -1135,11 +1499,12 @@ class KeyboardCanvasView @JvmOverloads constructor(
         return super.onTouchEvent(event)
     }
 
-    private fun handleSwipeUpPreview(key: DrawnKey, y: Float, symbol: String) {
-        val dy = downY - y
-        val threshold = 20f * density
-        val reset = 14f * density
-        if (dy > threshold && swipedUpSymbol == null) {
+    private fun handleSwipeUpPreview(key: DrawnKey, x: Float, y: Float, symbol: String) {
+        val dy = pointerTracker.downY - y
+        val absDx = kotlin.math.abs(x - pointerTracker.downX)
+        val threshold = 26f * density
+        val reset = 16f * density
+        if (dy > threshold && dy > absDx * 1.25f && swipedUpSymbol == null) {
             swipedUpSymbol = symbol
             // Outer floating layer renders bubble above Row-1 without clipping!
             swipeBubbleOverlay?.showSwipeBubble(symbol, key.rect.centerX(), key.rect.top)
@@ -1149,7 +1514,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
         }
     }
 
-    private fun dispatchKeyUp(key: DrawnKey, upX: Float, upY: Float) {
+    private fun dispatchKeyUp(key: DrawnKey, landingX: Float, landingY: Float) {
         val upSym = swipedUpSymbol
         swipedUpSymbol = null
 
@@ -1158,8 +1523,8 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 if (upSym != null) {
                     listener?.onSwipeUpSymbol(upSym)
                 } else {
-                    val normX = ((upX - key.rect.left) / key.rect.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
-                    val normY = ((upY - key.rect.top) / key.rect.height().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    val normX = ((landingX - key.rect.left) / key.rect.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    val normY = ((landingY - key.rect.top) / key.rect.height().coerceAtLeast(1f)).coerceIn(0f, 1f)
                     listener?.onZh14LetterKey(kind.keyId, normX, normY)
                 }
             }
@@ -1202,24 +1567,34 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
             is KeyKind.Panel -> listener?.onOpenSubPanel(kind.panelId)
 
-            is KeyKind.Enter -> listener?.onEnterOrResetKey()
+            is KeyKind.Enter -> {
+                if (upSym != null) {
+                    listener?.onEnterSwipeUpSend()
+                } else {
+                    listener?.onEnterOrResetKey()
+                }
+            }
         }
     }
 
     private fun findNearestKey(x: Float, y: Float): DrawnKey? {
         keys.firstOrNull { it.rect.contains(x, y) }?.let { return it }
+        val maxSlop = 12f * density
+        val maxDistSq = maxSlop * maxSlop
         var best: DrawnKey? = null
         var bestDist = Float.MAX_VALUE
         for (k in keys) {
-            val dx = (x - k.rect.centerX())
-            val dy = (y - k.rect.centerY())
+            val cx = x.coerceIn(k.rect.left, k.rect.right)
+            val cy = y.coerceIn(k.rect.top, k.rect.bottom)
+            val dx = x - cx
+            val dy = y - cy
             val d = dx * dx + dy * dy
             if (d < bestDist) {
                 bestDist = d
                 best = k
             }
         }
-        return best
+        return if (bestDist <= maxDistSq) best else null
     }
 
     private fun cancelSpaceTimer() {
@@ -1238,6 +1613,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
             override fun run() {
                 if (activeKey?.kind !is KeyKind.Backspace) return
                 if (!backspaceGesture.onRepeatTick()) return
+                onKeyTouchFeedback?.invoke(com.typeneo.ime.panels.KeyFeedbackKind.LETTER)
                 val elapsed = android.os.SystemClock.uptimeMillis() - backspaceDownTsMs
                 val nextDelay = if (elapsed > 1500L) 45L else 65L
                 mainHandler.postDelayed(this, nextDelay)
@@ -1261,15 +1637,75 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
     companion object {
         const val TOP_BAR_HEIGHT_DP: Int = 42
+        const val LANDSCAPE_TOP_BAR_HEIGHT_DP: Int = 32
         const val HAIRLINE_HEIGHT_DP: Int = 1
         const val BOTTOM_PADDING_DP: Int = 6
+        const val LANDSCAPE_BOTTOM_PADDING_DP: Int = 2
         const val SYL_RAIL_WIDTH_DP: Float = 52f
         const val SpaceGestureController_LONG_PRESS_MS: Long = 200L
 
-        fun keyAreaHeightDp(tier: KeyboardHeightTier): Int =
-            (tier.totalHeightDp - TOP_BAR_HEIGHT_DP - HAIRLINE_HEIGHT_DP - BOTTOM_PADDING_DP).coerceAtLeast(160)
+        fun effectiveTotalHeightDp(
+            tier: KeyboardHeightTier,
+            isLandscape: Boolean,
+            screenHeightDp: Int,
+        ): Int {
+            if (!isLandscape || screenHeightDp <= 0) return tier.totalHeightDp
+            return minOf(tier.totalHeightDp, (screenHeightDp * 0.40f).toInt()).coerceAtLeast(120)
+        }
 
-        fun keyAreaHeightPx(tier: KeyboardHeightTier, density: Float): Int =
-            (keyAreaHeightDp(tier) * density).roundToInt()
+        fun keyAreaHeightDp(
+            tier: KeyboardHeightTier,
+            isLandscape: Boolean = false,
+            screenHeightDp: Int = 0,
+        ): Int {
+            if (!isLandscape || screenHeightDp <= 0) {
+                return (tier.totalHeightDp - TOP_BAR_HEIGHT_DP - HAIRLINE_HEIGHT_DP - BOTTOM_PADDING_DP).coerceAtLeast(160)
+            }
+            return (
+                effectiveTotalHeightDp(tier, true, screenHeightDp) -
+                    LANDSCAPE_TOP_BAR_HEIGHT_DP -
+                    HAIRLINE_HEIGHT_DP -
+                    LANDSCAPE_BOTTOM_PADDING_DP
+                ).coerceAtLeast(88)
+        }
+
+        fun keyAreaHeightPx(
+            tier: KeyboardHeightTier,
+            density: Float,
+            isLandscape: Boolean = false,
+            screenHeightDp: Int = 0,
+        ): Int = (keyAreaHeightDp(tier, isLandscape, screenHeightDp) * density).roundToInt()
+
+        /**
+         * Canonical Xiaohe Shuangpin key hints derived verbatim from `contracts/xiaohe_syllable_table.json`.
+         */
+        val XIAOHE_LETTER_HINTS: Map<String, String> = mapOf(
+            "q" to "iu",
+            "w" to "ei",
+            "e" to "e",
+            "r" to "uan",
+            "t" to "ue",
+            "y" to "un",
+            "u" to "sh·u",
+            "i" to "ch·i",
+            "o" to "uo",
+            "p" to "ie",
+            "a" to "a",
+            "s" to "ong",
+            "d" to "ai",
+            "f" to "en",
+            "g" to "eng",
+            "h" to "ang",
+            "j" to "an",
+            "k" to "ing",
+            "l" to "iang",
+            "z" to "ou",
+            "x" to "ia/ua",
+            "c" to "ao",
+            "v" to "zh·ü",
+            "b" to "in",
+            "n" to "iao",
+            "m" to "ian",
+        )
     }
 }

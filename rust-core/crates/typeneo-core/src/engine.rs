@@ -1,5 +1,10 @@
 //! C-1 domain types and Wave 0 golden-fixture skeleton engine for `TypeNeoCore`.
 
+use crate::association::{
+    blend_neural_association_score, extract_hanzi_context_tail, finalize_association_items,
+    recall_association_pool, richer_neural_context, select_neural_pool, AssociationIndex,
+    MAX_CONTEXT_TAIL_CHARS, MAX_NEURAL_POOL,
+};
 use crate::backup_crypto::{
     atomic_write_file, open_tnbak, restore_mode_label, seal_tnbak, staging_file_path, KdfParams,
     StagedRestoreFile,
@@ -9,7 +14,10 @@ use crate::binary_format::{
     TngmNgramRecord, TngmQuantMode, TngmUnigram, FORMAT_VERSION_V1, MAGIC_TNGM1,
     TNGM1_HEADER_SIZE,
 };
-use crate::decoder::{apply_rerank_scores, decode_beam, ScoreBreakdown, ScoringWeights};
+use crate::decoder::{
+    apply_rerank_scores, decode_beam_with_fuzzy, PersonalLookup, ScoreBreakdown, ScoringWeights,
+};
+use crate::fuzzy_pinyin::{expand_fuzzy_syllables, FuzzyConfigCache, FUZZY_PENALTY_LN};
 use crate::dict_importer::{import_dict_to_tnshd, ImportCancellationToken, ImportLimits};
 use crate::neural_rerank::{run_rerank_job, RerankBackend, RerankRequest, RerankScheduler};
 use crate::overlay_trie::{CoreDict, OverlayShard, OverlayTrie};
@@ -17,12 +25,12 @@ use crate::persistence::{
     load_shards_registry, load_touch_calib, load_user_dict, read_active_restore_pointer,
     save_shards_registry, save_touch_calib, save_user_dict, CORE_SHARD_ID,
 };
-use crate::personal_stats::RollbackQueue;
+use crate::personal_stats::{PendingCompound, RollbackQueue};
 use crate::tngm_lm::TngmLm;
 use crate::touch_model::{StagedTouchSample, TouchModel, TouchSceneKey};
 use crate::user_dict::UserDict;
 use crate::xiaohe_table::{
-    display_pinyin, enumerate_valid_syllables_for_key_pair, xiaohe_table_sha256, LayoutId,
+    display_pinyin, enumerate_syllable_candidates_for_key_pair, xiaohe_table_sha256, LayoutId,
     XiaoheTable,
 };
 use serde::Deserialize;
@@ -634,8 +642,10 @@ struct CoreState {
     learning: UserDict,
     overlay: OverlayTrie,
     lm: TngmLm,
+    association_index: Option<AssociationIndex>,
     scoring_weights: ScoringWeights,
     touch_model: TouchModel,
+    fuzzy_cache: FuzzyConfigCache,
     import_cancels: HashMap<String, ImportCancellationToken>,
     staged_restores: HashMap<String, (u64, PathBuf)>,
     next_gen: u64,
@@ -708,6 +718,31 @@ impl ExportSnapshotHandle {
 struct AsyncRerankQueue {
     pending_targets: HashMap<InputTarget, Weak<Mutex<SessionInner>>>,
     shutdown: bool,
+}
+
+fn display_path_for_items(
+    items: &[CandidateItem],
+    default_id: Option<u64>,
+    fallback: &[String],
+    max_slots: usize,
+) -> Vec<String> {
+    if max_slots == 0 {
+        return Vec::new();
+    }
+    let picked = default_id
+        .and_then(|id| items.iter().find(|c| c.candidate_id == id))
+        .or_else(|| items.iter().find(|c| c.is_full_coverage && !c.is_en_whitelist))
+        .or_else(|| items.iter().find(|c| !c.is_en_whitelist));
+    if let Some(cand) = picked {
+        if !cand.syllable_path.is_empty() && cand.syllable_path.len() <= max_slots {
+            return cand
+                .syllable_path
+                .iter()
+                .map(|s| display_pinyin(s).unwrap_or(s.as_str()).to_string())
+                .collect();
+        }
+    }
+    fallback.iter().take(max_slots).cloned().collect()
 }
 
 struct AsyncRerankDispatcher {
@@ -788,10 +823,17 @@ impl AsyncRerankDispatcher {
                         } else {
                             let next_bid = s.next_batch_id;
                             s.next_batch_id += 1;
+                            let active_display_path = display_path_for_items(
+                                &items,
+                                outcome.default_candidate_id,
+                                &outcome.first_pass_batch.active_display_path,
+                                s.keys.len() / 2,
+                            );
                             let reranked = CandidateBatch {
                                 batch_id: next_bid,
                                 is_reranked: true,
                                 default_candidate_id: outcome.default_candidate_id,
+                                active_display_path,
                                 items,
                                 ..outcome.first_pass_batch
                             };
@@ -1067,14 +1109,17 @@ impl TypeNeoCore {
             }
         }
 
+        let fuzzy_cache = FuzzyConfigCache::new(&data_dir);
         let state = Arc::new(Mutex::new(CoreState {
             data_dir,
             shards,
             learning,
             overlay,
             lm,
+            association_index: None,
             scoring_weights,
             touch_model,
+            fuzzy_cache,
             import_cancels: HashMap::new(),
             staged_restores: HashMap::new(),
             next_gen,
@@ -1297,7 +1342,7 @@ impl TypeNeoCore {
             let tok = st
                 .import_cancels
                 .entry(import_id.clone())
-                .or_insert_with(ImportCancellationToken::new)
+                .or_default()
                 .clone();
             if tok.is_cancelled() {
                 st.import_cancels.remove(&import_id);
@@ -1332,7 +1377,7 @@ impl TypeNeoCore {
         let tok = st
             .import_cancels
             .entry(import_id)
-            .or_insert_with(ImportCancellationToken::new);
+            .or_default();
         tok.cancel();
     }
 
@@ -1623,6 +1668,101 @@ impl Drop for TypeNeoCore {
 
 // ==================== EngineSession ====================
 
+const COMPOUND_BURST_MAX_GAP_MS: u64 = 8_000;
+const COMPOUND_GLUE_CHARS: &[char] = &[
+    '我', '你', '他', '她', '它', '的', '了', '吗', '呢', '吧',
+    '啊', '哦', '呀', '嘛', '着', '过', '在', '是', '不', '没',
+    '把', '被', '给', '让', '就', '都', '也', '还', '很', '太',
+];
+
+fn is_cjk_hanzi(ch: char) -> bool {
+    matches!(ch, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
+}
+
+fn is_pure_hanzi_with_valid_code(text: &str, code: &str) -> bool {
+    if text.is_empty() || !text.chars().all(is_cjk_hanzi) {
+        return false;
+    }
+    let char_len = text.chars().count();
+    code.len() == char_len * 2 && code.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+fn contains_compound_glue_char(text: &str) -> bool {
+    text.chars().any(|ch| COMPOUND_GLUE_CHARS.contains(&ch))
+}
+
+#[derive(Debug, Clone)]
+struct ChainPiece {
+    commit_id: u64,
+    text: String,
+    code: String,
+    char_len: usize,
+    source_flags: u32,
+    allowed_flows: u32,
+    written_range: Option<Utf16Range>,
+    committed_ts_ms: u64,
+}
+
+fn synthesize_compound_masks(pieces: &[ChainPiece]) -> (u32, u32) {
+    if pieces.is_empty() {
+        return (SOURCE_USER, FLOW_LOCAL_DECODE);
+    }
+    let mut sf = SOURCE_USER;
+    let mut af = FLOW_ALL;
+    for p in pieces {
+        // Strip SOURCE_CORE and SOURCE_EXT so synthesized phrases remain strictly SOURCE_USER
+        // while preserving privacy-sensitive source flags and intersecting allowed_flows.
+        sf |= p.source_flags & (SOURCE_CONTACTS | SOURCE_APPS);
+        af &= p.allowed_flows;
+    }
+    if sf & SOURCE_CONTACTS != 0 {
+        af &= FLOW_LOCAL_DECODE;
+    }
+    (sf, af)
+}
+
+struct SessionPersonalLookup<'a> {
+    base: &'a UserDict,
+    volatile: &'a [(String, String, u32, u32)], // (text, code, source_flags, allowed_flows)
+}
+
+impl<'a> PersonalLookup for SessionPersonalLookup<'a> {
+    fn unigram_freq(&self, word: &str) -> f64 {
+        let base_f = self.base.unigram_freq(word);
+        if base_f > 0.0 {
+            return base_f;
+        }
+        if self.volatile.iter().any(|(w, _, _, _)| w == word) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    fn bigram_freq(&self, prev: &str, curr: &str) -> f64 {
+        self.base.bigram_freq(prev, curr)
+    }
+
+    fn penalty_count(&self, word: &str) -> f64 {
+        self.base.penalty_count(word)
+    }
+
+    fn user_words_for_code(&self, code: &str) -> Vec<(String, f32, u32, u32)> {
+        let mut out = self.base.user_words_for_code(code);
+        for (text, c, sf, af) in self.volatile {
+            if c == code && !out.iter().any(|(existing, _, _, _)| existing == text) {
+                out.push((text.clone(), 0.0, *sf, *af));
+            }
+        }
+        out
+    }
+
+    fn has_user_prefix(&self, prefix: &str) -> bool {
+        self.base.has_user_prefix(prefix)
+            || self.volatile.iter().any(|(_, c, _, _)| c.starts_with(prefix))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SnapshotState {
     keys: Vec<KeyInput>,
@@ -1639,6 +1779,7 @@ struct SessionInner {
     locked_syllables: BTreeMap<u32, String>,
     pinned_chars: BTreeMap<u32, String>,
     prev_word: Option<String>,
+    last_context_before: Option<String>,
     input_rev: u64,
     next_batch_id: u64,
     next_snapshot_id: u64,
@@ -1647,6 +1788,8 @@ struct SessionInner {
     recent_breakdowns: HashMap<u64, HashMap<u64, ScoreBreakdown>>,
     snapshots: HashMap<u64, SnapshotState>,
     rollback: RollbackQueue,
+    active_partial_chain: Vec<ChainPiece>,
+    recent_single_char_burst: Vec<ChainPiece>,
 }
 
 impl SessionInner {
@@ -1660,6 +1803,7 @@ impl SessionInner {
             locked_syllables: BTreeMap::new(),
             pinned_chars: BTreeMap::new(),
             prev_word: None,
+            last_context_before: None,
             input_rev: 0,
             next_batch_id: 1,
             next_snapshot_id: 1,
@@ -1668,6 +1812,8 @@ impl SessionInner {
             recent_breakdowns: HashMap::new(),
             snapshots: HashMap::new(),
             rollback: RollbackQueue::new(),
+            active_partial_chain: Vec::new(),
+            recent_single_char_burst: Vec::new(),
         }
     }
 
@@ -1696,12 +1842,33 @@ impl SessionInner {
         }
     }
 
-    fn decode(&mut self, st: &CoreState) -> CandidateBatch {
+    fn update_last_context_before(&mut self, context_before: Option<&str>) {
+        if let Some(ctx) = context_before {
+            if !ctx.trim().is_empty() {
+                self.last_context_before = Some(ctx.to_string());
+            }
+        }
+    }
+
+    fn decode(&mut self, st: &mut CoreState) -> CandidateBatch {
         self.input_rev += 1;
         let batch_id = self.next_batch_id;
         self.next_batch_id += 1;
+        let fuzzy_cfg = st.fuzzy_cache.current();
+        let volatile_compounds = if self.config.allow_personal_rank
+            && self.config.allow_learn
+            && (self.config.readable_source_mask & SOURCE_USER) != 0
+        {
+            self.rollback.active_direct_compounds()
+        } else {
+            Vec::new()
+        };
+        let personal_view = SessionPersonalLookup {
+            base: &st.learning,
+            volatile: &volatile_compounds,
+        };
 
-        let out = decode_beam(
+        let out = decode_beam_with_fuzzy(
             &self.keys,
             &self.config,
             &self.locked_syllables,
@@ -1710,8 +1877,9 @@ impl SessionInner {
             &st.overlay,
             &st.lm,
             &st.touch_model,
-            &st.learning,
+            &personal_view,
             &st.scoring_weights,
+            &fuzzy_cfg,
         );
 
         let batch = CandidateBatch {
@@ -1776,11 +1944,20 @@ impl SessionInner {
             && st.rerank_scheduler.is_loaded()
             && !st.rerank_scheduler.is_paused_for_latency()
         {
+            let rerank_prev = if self.config.allow_personal_rank {
+                richer_neural_context(
+                    self.last_context_before.as_deref(),
+                    self.prev_word.as_deref(),
+                    8,
+                )
+            } else {
+                self.prev_word.clone()
+            };
             st.rerank_scheduler.submit(RerankRequest {
                 target: self.target,
                 session_id: self.session_id,
                 input_rev: batch.input_rev,
-                prev_word: self.prev_word.clone(),
+                prev_word: rerank_prev,
                 first_pass_batch: batch.clone(),
                 first_pass_breakdowns: self
                     .recent_breakdowns
@@ -1793,6 +1970,13 @@ impl SessionInner {
             }
         }
         None
+    }
+}
+
+fn monotonic_ts_ms_of(key: &KeyInput) -> u64 {
+    match key {
+        KeyInput::SoftKeyTouch { monotonic_ts_ms, .. }
+        | KeyInput::PhysicalKey { monotonic_ts_ms, .. } => *monotonic_ts_ms,
     }
 }
 
@@ -1828,11 +2012,18 @@ impl EngineSession {
             s.input_rev += 1;
             st.rerank_scheduler.cancel_target(s.target);
         }
+        if rank_tightened || mask_tightened {
+            s.last_context_before = None;
+        }
         if learn_tightened || mask_tightened || touch_tightened {
             s.rollback.cancel_unflushed_learning(
                 &mut st.touch_model,
                 learn_tightened || mask_tightened,
             );
+            if learn_tightened || mask_tightened {
+                s.active_partial_chain.clear();
+                s.recent_single_char_burst.clear();
+            }
         }
     }
 
@@ -1843,15 +2034,23 @@ impl EngineSession {
     pub fn push_key(
         &self,
         key: KeyInput,
-        _context_before: Option<String>,
+        context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
         let (batch, notify_target) = {
             let mut st = self.core_state.lock().unwrap();
             let mut s = self.inner.lock().unwrap();
+            if monotonic_ts_ms_of(&key) > 0 {
+                let ts = monotonic_ts_ms_of(&key);
+                if s.flush_matured_locked(&mut st.learning, ts, false) {
+                    st.personal_dirty = true;
+                    let _ = st.persist_personal_if_dirty();
+                }
+            }
+            s.update_last_context_before(context_before.as_deref());
             s.sync_prev_word(prev_word);
             s.keys.push(key);
-            let batch = s.decode(&st);
+            let batch = s.decode(&mut st);
             let notify_target = s.maybe_enqueue_rerank(&mut st, &batch);
             (batch, notify_target)
         };
@@ -1872,10 +2071,14 @@ impl EngineSession {
             let mut s = self.inner.lock().unwrap();
             s.sync_prev_word(prev_word);
             s.keys.pop();
+            if s.keys.is_empty() {
+                s.active_partial_chain.clear();
+                s.recent_single_char_burst.clear();
+            }
             let slots = (s.keys.len() / 2) as u32;
             s.locked_syllables.retain(|&slot, _| slot < slots);
             s.pinned_chars.retain(|&slot, _| slot < slots);
-            let batch = s.decode(&st);
+            let batch = s.decode(&mut st);
             let notify_target = s.maybe_enqueue_rerank(&mut st, &batch);
             (batch, notify_target)
         };
@@ -1888,14 +2091,204 @@ impl EngineSession {
 
     pub fn redecode(
         &self,
-        _context_before: Option<String>,
+        context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
+        let has_context = context_before
+            .as_deref()
+            .map(|c| !c.trim().is_empty())
+            .unwrap_or(false);
+
+        if has_context {
+            enum Stage1 {
+                NormalDecode(CandidateBatch, Option<InputTarget>),
+                AssociationEmpty(CandidateBatch),
+                AssociationReady {
+                    target: InputTarget,
+                    session_id: u64,
+                    expected_rev: u64,
+                    ctx_tail: String,
+                    candidates: Vec<crate::association::AssocCandidate>,
+                    neural: Option<(Arc<crate::neural_rerank::CharLmOnnxBackend>, f64)>,
+                },
+            }
+
+            let stage1 = {
+                let mut st = self.core_state.lock().unwrap();
+                let mut s = self.inner.lock().unwrap();
+                s.update_last_context_before(context_before.as_deref());
+                s.sync_prev_word(prev_word);
+
+                if !s.keys.is_empty() {
+                    let batch = s.decode(&mut st);
+                    let notify_target = s.maybe_enqueue_rerank(&mut st, &batch);
+                    Stage1::NormalDecode(batch, notify_target)
+                } else {
+                    let ctx_str = context_before.as_deref().unwrap_or("");
+                    let pool_opt =
+                        if extract_hanzi_context_tail(ctx_str, MAX_CONTEXT_TAIL_CHARS).is_some() {
+                            if st.association_index.is_none() {
+                                let built = AssociationIndex::build(&st.overlay, &st.lm);
+                                st.association_index = Some(built);
+                            }
+                            let idx = st.association_index.as_ref().unwrap();
+                            recall_association_pool(
+                                ctx_str,
+                                s.prev_word.as_deref(),
+                                &s.config,
+                                idx,
+                                &st.overlay,
+                                &st.lm,
+                                &st.learning,
+                                &st.scoring_weights,
+                            )
+                        } else {
+                            None
+                        };
+                    match pool_opt {
+                        None => Stage1::AssociationEmpty(CandidateBatch {
+                            target: s.target,
+                            session_id: s.session_id,
+                            input_rev: s.input_rev,
+                            batch_id: 0,
+                            is_reranked: false,
+                            default_candidate_id: None,
+                            items: Vec::new(),
+                            active_display_path: Vec::new(),
+                            has_odd_tail_key: false,
+                            odd_tail_display: None,
+                        }),
+                        Some(mut pool) => {
+                            let neural = if s.config.allow_neural_rerank {
+                                st.rerank_scheduler.char_lm_backend()
+                            } else {
+                                None
+                            };
+                            if neural.is_some() {
+                                pool.candidates =
+                                    select_neural_pool(pool.candidates, MAX_NEURAL_POOL);
+                            }
+                            Stage1::AssociationReady {
+                                target: s.target,
+                                session_id: s.session_id,
+                                expected_rev: s.input_rev,
+                                ctx_tail: pool.ctx_tail,
+                                candidates: pool.candidates,
+                                neural,
+                            }
+                        }
+                    }
+                }
+            };
+
+            return match stage1 {
+                Stage1::NormalDecode(batch, notify_target) => {
+                    if let Some(target) = notify_target {
+                        self.async_rerank
+                            .notify(target, Arc::downgrade(&self.inner));
+                    }
+                    Ok(batch)
+                }
+                Stage1::AssociationEmpty(empty) => Ok(empty),
+                Stage1::AssociationReady {
+                    target,
+                    session_id,
+                    expected_rev,
+                    ctx_tail,
+                    mut candidates,
+                    neural,
+                } => {
+                    // Stage 2 (UNLOCKED): neural context scoring with latency guard
+                    let mut used_neural = false;
+                    if let Some((char_lm, guard_ms)) = neural {
+                        if !candidates.is_empty() {
+                            let texts: Vec<&str> =
+                                candidates.iter().map(|c| c.text.as_str()).collect();
+                            let t0 = std::time::Instant::now();
+                            let score_res =
+                                char_lm.score_candidates_masked(&texts, Some(&ctx_tail));
+                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            if elapsed_ms <= guard_ms {
+                                if let Ok(scores) = score_res {
+                                    if scores.len() == candidates.len() {
+                                        for (cand, neural_ln) in
+                                            candidates.iter_mut().zip(scores)
+                                        {
+                                            if neural_ln.is_finite() {
+                                                cand.final_score = blend_neural_association_score(
+                                                    cand.base_score,
+                                                    neural_ln,
+                                                    cand.text.chars().count(),
+                                                );
+                                            }
+                                        }
+                                        used_neural = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Stage 3 (re-locked): stale-rev guard before mutating recent_batches
+                    let mut s = self.inner.lock().unwrap();
+                    if !s.keys.is_empty() || s.input_rev != expected_rev {
+                        return Ok(CandidateBatch {
+                            target,
+                            session_id,
+                            input_rev: expected_rev,
+                            batch_id: 0,
+                            is_reranked: false,
+                            default_candidate_id: None,
+                            items: Vec::new(),
+                            active_display_path: Vec::new(),
+                            has_odd_tail_key: false,
+                            odd_tail_display: None,
+                        });
+                    }
+                    let items = finalize_association_items(&candidates);
+                    if items.is_empty() {
+                        return Ok(CandidateBatch {
+                            target,
+                            session_id,
+                            input_rev: expected_rev,
+                            batch_id: 0,
+                            is_reranked: false,
+                            default_candidate_id: None,
+                            items: Vec::new(),
+                            active_display_path: Vec::new(),
+                            has_odd_tail_key: false,
+                            odd_tail_display: None,
+                        });
+                    }
+                    let batch_id = s.next_batch_id;
+                    s.next_batch_id += 1;
+                    let batch = CandidateBatch {
+                        target,
+                        session_id,
+                        input_rev: expected_rev,
+                        batch_id,
+                        is_reranked: used_neural,
+                        default_candidate_id: None,
+                        items,
+                        active_display_path: Vec::new(),
+                        has_odd_tail_key: false,
+                        odd_tail_display: None,
+                    };
+                    s.recent_batches.push(batch.clone());
+                    while s.recent_batches.len() > 2 {
+                        let evicted = s.recent_batches.remove(0);
+                        s.recent_breakdowns.remove(&evicted.batch_id);
+                    }
+                    Ok(batch)
+                }
+            };
+        }
+
         let (batch, notify_target) = {
             let mut st = self.core_state.lock().unwrap();
             let mut s = self.inner.lock().unwrap();
             s.sync_prev_word(prev_word);
-            let batch = s.decode(&st);
+            let batch = s.decode(&mut st);
             let notify_target = s.maybe_enqueue_rerank(&mut st, &batch);
             (batch, notify_target)
         };
@@ -1958,10 +2351,17 @@ impl EngineSession {
             .map(|c| c.candidate_id);
         let batch_id = s.next_batch_id;
         s.next_batch_id += 1;
+        let active_display_path = display_path_for_items(
+            &items,
+            default_candidate_id,
+            &latest.active_display_path,
+            s.keys.len() / 2,
+        );
         let reranked = CandidateBatch {
             batch_id,
             is_reranked: true,
             default_candidate_id,
+            active_display_path,
             items,
             ..latest
         };
@@ -1994,6 +2394,8 @@ impl EngineSession {
         s.pinned_chars.clear();
         s.recent_batches.clear();
         s.recent_breakdowns.clear();
+        s.active_partial_chain.clear();
+        s.recent_single_char_burst.clear();
         s.input_rev += 1;
         id
     }
@@ -2004,7 +2406,7 @@ impl EngineSession {
         _context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
-        let st = self.core_state.lock().unwrap();
+        let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
         let snap = s
             .snapshots
@@ -2014,11 +2416,12 @@ impl EngineSession {
         s.keys = snap.keys;
         s.locked_syllables = snap.locked_syllables;
         s.pinned_chars = snap.pinned_chars;
-        Ok(s.decode(&st))
+        Ok(s.decode(&mut st))
     }
 
     pub fn enumerate_valid_syllables(&self, slot: u32) -> Result<Vec<SyllableOption>, ImeCoreError> {
-        let st = self.core_state.lock().unwrap();
+        let mut st = self.core_state.lock().unwrap();
+        let fuzzy_cfg = st.fuzzy_cache.current();
         let s = self.inner.lock().unwrap();
         let start = (slot as usize) * 2;
         if start + 1 >= s.keys.len() {
@@ -2030,18 +2433,28 @@ impl EngineSession {
         let k2 = s.key_label(k2_input);
         let scene = s.touch_scene();
         let locked = s.locked_syllables.get(&slot).cloned();
-        let codes = enumerate_valid_syllables_for_key_pair(s.config.layout_id, &k1, &k2);
-        Ok(codes
+        let raw_cands = enumerate_syllable_candidates_for_key_pair(s.config.layout_id, &k1, &k2);
+        let mut best: BTreeMap<String, f64> = BTreeMap::new();
+        for (code, raw_c1, raw_c2) in raw_cands {
+            let lp = st.touch_model.touch_log_prob_f64(scene, k1_input, raw_c1)
+                + st.touch_model.touch_log_prob_f64(scene, k2_input, raw_c2);
+            let e = best.entry(code.clone()).or_insert(f64::NEG_INFINITY);
+            if lp > *e {
+                *e = lp;
+            }
+            if fuzzy_cfg.enabled {
+                for alt in expand_fuzzy_syllables(&code, &fuzzy_cfg) {
+                    let f_lp = lp + FUZZY_PENALTY_LN;
+                    let ae = best.entry(alt).or_insert(f64::NEG_INFINITY);
+                    if f_lp > *ae {
+                        *ae = f_lp;
+                    }
+                }
+            }
+        }
+        let mut out: Vec<SyllableOption> = best
             .into_iter()
-            .map(|code| {
-                let mut lp = 0.0f64;
-                let mut chars = code.chars();
-                if let Some(c1) = chars.next() {
-                    lp += st.touch_model.touch_log_prob_f64(scene, k1_input, c1);
-                }
-                if let Some(c2) = chars.next() {
-                    lp += st.touch_model.touch_log_prob_f64(scene, k2_input, c2);
-                }
+            .map(|(code, lp)| {
                 let disp = display_pinyin(&code).unwrap_or(&code).to_string();
                 let is_locked = locked.as_deref() == Some(code.as_str());
                 SyllableOption {
@@ -2051,7 +2464,9 @@ impl EngineSession {
                     is_locked,
                 }
             })
-            .collect())
+            .collect();
+        out.sort_by(|a, b| b.touch_log_prob.total_cmp(&a.touch_log_prob));
+        Ok(out)
     }
 
     pub fn lock_syllable(
@@ -2065,7 +2480,8 @@ impl EngineSession {
         if !XiaoheTable::global().is_valid_syllable(&lower) {
             return Err(ImeCoreError::InvalidSyllableCode);
         }
-        let st = self.core_state.lock().unwrap();
+        let mut st = self.core_state.lock().unwrap();
+        let fuzzy_cfg = st.fuzzy_cache.current();
         let mut s = self.inner.lock().unwrap();
         let start = (slot as usize) * 2;
         if start + 1 >= s.keys.len() {
@@ -2073,8 +2489,24 @@ impl EngineSession {
         }
         let k1 = s.key_label(&s.keys[start]);
         let k2 = s.key_label(&s.keys[start + 1]);
-        let valid_for_pair =
-            enumerate_valid_syllables_for_key_pair(s.config.layout_id, &k1, &k2);
+        let mut valid_for_pair: Vec<String> = enumerate_syllable_candidates_for_key_pair(
+            s.config.layout_id,
+            &k1,
+            &k2,
+        )
+        .into_iter()
+        .map(|(c, _, _)| c)
+        .collect();
+        if fuzzy_cfg.enabled {
+            let base = valid_for_pair.clone();
+            for c in base {
+                for alt in expand_fuzzy_syllables(&c, &fuzzy_cfg) {
+                    if !valid_for_pair.contains(&alt) {
+                        valid_for_pair.push(alt);
+                    }
+                }
+            }
+        }
         if !valid_for_pair.contains(&lower) {
             return Err(ImeCoreError::InvalidSyllableCode);
         }
@@ -2102,14 +2534,40 @@ impl EngineSession {
                 s.pinned_chars.remove(&slot);
             }
         }
-        // Auto-lock all preceding unlocked slots so locking a mid-sentence syllable
-        // freezes the prefix reading plan (e.g. locking slot 1 of "悬浮窗" locks slot 0 "xuan").
-        if slot > 0 {
-            let active_path: Option<Vec<String>> = s.recent_batches.last().and_then(|b| {
-                let def = b.default_candidate_id.and_then(|id| b.items.iter().find(|c| c.candidate_id == id));
-                def.or_else(|| b.items.iter().find(|c| !c.is_en_whitelist))
-                    .map(|c| c.syllable_path.clone())
-            });
+        // Constrain `slot = lower` FIRST, then probe-decode jointly so all unlocked preceding
+        // slots freeze to the optimal prefix reading consistent with the user's explicit lock.
+        s.locked_syllables.insert(slot, lower);
+        if slot > 0 && (0..slot).any(|ps| !s.locked_syllables.contains_key(&ps)) {
+            let volatile_compounds = if s.config.allow_personal_rank
+                && s.config.allow_learn
+                && (s.config.readable_source_mask & SOURCE_USER) != 0
+            {
+                s.rollback.active_direct_compounds()
+            } else {
+                Vec::new()
+            };
+            let personal_view = SessionPersonalLookup {
+                base: &st.learning,
+                volatile: &volatile_compounds,
+            };
+            let probe = decode_beam_with_fuzzy(
+                &s.keys,
+                &s.config,
+                &s.locked_syllables,
+                &s.pinned_chars,
+                s.prev_word.as_deref(),
+                &st.overlay,
+                &st.lm,
+                &st.touch_model,
+                &personal_view,
+                &st.scoring_weights,
+                &fuzzy_cfg,
+            );
+            let probe_path: Option<Vec<String>> = probe
+                .default_candidate_id
+                .and_then(|id| probe.items.iter().find(|c| c.candidate_id == id))
+                .or_else(|| probe.items.iter().find(|c| !c.is_en_whitelist))
+                .map(|c| c.syllable_path.clone());
             let scene = crate::touch_model::TouchSceneKey {
                 layout_id: s.config.layout_id,
                 hand_mode: s.config.hand_mode,
@@ -2122,32 +2580,48 @@ impl EngineSession {
                 let p_start = (prev_slot as usize) * 2;
                 let pk1 = &s.keys[p_start];
                 let pk2 = &s.keys[p_start + 1];
-                let valid_prev = enumerate_valid_syllables_for_key_pair(
+                let raw_cands = enumerate_syllable_candidates_for_key_pair(
                     s.config.layout_id,
                     &s.key_label(pk1),
                     &s.key_label(pk2),
                 );
-                let chosen = active_path
+                let mut best_prev_lp: BTreeMap<String, f64> = BTreeMap::new();
+                for (c_code, raw_c1, raw_c2) in raw_cands {
+                    let lp = st.touch_model.touch_log_prob_f64(scene, pk1, raw_c1)
+                        + st.touch_model.touch_log_prob_f64(scene, pk2, raw_c2);
+                    let entry = best_prev_lp
+                        .entry(c_code.clone())
+                        .or_insert(f64::NEG_INFINITY);
+                    if lp > *entry {
+                        *entry = lp;
+                    }
+                    if fuzzy_cfg.enabled {
+                        for alt in expand_fuzzy_syllables(&c_code, &fuzzy_cfg) {
+                            let f_lp = lp + FUZZY_PENALTY_LN;
+                            let ae = best_prev_lp.entry(alt).or_insert(f64::NEG_INFINITY);
+                            if f_lp > *ae {
+                                *ae = f_lp;
+                            }
+                        }
+                    }
+                }
+                let chosen = probe_path
                     .as_ref()
                     .and_then(|p| p.get(prev_slot as usize))
                     .map(|c| c.to_ascii_lowercase())
-                    .filter(|c| valid_prev.contains(c))
+                    .filter(|c| best_prev_lp.contains_key(c))
                     .or_else(|| {
-                        valid_prev.into_iter().max_by(|a, b| {
-                            let pa = st.touch_model.touch_log_prob_f64(scene, pk1, a.as_bytes()[0] as char)
-                                + st.touch_model.touch_log_prob_f64(scene, pk2, a.as_bytes()[1] as char);
-                            let pb = st.touch_model.touch_log_prob_f64(scene, pk1, b.as_bytes()[0] as char)
-                                + st.touch_model.touch_log_prob_f64(scene, pk2, b.as_bytes()[1] as char);
-                            pa.total_cmp(&pb)
-                        })
+                        best_prev_lp
+                            .into_iter()
+                            .max_by(|a, b| a.1.total_cmp(&b.1))
+                            .map(|(code_k, _)| code_k)
                     });
                 if let Some(code_to_lock) = chosen {
                     s.locked_syllables.insert(prev_slot, code_to_lock);
                 }
             }
         }
-        s.locked_syllables.insert(slot, lower);
-        Ok(s.decode(&st))
+        Ok(s.decode(&mut st))
     }
 
     pub fn pin_char(
@@ -2160,14 +2634,14 @@ impl EngineSession {
         if ch.chars().count() != 1 {
             return Err(ImeCoreError::InvalidSlot);
         }
-        let st = self.core_state.lock().unwrap();
+        let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
         if (slot as usize) * 2 + 1 >= s.keys.len() {
             return Err(ImeCoreError::InvalidSlot);
         }
         s.sync_prev_word(prev_word);
         s.pinned_chars.insert(slot, ch);
-        Ok(s.decode(&st))
+        Ok(s.decode(&mut st))
     }
 
     pub fn clear_temp_filter(
@@ -2175,12 +2649,12 @@ impl EngineSession {
         _context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
-        let st = self.core_state.lock().unwrap();
+        let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
         s.sync_prev_word(prev_word);
         s.locked_syllables.clear();
         s.pinned_chars.clear();
-        Ok(s.decode(&st))
+        Ok(s.decode(&mut st))
     }
 
     pub fn unlock_slot(
@@ -2189,12 +2663,12 @@ impl EngineSession {
         _context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
-        let st = self.core_state.lock().unwrap();
+        let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
         s.sync_prev_word(prev_word);
-        s.locked_syllables.remove(&slot);
-        s.pinned_chars.remove(&slot);
-        Ok(s.decode(&st))
+        s.locked_syllables.retain(|&k, _| k < slot);
+        s.pinned_chars.retain(|&k, _| k < slot);
+        Ok(s.decode(&mut st))
     }
 
     pub fn unlock_all(
@@ -2281,7 +2755,39 @@ impl EngineSession {
             }
         }
         let consumed = (rec.candidate.consumed_keys.end - rec.candidate.consumed_keys.start) as usize;
+        let remaining_keys_after = keys_snapshot.len().saturating_sub(consumed);
         let committed_text = rec.candidate.text.clone();
+        let current_piece_opt = if result == WriteResult::Committed
+            && !rec.segments.is_empty()
+            && rec
+                .segments
+                .iter()
+                .all(|cs| is_pure_hanzi_with_valid_code(&cs.seg.text, &cs.seg.code))
+        {
+            let mut text = String::new();
+            let mut code = String::new();
+            let mut sf = 0u32;
+            let mut af = FLOW_ALL;
+            for cs in &rec.segments {
+                text.push_str(&cs.seg.text);
+                code.push_str(&cs.seg.code);
+                sf |= cs.seg.source_flags;
+                af &= cs.seg.allowed_flows;
+            }
+            let char_len = text.chars().count();
+            Some(ChainPiece {
+                commit_id,
+                text,
+                code,
+                char_len,
+                source_flags: sf,
+                allowed_flows: af,
+                written_range,
+                committed_ts_ms: monotonic_ts_ms,
+            })
+        } else {
+            None
+        };
         let staged_samples = if result == WriteResult::Committed && allow_touch_stage {
             let mut samples = Vec::new();
             for cs in &rec.segments {
@@ -2315,12 +2821,149 @@ impl EngineSession {
                 st.touch_model
                     .stage_commit_touches(commit_id, scene, monotonic_ts_ms, staged_samples);
             }
+            let prev_before = s.prev_word.clone();
             s.rollback.push_committed(commit_id);
             s.prev_word = Some(committed_text);
             s.shift_constraints_after_consume(consumed);
             s.recent_batches.clear();
             s.recent_breakdowns.clear();
             s.input_rev += 1;
+            if s.config.allow_learn {
+                if remaining_keys_after > 0 {
+                    // Partial commit within an active composing sequence.
+                    s.recent_single_char_burst.clear();
+                    if let Some(piece) = current_piece_opt {
+                        s.active_partial_chain.push(piece);
+                    } else {
+                        s.active_partial_chain.clear();
+                    }
+                } else if !s.active_partial_chain.is_empty() {
+                    // Composing buffer emptied at the end of a partial-commit chain.
+                    let mut chain = std::mem::take(&mut s.active_partial_chain);
+                    s.recent_single_char_burst.clear();
+                    if let Some(piece) = current_piece_opt {
+                        chain.push(piece);
+                        let total_chars: usize = chain.iter().map(|p| p.char_len).sum();
+                        let has_single_char = chain.iter().any(|p| p.char_len == 1);
+                        if chain.len() >= 2
+                            && (2..=5).contains(&total_chars)
+                            && has_single_char
+                        {
+                            let full_text: String =
+                                chain.iter().map(|p| p.text.as_str()).collect();
+                            let full_code: String =
+                                chain.iter().map(|p| p.code.as_str()).collect();
+                            let already_in_core = st
+                                .overlay
+                                .core()
+                                .lookup_exact(&full_code)
+                                .iter()
+                                .any(|e| e.text == full_text);
+                            if !contains_compound_glue_char(&full_text)
+                                && full_code.len() == total_chars * 2
+                                && !already_in_core
+                            {
+                                let (sf, af) = synthesize_compound_masks(&chain);
+                                let last_cid = chain.last().unwrap().commit_id;
+                                let cids = chain.iter().map(|p| p.commit_id).collect();
+                                s.rollback.record_pending_compound(PendingCompound {
+                                    text: full_text,
+                                    code: full_code,
+                                    constituent_commit_ids: cids,
+                                    last_commit_id: last_cid,
+                                    committed_ts_ms: monotonic_ts_ms,
+                                    source_flags: sf,
+                                    allowed_flows: af,
+                                    direct_promote: true,
+                                    cancelled: false,
+                                    flushed: false,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    // Standalone complete commit: never auto-learn multi-segment sentences;
+                    // only track contiguous single-char bursts (2..=4 non-glue chars, staging >= 2x).
+                    if let Some(piece) = current_piece_opt {
+                        if piece.char_len == 1 && !contains_compound_glue_char(&piece.text) {
+                            let is_contiguous = match s.recent_single_char_burst.last() {
+                                None => false,
+                                Some(prev) => {
+                                    let within_gap = monotonic_ts_ms
+                                        .saturating_sub(prev.committed_ts_ms)
+                                        <= COMPOUND_BURST_MAX_GAP_MS;
+                                    let adjacent = match (prev.written_range, piece.written_range) {
+                                        (Some(pr), Some(cr)) => pr.end == cr.start,
+                                        _ => prev_before.as_deref() == Some(prev.text.as_str()),
+                                    };
+                                    within_gap && adjacent
+                                }
+                            };
+                            if !is_contiguous {
+                                s.recent_single_char_burst.clear();
+                            }
+                            s.recent_single_char_burst.push(piece);
+                            while s.recent_single_char_burst.len() > 4 {
+                                s.recent_single_char_burst.remove(0);
+                            }
+                            let burst_len = s.recent_single_char_burst.len();
+                            for k in 2..=burst_len {
+                                let slice = &s.recent_single_char_burst[burst_len - k..];
+                                let full_text: String =
+                                    slice.iter().map(|p| p.text.as_str()).collect();
+                                let full_code: String =
+                                    slice.iter().map(|p| p.code.as_str()).collect();
+                                let already_in_core = st
+                                    .overlay
+                                    .core()
+                                    .lookup_exact(&full_code)
+                                    .iter()
+                                    .any(|e| e.text == full_text);
+                                if full_code.len() == k * 2 && !already_in_core {
+                                    let (sf, af) = synthesize_compound_masks(slice);
+                                    let last_cid = slice.last().unwrap().commit_id;
+                                    let cids = slice.iter().map(|p| p.commit_id).collect();
+                                    s.rollback.record_pending_compound(PendingCompound {
+                                        text: full_text,
+                                        code: full_code,
+                                        constituent_commit_ids: cids,
+                                        last_commit_id: last_cid,
+                                        committed_ts_ms: monotonic_ts_ms,
+                                        source_flags: sf,
+                                        allowed_flows: af,
+                                        direct_promote: false,
+                                        cancelled: false,
+                                        flushed: false,
+                                    });
+                                }
+                            }
+                        } else {
+                            s.recent_single_char_burst.clear();
+                        }
+                    } else {
+                        s.recent_single_char_burst.clear();
+                    }
+                }
+            } else {
+                s.active_partial_chain.clear();
+                s.recent_single_char_burst.clear();
+            }
+            // Automatically promote any matured (>=3s) prior commits into UserDict so repeated
+            // words dynamically climb to the top during active typing without waiting for end_session.
+            if s.config.allow_learn && monotonic_ts_ms > 0 {
+                let wrote_personal = s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
+                if wrote_personal {
+                    st.personal_dirty = true;
+                    let _ = st.persist_personal_if_dirty();
+                }
+                if allow_touch_stage {
+                    let folded = st.touch_model.flush_matured(monotonic_ts_ms, true);
+                    if folded > 0 {
+                        st.touch_dirty = true;
+                        let _ = st.persist_touch_if_dirty();
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2376,6 +3019,8 @@ impl EngineSession {
         if let Some(pw) = restored_prev {
             s.prev_word = pw;
         }
+        s.active_partial_chain.clear();
+        s.recent_single_char_burst.clear();
         outcome
     }
 
@@ -2384,12 +3029,16 @@ impl EngineSession {
         let mut s = self.inner.lock().unwrap();
         s.rollback
             .on_external_edit_or_insert(affected_range, &mut st.touch_model);
+        s.active_partial_chain.clear();
+        s.recent_single_char_burst.clear();
     }
 
     pub fn abort_pending_rollbacks(&self) {
         let mut st = self.core_state.lock().unwrap();
         let mut s = self.inner.lock().unwrap();
         s.rollback.abort_all(&mut st.touch_model);
+        s.active_partial_chain.clear();
+        s.recent_single_char_burst.clear();
     }
 
     pub fn flush_matured_learning(&self, monotonic_ts_ms: u64) {
@@ -2442,6 +3091,8 @@ impl EngineSession {
         s.pinned_chars.clear();
         s.recent_batches.clear();
         s.recent_breakdowns.clear();
+        s.active_partial_chain.clear();
+        s.recent_single_char_burst.clear();
     }
 
     pub fn current_prev_word(&self) -> Option<String> {
@@ -3178,8 +3829,11 @@ mod tests {
         let core = make_core();
         let s = core.open_session(InputTarget::HostEditor, 1, SessionConfig::default()).unwrap();
 
-        let b_single = s.push_key(soft("DF", 0.5, 1), None, None).unwrap();
-        assert_eq!(b_single.default_candidate_id, None);
+        // Single key surfaces high-frequency quick characters and allows Space to commit items[0].
+        let b_single = s.push_key(soft("L", 0.5, 1), None, None).unwrap();
+        assert!(b_single.default_candidate_id.is_some());
+        assert_eq!(b_single.items[0].text, "了");
+        assert_eq!(b_single.items[0].consumed_keys, KeyRange { start: 0, end: 1 });
         assert!(b_single.has_odd_tail_key);
 
         // No valid Chinese word on QW QW
@@ -3187,6 +3841,37 @@ mod tests {
         s.push_key(soft("QW", 0.5, 2), None, None).unwrap();
         let b_none = s.push_key(soft("QW", 0.5, 3), None, None).unwrap();
         assert_eq!(b_none.default_candidate_id, None);
+    }
+
+    #[test]
+    fn contacts_shard_oov_ranks_top_and_auto_flushes_learning() {
+        let dir = unique_temp_dir("contacts_oov_rank");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("c.txt");
+        let dst = dir.join("c.tnshd1");
+        std::fs::write(&src, "张伟明\tvhwwmk\t10\n").unwrap();
+        let core = make_core();
+        core.import_dict(
+            "imp_c".into(),
+            src.to_string_lossy().into_owned(),
+            DictImportFormat::PlainTxt,
+            dst.to_string_lossy().into_owned(),
+            SOURCE_CONTACTS,
+            FLOW_LOCAL_DECODE,
+            None,
+        )
+        .unwrap();
+        let s = core.open_session(InputTarget::HostEditor, 1, SessionConfig::default()).unwrap();
+        for (i, ch) in "vhwwmk".chars().enumerate() {
+            s.push_key(phys(ch, 10_000 + i as u64), None, None).unwrap();
+        }
+        let b = s.redecode(None, None).unwrap();
+        assert!(
+            b.items.iter().take(2).any(|c| c.text == "张伟明"),
+            "Expected imported contact 张伟明 in top-2, got {:?}",
+            b.items.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3328,5 +4013,765 @@ mod tests {
         assert_eq!(reranked.items[8].score, rank9_score);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_compound_test_bundle(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let specials = vec![
+            TndatWordEntry { word_id: 0, text: "<unk>".into(), syllable_count: 0, base_log_prob_ln: -18.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 1, text: "<bos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 2, text: "<eos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+        ];
+        let raw_entries: &[(&str, &str, f32)] = &[
+            ("ui", "市", -9.26),
+            ("ui", "是", -6.50),
+            ("vg", "政", -9.38),
+            ("uu", "数", -8.93),
+            ("ju", "局", -9.69),
+            ("uivg", "市政", -10.85),
+            ("uuju", "数据", -9.20),
+            ("uuju", "书局", -10.50),
+            ("womktm", "我明天", -8.50),
+            ("qukdhv", "去开会", -8.60),
+            ("ta", "他", -7.00),
+            ("limk", "李明", -9.50),
+            ("taui", "他是", -8.20),
+            ("uv", "水", -9.00),
+            ("wu", "务", -9.30),
+            ("uvwuju", "水务局", -10.20),
+            ("ba", "把", -7.20),
+        ];
+        let lex_items: Vec<(String, TndatWordEntry)> = raw_entries
+            .iter()
+            .enumerate()
+            .map(|(idx, (code, text, lp))| {
+                (
+                    (*code).to_string(),
+                    TndatWordEntry {
+                        word_id: (idx + 3) as u32,
+                        text: (*text).to_string(),
+                        syllable_count: (code.len() / 2) as u8,
+                        base_log_prob_ln: *lp,
+                        source_flags: SOURCE_CORE,
+                        allowed_flows: FLOW_ALL,
+                    },
+                )
+            })
+            .collect();
+        let tndat = CoreDict::build_tndat_file(specials, lex_items.clone());
+        let tndat_bytes = tndat.encode();
+        let tndat_sha = sha256_hex(&tndat_bytes);
+        std::fs::write(dir.join("core.tndat1"), &tndat_bytes).unwrap();
+
+        let mut unigrams = vec![
+            TngmUnigram { prob_ln: -18.0, bow_ln: 0.0 },
+            TngmUnigram { prob_ln: 0.0, bow_ln: 0.0 },
+            TngmUnigram { prob_ln: 0.0, bow_ln: 0.0 },
+        ];
+        for (_, e) in &lex_items {
+            unigrams.push(TngmUnigram {
+                prob_ln: e.base_log_prob_ln,
+                bow_ln: 0.0,
+            });
+        }
+        let tngm = TngmFile {
+            common: CommonHeader {
+                magic: MAGIC_TNGM1.to_string(),
+                format_version: FORMAT_VERSION_V1,
+                header_size: TNGM1_HEADER_SIZE as u32,
+                flags: 0,
+                payload_size: 0,
+                xiaohe_table_sha256: xiaohe_table_sha256(),
+            },
+            order: 2,
+            quant_mode: TngmQuantMode::F32Ln,
+            vocab_size: unigrams.len() as u32,
+            unk_word_id: 0,
+            bos_word_id: 1,
+            eos_word_id: 2,
+            quant_params: vec![],
+            unigrams,
+            higher_orders: vec![vec![]],
+            higher_order_counts: vec![0],
+            higher_order_slot_counts: vec![0],
+        };
+        let tngm_bytes = tngm.encode().unwrap();
+        let tngm_sha = sha256_hex(&tngm_bytes);
+        std::fs::write(dir.join("lm.tngm1"), &tngm_bytes).unwrap();
+
+        let tnenw_bytes = TnenwFile::build(xiaohe_table_sha256(), vec![]).encode();
+        let tnenw_sha = sha256_hex(&tnenw_bytes);
+        std::fs::write(dir.join("en_whitelist.tnenw1"), &tnenw_bytes).unwrap();
+
+        let table_sha = {
+            let b = xiaohe_table_sha256();
+            let mut s = String::with_capacity(64);
+            for x in b {
+                use std::fmt::Write;
+                let _ = write!(&mut s, "{x:02x}");
+            }
+            s
+        };
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "binary_spec_version": 1,
+            "xiaohe_syllable_count": 410,
+            "endianness": "little",
+            "asset_release_id": "test_compound_v1",
+            "xiaohe_syllable_table_sha256": table_sha,
+            "core_dict": {
+                "magic": "TNDAT1",
+                "format_version": 1,
+                "file": "core.tndat1",
+                "sha256": tndat_sha,
+                "vocab_size": tngm.vocab_size,
+                "unk_word_id": 0
+            },
+            "ngram_lm": {
+                "magic": "TNGM1",
+                "format_version": 1,
+                "order": 2,
+                "file": "lm.tngm1",
+                "sha256": tngm_sha,
+                "quantization": "f32_ln"
+            },
+            "en_whitelist": {
+                "magic": "TNENW1",
+                "format_version": 1,
+                "file": "en_whitelist.tnenw1",
+                "sha256": tnenw_sha,
+                "entry_count": 0,
+                "layout_indexes": ["Standard14", "LowConflict14"]
+            },
+            "scoring_reference": {
+                "log_base": "ln",
+                "log10_to_ln_factor": crate::binary_format::LN_10,
+                "alpha_touch": 0.45,
+                "beta_ngram": 1.0,
+                "gamma_neural": 0.0,
+                "user_unigram_scale_a": 1.6,
+                "user_unigram_per_syl_cap_u_max": 1.8,
+                "user_long_word_bonus_ge3": 0.35,
+                "user_long_word_bonus_requires_learned": true,
+                "user_bigram_scale_b": 0.45,
+                "user_bigram_sentence_cap_b_max": 2.5,
+                "penalty_scale_c": 0.6,
+                "penalty_cap_p_max": 3.0,
+                "ext_bonus_sentence_cap": 2.0,
+                "unseen_bonus_value": 0.0
+            },
+            "precision_contract": {
+                "same_quantized_cross_end_max_abs_err": 1e-5,
+                "report_float_to_quant_loss_separately": true
+            }
+        });
+        let manifest_path = dir.join("asset_manifest.json");
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+        manifest_path
+    }
+
+    fn commit_text_with_range(
+        session: &EngineSession,
+        batch: &CandidateBatch,
+        text: &str,
+        start: u32,
+        ts: u64,
+    ) -> (u64, u32) {
+        let item = batch
+            .items
+            .iter()
+            .find(|c| c.text == text)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected candidate {text:?}, got {:?}",
+                    batch.items.iter().take(12).map(|c| &c.text).collect::<Vec<_>>()
+                )
+            });
+        let plan = session
+            .prepare_commit(batch.input_rev, batch.batch_id, item.candidate_id)
+            .unwrap();
+        let end = start + text.encode_utf16().count() as u32;
+        session
+            .finish_commit(
+                plan.commit_id,
+                WriteResult::Committed,
+                Some(Utf16Range { start, end }),
+                RangeConfidence::Verified,
+                ts,
+            )
+            .unwrap();
+        (plan.commit_id, end)
+    }
+
+    #[test]
+    fn auto_compound_uivguuju_volatile_persistent_and_soft_keys() {
+        let dir = unique_temp_dir("compound_uivguuju");
+        let manifest = write_compound_test_bundle(&dir);
+        let core = TypeNeoCore::new(
+            dir.to_string_lossy().into_owned(),
+            manifest.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+        let s = core
+            .open_session(InputTarget::HostEditor, 1, SessionConfig::default())
+            .unwrap();
+
+        for (i, ch) in "uivguuju".chars().enumerate() {
+            s.push_key(phys(ch, 100 + i as u64), None, None).unwrap();
+        }
+        let b0 = s.redecode(None, None).unwrap();
+        assert_eq!(b0.items[0].text, "市政数据");
+
+        let b1 = s.lock_syllable(0, "ui".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s, &b1, "市", 0, 200);
+        let b2 = s.lock_syllable(0, "vg".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s, &b2, "政", pos, 300);
+        let b3 = s.lock_syllable(0, "uu".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s, &b3, "数", pos, 400);
+        let b4 = s.lock_syllable(0, "ju".into(), None, None).unwrap();
+        let (_, _) = commit_text_with_range(&s, &b4, "局", pos, 500);
+
+        // Before 3s maturity: NOT yet persisted into UserDict, yet immediately visible in-session.
+        assert!(
+            !core
+                .list_user_unigrams(0, 100)
+                .items
+                .iter()
+                .any(|e| e.key == "市政数局")
+        );
+        for (i, ch) in "uivguuju".chars().enumerate() {
+            s.push_key(phys(ch, 1_000 + i as u64), None, None).unwrap();
+        }
+        let b_volatile = s.redecode(None, None).unwrap();
+        assert_eq!(b_volatile.items[0].text, "市政数局");
+        assert_eq!(b_volatile.items[0].word_segments.len(), 1);
+        assert_eq!(b_volatile.items[0].word_segments[0].source_flags, SOURCE_USER);
+        s.clear_composing_with_snapshot();
+
+        // At 3s maturity (500 + 3000 = 3500): promoted into UserDict with SOURCE_USER only.
+        s.flush_matured_learning(3_500);
+        let promoted = core
+            .list_user_unigrams(0, 100)
+            .items
+            .into_iter()
+            .find(|e| e.key == "市政数局")
+            .expect("市政数局 should be promoted into UserDict after 3s");
+        assert_eq!(promoted.code, "uivguuju");
+        assert_eq!(promoted.source_flags, SOURCE_USER);
+
+        // Cross-session decode on both physical and 14-key soft keys must return 市政数局 Top-1.
+        let s2 = core
+            .open_session(InputTarget::HostEditor, 2, SessionConfig::default())
+            .unwrap();
+        for (i, ch) in "uivguuju".chars().enumerate() {
+            s2.push_key(phys(ch, 4_000 + i as u64), None, None).unwrap();
+        }
+        assert_eq!(s2.redecode(None, None).unwrap().items[0].text, "市政数局");
+        s2.clear_composing_with_snapshot();
+
+        let soft_seq = [
+            ("UI", 0.18), ("UI", 0.82),
+            ("CV", 0.82), ("GH", 0.18),
+            ("UI", 0.18), ("UI", 0.18),
+            ("JK", 0.18), ("UI", 0.18),
+        ];
+        for (i, (k, x)) in soft_seq.iter().enumerate() {
+            s2.push_key(soft(k, *x, 5_000 + i as u64), None, None).unwrap();
+        }
+        assert_eq!(s2.redecode(None, None).unwrap().items[0].text, "市政数局");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_compound_rollback_and_incognito_cancel() {
+        let dir = unique_temp_dir("compound_rollback_incognito");
+        let manifest = write_compound_test_bundle(&dir);
+        let core = TypeNeoCore::new(
+            dir.to_string_lossy().into_owned(),
+            manifest.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+        let s = core
+            .open_session(InputTarget::HostEditor, 1, SessionConfig::default())
+            .unwrap();
+
+        for (i, ch) in "uivguuju".chars().enumerate() {
+            s.push_key(phys(ch, 100 + i as u64), None, None).unwrap();
+        }
+        let b1 = s.lock_syllable(0, "ui".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s, &b1, "市", 0, 200);
+        let b2 = s.lock_syllable(0, "vg".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s, &b2, "政", pos, 300);
+        let b3 = s.lock_syllable(0, "uu".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s, &b3, "数", pos, 400);
+        let b4 = s.lock_syllable(0, "ju".into(), None, None).unwrap();
+        let (_, end) = commit_text_with_range(&s, &b4, "局", pos, 500);
+
+        // Backspace final char "局" within 3s window -> compound immediately cancelled.
+        s.on_backspace_progress(Utf16Range { start: end - 1, end }, true, 800);
+        for (i, ch) in "uivguuju".chars().enumerate() {
+            s.push_key(phys(ch, 1_000 + i as u64), None, None).unwrap();
+        }
+        assert_ne!(s.redecode(None, None).unwrap().items[0].text, "市政数局");
+        s.flush_matured_learning(5_000);
+        assert!(
+            !core
+                .list_user_unigrams(0, 100)
+                .items
+                .iter()
+                .any(|e| e.key == "市政数局")
+        );
+
+        // Incognito mode (allow_learn = false): neither volatile overlay nor persisted learning.
+        let mut inc_cfg = SessionConfig::default();
+        inc_cfg.allow_learn = false;
+        let s_inc = core.open_session(InputTarget::HostEditor, 2, inc_cfg).unwrap();
+        for (i, ch) in "uivguuju".chars().enumerate() {
+            s_inc.push_key(phys(ch, 6_000 + i as u64), None, None).unwrap();
+        }
+        let b1 = s_inc.lock_syllable(0, "ui".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s_inc, &b1, "市", 0, 6_100);
+        let b2 = s_inc.lock_syllable(0, "vg".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s_inc, &b2, "政", pos, 6_200);
+        let b3 = s_inc.lock_syllable(0, "uu".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s_inc, &b3, "数", pos, 6_300);
+        let b4 = s_inc.lock_syllable(0, "ju".into(), None, None).unwrap();
+        let (_, _) = commit_text_with_range(&s_inc, &b4, "局", pos, 6_400);
+        for (i, ch) in "uivguuju".chars().enumerate() {
+            s_inc.push_key(phys(ch, 6_600 + i as u64), None, None).unwrap();
+        }
+        assert_ne!(s_inc.redecode(None, None).unwrap().items[0].text, "市政数局");
+        s_inc.flush_matured_learning(12_000);
+        assert!(
+            !core
+                .list_user_unigrams(0, 100)
+                .items
+                .iter()
+                .any(|e| e.key == "市政数局")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_compound_anti_pollution_gates_reject_chunks_and_glue_chars() {
+        let dir = unique_temp_dir("compound_gates");
+        let manifest = write_compound_test_bundle(&dir);
+        let core = TypeNeoCore::new(
+            dir.to_string_lossy().into_owned(),
+            manifest.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+        let s = core
+            .open_session(InputTarget::HostEditor, 1, SessionConfig::default())
+            .unwrap();
+
+        // 1. 3+3 split commit ("我明天" + "去开会") must be rejected (length 6, no 1-char piece, >2 piece).
+        for (i, ch) in "womktmqukdhv".chars().enumerate() {
+            s.push_key(phys(ch, 100 + i as u64), None, None).unwrap();
+        }
+        let b1 = s.redecode(None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s, &b1, "我明天", 0, 200);
+        let b2 = s.redecode(None, None).unwrap();
+        let (_, _) = commit_text_with_range(&s, &b2, "去开会", pos, 300);
+
+        // 2. Glue char ("他" + "是" + "李明") must be rejected.
+        for (i, ch) in "tauilimk".chars().enumerate() {
+            s.push_key(phys(ch, 1_000 + i as u64), None, None).unwrap();
+        }
+        let b3 = s.lock_syllable(0, "ta".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s, &b3, "他", 6, 1_100);
+        let b4 = s.lock_syllable(0, "ui".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s, &b4, "是", pos, 1_200);
+        let b5 = s.redecode(None, None).unwrap();
+        let (_, _) = commit_text_with_range(&s, &b5, "李明", pos, 1_300);
+
+        s.flush_matured_learning(10_000);
+        let keys: Vec<String> = core
+            .list_user_unigrams(0, 100)
+            .items
+            .into_iter()
+            .map(|e| e.key)
+            .collect();
+        assert!(!keys.contains(&"我明天去开会".to_string()), "got {keys:?}");
+        assert!(!keys.contains(&"他是李明".to_string()), "got {keys:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_compound_separate_single_char_burst_requires_two_confirmations() {
+        let dir = unique_temp_dir("compound_burst");
+        let manifest = write_compound_test_bundle(&dir);
+        let core = TypeNeoCore::new(
+            dir.to_string_lossy().into_owned(),
+            manifest.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+        let s = core
+            .open_session(InputTarget::HostEditor, 1, SessionConfig::default())
+            .unwrap();
+
+        let run_burst = |base_ts: u64, base_pos: u32| -> u32 {
+            let mut pos = base_pos;
+            let mut ts = base_ts;
+            for (code, ch_text) in [("ui", "市"), ("vg", "政"), ("uu", "数"), ("ju", "局")] {
+                for (i, ch) in code.chars().enumerate() {
+                    s.push_key(phys(ch, ts + i as u64), None, None).unwrap();
+                }
+                let b = s.redecode(None, None).unwrap();
+                let (_, next_pos) = commit_text_with_range(&s, &b, ch_text, pos, ts + 20);
+                pos = next_pos;
+                ts += 200;
+            }
+            pos
+        };
+
+        let pos_after_1 = run_burst(100, 0);
+        s.flush_matured_learning(5_000);
+        assert!(
+            !core
+                .list_user_unigrams(0, 100)
+                .items
+                .iter()
+                .any(|e| e.key == "市政数局"),
+            "single burst must stay in staging until 2nd confirmation"
+        );
+
+        let _ = run_burst(10_000, pos_after_1 + 1);
+        s.flush_matured_learning(15_000);
+        assert!(
+            core.list_user_unigrams(0, 100)
+                .items
+                .iter()
+                .any(|e| e.key == "市政数局"),
+            "2nd confirmed burst must promote 市政数局"
+        );
+
+        let s2 = core
+            .open_session(InputTarget::HostEditor, 2, SessionConfig::default())
+            .unwrap();
+        for (i, ch) in "uivguuju".chars().enumerate() {
+            s2.push_key(phys(ch, 20_000 + i as u64), None, None).unwrap();
+        }
+        assert_eq!(s2.redecode(None, None).unwrap().items[0].text, "市政数局");
+
+        // Also ensure UserDict::staging honors MAX_STAGING_ENTRIES cap.
+        let mut dict = UserDict::new();
+        for i in 0..(crate::user_dict::MAX_STAGING_ENTRIES + 25) {
+            dict.observe_staging_word(
+                &format!("词{i}"),
+                "cici",
+                i as u64 + 1,
+                SOURCE_USER,
+                FLOW_LOCAL_DECODE,
+                i as u64 * 10,
+            );
+        }
+        assert_eq!(dict.staging.len(), crate::user_dict::MAX_STAGING_ENTRIES);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_compound_uiuvwuju_one_plus_three_and_glue_rejection() {
+        let dir = unique_temp_dir("compound_uiuvwuju");
+        let manifest = write_compound_test_bundle(&dir);
+        let core = TypeNeoCore::new(
+            dir.to_string_lossy().into_owned(),
+            manifest.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+        let s = core
+            .open_session(InputTarget::HostEditor, 1, SessionConfig::default())
+            .unwrap();
+
+        // 1 + 3 partial commit: lock "ui" -> "市" (1 char), then pick "水务局" (3 chars).
+        for (i, ch) in "uiuvwuju".chars().enumerate() {
+            s.push_key(phys(ch, 100 + i as u64), None, None).unwrap();
+        }
+        let b1 = s.lock_syllable(0, "ui".into(), None, None).unwrap();
+        let (_, pos) = commit_text_with_range(&s, &b1, "市", 0, 200);
+        let b2 = s.redecode(None, None).unwrap();
+        let (_, _) = commit_text_with_range(&s, &b2, "水务局", pos, 300);
+
+        // Immediately visible in-session (< 3s) without mutating UserDict yet.
+        assert!(
+            !core
+                .list_user_unigrams(0, 100)
+                .items
+                .iter()
+                .any(|e| e.key == "市水务局")
+        );
+        for (i, ch) in "uiuvwuju".chars().enumerate() {
+            s.push_key(phys(ch, 800 + i as u64), None, None).unwrap();
+        }
+        let b_volatile = s.redecode(None, None).unwrap();
+        assert_eq!(b_volatile.items[0].text, "市水务局");
+        assert_eq!(b_volatile.items[0].word_segments.len(), 1);
+        assert_eq!(b_volatile.items[0].word_segments[0].source_flags, SOURCE_USER);
+        s.clear_composing_with_snapshot();
+
+        // Glue-prefixed 1 + 3 ("把" + "水务局") must still be rejected.
+        for (i, ch) in "bauvwuju".chars().enumerate() {
+            s.push_key(phys(ch, 1_000 + i as u64), None, None).unwrap();
+        }
+        let bg1 = s.lock_syllable(0, "ba".into(), None, None).unwrap();
+        let (_, gpos) = commit_text_with_range(&s, &bg1, "把", 4, 1_100);
+        let bg2 = s.redecode(None, None).unwrap();
+        let (_, _) = commit_text_with_range(&s, &bg2, "水务局", gpos, 1_200);
+
+        // At 3s maturity: 市水务局 promoted with SOURCE_USER only; 把水务局 rejected.
+        s.flush_matured_learning(4_500);
+        let unigrams = core.list_user_unigrams(0, 100).items;
+        let promoted = unigrams
+            .iter()
+            .find(|e| e.key == "市水务局")
+            .expect("市水务局 should be promoted after 3s");
+        assert_eq!(promoted.code, "uiuvwuju");
+        assert_eq!(promoted.source_flags, SOURCE_USER);
+        assert!(!unigrams.iter().any(|e| e.key == "把水务局"));
+
+        // New session: both physical keys and 14-key soft keys surface 市水务局 Top-1.
+        let s2 = core
+            .open_session(InputTarget::HostEditor, 2, SessionConfig::default())
+            .unwrap();
+        for (i, ch) in "uiuvwuju".chars().enumerate() {
+            s2.push_key(phys(ch, 5_000 + i as u64), None, None).unwrap();
+        }
+        assert_eq!(s2.redecode(None, None).unwrap().items[0].text, "市水务局");
+        s2.clear_composing_with_snapshot();
+
+        let soft_seq = [
+            ("UI", 0.18), ("UI", 0.82),
+            ("UI", 0.18), ("CV", 0.82),
+            ("QW", 0.82), ("UI", 0.18),
+            ("JK", 0.18), ("UI", 0.18),
+        ];
+        for (i, (k, x)) in soft_seq.iter().enumerate() {
+            s2.push_key(soft(k, *x, 6_000 + i as u64), None, None).unwrap();
+        }
+        assert_eq!(s2.redecode(None, None).unwrap().items[0].text, "市水务局");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_syllable_joint_probe_and_contiguous_unlock_and_rerank_display_path() {
+        let dir = unique_temp_dir("lock_joint_probe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let specials = vec![
+            TndatWordEntry { word_id: 0, text: "<unk>".into(), syllable_count: 0, base_log_prob_ln: -18.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 1, text: "<bos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 2, text: "<eos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+        ];
+        let raw_entries: &[(&str, &str, f32)] = &[
+            ("hz", "后", -7.5),
+            ("hx", "画", -6.0),
+            ("hv", "会", -7.0),
+            ("yz", "有", -6.2),
+            ("qi", "期", -8.0),
+            ("qu", "趣", -7.2),
+            ("xv", "许", -8.1),
+            ("hzhvyzqi", "后会有期", -9.5),
+            ("hxhvyzqu", "画会有趣", -8.2),
+            ("hzhvyz", "后会有", -12.0),
+            ("hxhvyz", "画会有", -11.0),
+        ];
+        let lex_items: Vec<(String, TndatWordEntry)> = raw_entries
+            .iter()
+            .enumerate()
+            .map(|(idx, (code, text, lp))| {
+                (
+                    (*code).to_string(),
+                    TndatWordEntry {
+                        word_id: (idx + 3) as u32,
+                        text: (*text).to_string(),
+                        syllable_count: (code.len() / 2) as u8,
+                        base_log_prob_ln: *lp,
+                        source_flags: SOURCE_CORE,
+                        allowed_flows: FLOW_ALL,
+                    },
+                )
+            })
+            .collect();
+        let tndat_bytes = CoreDict::build_tndat_file(specials, lex_items.clone()).encode();
+        let tndat_sha = sha256_hex(&tndat_bytes);
+        std::fs::write(dir.join("core.tndat1"), &tndat_bytes).unwrap();
+        let mut unigrams = vec![
+            TngmUnigram { prob_ln: -18.0, bow_ln: 0.0 },
+            TngmUnigram { prob_ln: 0.0, bow_ln: 0.0 },
+            TngmUnigram { prob_ln: 0.0, bow_ln: 0.0 },
+        ];
+        for (_, e) in &lex_items {
+            unigrams.push(TngmUnigram { prob_ln: e.base_log_prob_ln, bow_ln: 0.0 });
+        }
+        let tngm = TngmFile {
+            common: CommonHeader {
+                magic: MAGIC_TNGM1.to_string(),
+                format_version: FORMAT_VERSION_V1,
+                header_size: TNGM1_HEADER_SIZE as u32,
+                flags: 0,
+                payload_size: 0,
+                xiaohe_table_sha256: xiaohe_table_sha256(),
+            },
+            order: 2,
+            quant_mode: TngmQuantMode::F32Ln,
+            vocab_size: unigrams.len() as u32,
+            unk_word_id: 0,
+            bos_word_id: 1,
+            eos_word_id: 2,
+            quant_params: vec![],
+            unigrams,
+            higher_orders: vec![vec![]],
+            higher_order_counts: vec![0],
+            higher_order_slot_counts: vec![0],
+        };
+        let tngm_bytes = tngm.encode().unwrap();
+        let tngm_sha = sha256_hex(&tngm_bytes);
+        std::fs::write(dir.join("lm.tngm1"), &tngm_bytes).unwrap();
+        let tnenw_bytes = TnenwFile::build(xiaohe_table_sha256(), vec![]).encode();
+        let tnenw_sha = sha256_hex(&tnenw_bytes);
+        std::fs::write(dir.join("en_whitelist.tnenw1"), &tnenw_bytes).unwrap();
+        let table_sha = {
+            let b = xiaohe_table_sha256();
+            let mut s = String::with_capacity(64);
+            for x in b {
+                use std::fmt::Write;
+                let _ = write!(&mut s, "{x:02x}");
+            }
+            s
+        };
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "binary_spec_version": 1,
+            "xiaohe_syllable_count": 410,
+            "endianness": "little",
+            "asset_release_id": "test_lock_joint_v1",
+            "xiaohe_syllable_table_sha256": table_sha,
+            "core_dict": {
+                "magic": "TNDAT1", "format_version": 1, "file": "core.tndat1",
+                "sha256": tndat_sha, "vocab_size": tngm.vocab_size, "unk_word_id": 0
+            },
+            "ngram_lm": {
+                "magic": "TNGM1", "format_version": 1, "order": 2,
+                "file": "lm.tngm1", "sha256": tngm_sha, "quantization": "f32_ln"
+            },
+            "en_whitelist": {
+                "magic": "TNENW1", "format_version": 1, "file": "en_whitelist.tnenw1",
+                "sha256": tnenw_sha, "entry_count": 0,
+                "layout_indexes": ["Standard14", "LowConflict14"]
+            },
+            "scoring_reference": {
+                "log_base": "ln", "log10_to_ln_factor": crate::binary_format::LN_10,
+                "alpha_touch": 0.45, "beta_ngram": 1.0, "gamma_neural": 0.0,
+                "user_unigram_scale_a": 1.6, "user_unigram_per_syl_cap_u_max": 1.8,
+                "user_long_word_bonus_ge3": 0.35, "user_long_word_bonus_requires_learned": true,
+                "user_bigram_scale_b": 0.45, "user_bigram_sentence_cap_b_max": 2.5,
+                "penalty_scale_c": 0.6, "penalty_cap_p_max": 3.0,
+                "ext_bonus_sentence_cap": 2.0, "unseen_bonus_value": 0.0
+            },
+            "precision_contract": {
+                "same_quantized_cross_end_max_abs_err": 1e-5,
+                "report_float_to_quant_loss_separately": true
+            }
+        });
+        let manifest_path = dir.join("asset_manifest.json");
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+
+        let core = TypeNeoCore::new(
+            dir.to_string_lossy().into_owned(),
+            manifest_path.to_string_lossy().into_owned(),
+            None,
+        )
+        .unwrap();
+        let s = core
+            .open_session(InputTarget::HostEditor, 1, SessionConfig::default())
+            .unwrap();
+
+        // Pre-lock Top-1 on soft keys GH ZX GH CV TY ZX QW UI favors "画会有趣" (hx hv yz qu),
+        // NOT "后会有期" (hz hv yz qi). Locking slot 3 = "qi" MUST jointly probe and lock 0..=3 to hz hv yz qi!
+        let soft_seq = [
+            ("GH", 0.50), ("ZX", 0.50), // hx or hz
+            ("GH", 0.50), ("CV", 0.82), // hv
+            ("TY", 0.82), ("ZX", 0.18), // yz
+            ("QW", 0.18), ("UI", 0.50), // qi or qu
+        ];
+        for (i, (k, x)) in soft_seq.iter().enumerate() {
+            s.push_key(soft(k, *x, 100 + i as u64), None, None).unwrap();
+        }
+        let b0 = s.redecode(None, None).unwrap();
+        assert_eq!(b0.items[0].text, "画会有趣");
+
+        // Rerank promoting 后会有期 must also update active_display_path to hou hui you qi.
+        let hh_id = b0.items.iter().find(|c| c.text == "后会有期").unwrap().candidate_id;
+        let mut boost = HashMap::new();
+        boost.insert(hh_id, 10.0);
+        let reranked = s.apply_rerank_to_latest(&boost, 1.0).unwrap();
+        assert_eq!(reranked.items[0].text, "后会有期");
+        assert_eq!(reranked.active_display_path, vec!["hou", "hui", "you", "qi"]);
+
+        // Now reset & lock slot 3 = "qi" straight from the initial batch where Top-1 was 好会有趣.
+        let s2 = core
+            .open_session(InputTarget::HostEditor, 2, SessionConfig::default())
+            .unwrap();
+        for (i, (k, x)) in soft_seq.iter().enumerate() {
+            s2.push_key(soft(k, *x, 200 + i as u64), None, None).unwrap();
+        }
+        let locked = s2.lock_syllable(3, "qi".into(), None, None).unwrap();
+        assert_eq!(locked.items[0].text, "后会有期");
+        assert_eq!(locked.active_display_path, vec!["hou", "hui", "you", "qi"]);
+        // All preceding slots 0..=3 must be locked continuously.
+        let locked_slots: Vec<u32> = s2.inner.lock().unwrap().locked_syllables.keys().copied().collect();
+        assert_eq!(locked_slots, vec![0, 1, 2, 3]);
+
+        // unlock_slot(1) must unlock 1..=3 contiguously, leaving only slot 0 locked.
+        let _ = s2.unlock_slot(1, None, None).unwrap();
+        let after_unlock: Vec<u32> = s2.inner.lock().unwrap().locked_syllables.keys().copied().collect();
+        assert_eq!(after_unlock, vec![0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_key_rerank_keeps_active_display_path_empty() {
+        let core = make_core();
+        let s = core
+            .open_session(InputTarget::HostEditor, 1, SessionConfig::default())
+            .unwrap();
+        let first_pass = s.push_key(soft("KL", 0.5, 1), None, None).unwrap();
+        assert!(first_pass.has_odd_tail_key);
+        assert!(first_pass.active_display_path.is_empty());
+
+        let reranked = s.apply_rerank_to_latest(&HashMap::new(), 1.0).unwrap();
+        assert!(reranked.is_reranked);
+        assert!(reranked.has_odd_tail_key);
+        assert!(reranked.active_display_path.is_empty());
+
+        // Also verify direct helper guard against spurious non-empty candidate paths / fallback.
+        let spurious = CandidateItem {
+            candidate_id: 42,
+            text: "了".into(),
+            syllable_path: vec!["le".into()],
+            alt_paths: Vec::new(),
+            consumed_keys: KeyRange { start: 0, end: 1 },
+            word_segments: Vec::new(),
+            is_full_coverage: true,
+            is_en_whitelist: false,
+            source_flags: 0,
+            allowed_flows: 0,
+            score: 0.0,
+        };
+        assert!(display_path_for_items(&[spurious.clone()], Some(42), &["le".into()], 0).is_empty());
+        assert_eq!(
+            display_path_for_items(&[spurious], Some(42), &["ni".into(), "hz".into()], 1),
+            vec!["le".to_string()]
+        );
     }
 }

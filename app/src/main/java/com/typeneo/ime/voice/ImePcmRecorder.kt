@@ -82,16 +82,54 @@ class AndroidAudioRecordPcmSource(
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(ImePcmRecorder.DEFAULT_CHUNK_BYTES)
-        val rec = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            sampleRateHz,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2,
-        )
+        val bufSize = minBuf * 2
+        var rec = tryCreateAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufSize)
+        if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+            val badState = rec?.state ?: -1
+            runCatching {
+                android.util.Log.w(
+                    "TypeNeo",
+                    "AudioRecord VOICE_RECOGNITION not initialized (state=$badState), falling back to MIC",
+                )
+            }
+            runCatching { rec?.release() }
+            rec = tryCreateAudioRecord(MediaRecorder.AudioSource.MIC, bufSize)
+        }
+        if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+            val badState = rec?.state ?: -1
+            runCatching {
+                android.util.Log.e(
+                    "TypeNeo",
+                    "AudioRecord MIC fallback also failed to initialize (state=$badState)",
+                )
+            }
+            runCatching { rec?.release() }
+            return
+        }
+        runCatching {
+            android.util.Log.i(
+                "TypeNeo",
+                "AudioRecord startRecording source=${rec.audioSource} state=${rec.state} sampleRate=$sampleRateHz bufSize=$bufSize",
+            )
+        }
         audioRecord = rec
         rec.startRecording()
     }
+
+    @SuppressLint("MissingPermission")
+    private fun tryCreateAudioRecord(source: Int, bufSize: Int): AudioRecord? = runCatching {
+        AudioRecord(
+            source,
+            sampleRateHz,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            bufSize,
+        )
+    }.onFailure { err ->
+        runCatching {
+            android.util.Log.w("TypeNeo", "AudioRecord($source) ctor failed: ${err.message}")
+        }
+    }.getOrNull()
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         val rec = audioRecord ?: return -1

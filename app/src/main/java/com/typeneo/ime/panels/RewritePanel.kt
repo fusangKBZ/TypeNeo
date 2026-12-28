@@ -73,6 +73,9 @@ sealed interface RewriteApplyOutcome {
 data class RewriteUiState(
     val originatingTarget: InputTarget,
     val style: RewriteStyle = RewriteStyle.POLISH,
+    val activeStyleId: String = style.id,
+    val activeStyleLabel: String = style.label,
+    val availableStyles: List<com.typeneo.settings.RewriteStyleItem> = emptyList(),
     val isSelection: Boolean = false,
     val isStreaming: Boolean = false,
     val rawText: String = "",
@@ -110,10 +113,14 @@ class RewritePanelController(
     private val optionalRulesProvider: () -> Set<RedactionRuleKind> = { setOf(RedactionRuleKind.EMAIL) },
     private val txnIdGenerator: () -> Long = defaultTxnSeq::incrementAndGet,
     private val selectRangeHandler: (target: InputTarget, start: Int, end: Int) -> Boolean = { _, _, _ -> false },
+    private val styleStore: com.typeneo.settings.RewriteStyleStorePort? = null,
     private val onStateChanged: (RewriteUiState) -> Unit = {},
 ) {
     @Volatile
-    var uiState: RewriteUiState = RewriteUiState(originatingTarget = originatingTarget)
+    var uiState: RewriteUiState = RewriteUiState(
+        originatingTarget = originatingTarget,
+        availableStyles = styleStore?.listEnabled() ?: defaultStyleItems(),
+    )
         private set
 
     @Volatile
@@ -132,6 +139,9 @@ class RewritePanelController(
             subPanelHost.showToast("当前输入框类型已禁用帮写与改写")
             return false
         }
+        val enabledStyles = currentEnabledStyles()
+        val chosen = enabledStyles.firstOrNull { it.id == style.id } ?: enabledStyles.first()
+        val mappedEnum = RewriteStyle.entries.firstOrNull { it.id == chosen.id } ?: style
 
         val snap = dispatcher.snapshot(originatingTarget)
         val scope = contextProvider.readForRewrite(originatingTarget, policy)
@@ -176,7 +186,10 @@ class RewritePanelController(
         if (rawText.isBlank()) {
             updateState {
                 it.copy(
-                    style = style,
+                    style = mappedEnum,
+                    activeStyleId = chosen.id,
+                    activeStyleLabel = chosen.label,
+                    availableStyles = enabledStyles,
                     isSelection = isSel,
                     isStreaming = false,
                     rawText = "",
@@ -194,7 +207,7 @@ class RewritePanelController(
             return true
         }
 
-        runRewrite(rawText, style)
+        runRewrite(rawText, mappedEnum, chosen.id, chosen.label, enabledStyles)
         return true
     }
 
@@ -219,19 +232,75 @@ class RewritePanelController(
             ).also { anchor = it }
         }
         anchor = currentAnchor.copy(isSelection = false)
-        runRewrite(trimmed, style)
+        val enabledStyles = currentEnabledStyles()
+        val match = enabledStyles.firstOrNull { it.id == style.id } ?: enabledStyles.first()
+        runRewrite(trimmed, RewriteStyle.entries.firstOrNull { it.id == match.id } ?: style, match.id, match.label, enabledStyles)
         return true
     }
 
     fun selectStyle(style: RewriteStyle) {
-        if (uiState.rawText.isBlank()) return
-        runRewrite(uiState.rawText, style)
+        selectStyleById(style.id)
     }
+
+    fun selectStyleById(styleId: String) {
+        val enabledStyles = currentEnabledStyles()
+        val target = enabledStyles.firstOrNull { it.id == styleId }
+            ?: styleStore?.findById(styleId)
+            ?: defaultStyleItems().firstOrNull { it.id == styleId }
+            ?: return
+        val mapped = RewriteStyle.entries.firstOrNull { it.id == target.id } ?: uiState.style
+        if (uiState.rawText.isBlank()) {
+            updateState {
+                it.copy(
+                    style = mapped,
+                    activeStyleId = target.id,
+                    activeStyleLabel = target.label,
+                    availableStyles = enabledStyles,
+                )
+            }
+            return
+        }
+        runRewrite(uiState.rawText, mapped, target.id, target.label, enabledStyles)
+    }
+
+    fun refreshStyles() {
+        val enabled = currentEnabledStyles()
+        val cur = enabled.firstOrNull { it.id == uiState.activeStyleId } ?: enabled.first()
+        val mapped = RewriteStyle.entries.firstOrNull { it.id == cur.id } ?: uiState.style
+        updateState {
+            it.copy(
+                style = mapped,
+                activeStyleId = cur.id,
+                activeStyleLabel = cur.label,
+                availableStyles = enabled,
+            )
+        }
+    }
+
+    fun toggleStyleEnabledInline(styleId: String, enabled: Boolean): Boolean {
+        val store = styleStore ?: return false
+        val ok = store.setEnabled(styleId, enabled)
+        if (!ok) {
+            subPanelHost.showToast("至少需保留 1 个启用风格")
+            return false
+        }
+        refreshStyles()
+        return true
+    }
+
+    fun allConfiguredStyles(): List<com.typeneo.settings.RewriteStyleItem> =
+        styleStore?.listAll() ?: defaultStyleItems()
 
     fun retry() {
         if (uiState.rawText.isBlank()) return
-        runRewrite(uiState.rawText, uiState.style)
+        runRewrite(uiState.rawText, uiState.style, uiState.activeStyleId, uiState.activeStyleLabel, currentEnabledStyles())
     }
+
+    private fun currentEnabledStyles(): List<com.typeneo.settings.RewriteStyleItem> =
+        styleStore?.listEnabled()?.takeIf { it.isNotEmpty() } ?: defaultStyleItems()
+
+    private fun defaultStyleItems(): List<com.typeneo.settings.RewriteStyleItem> =
+        com.typeneo.settings.RewriteStyleStorePort.defaultBuiltins()
 
     fun toggleSanitizedPreview() {
         updateState {
@@ -462,7 +531,13 @@ class RewritePanelController(
         return blocked
     }
 
-    private fun runRewrite(rawText: String, style: RewriteStyle) {
+    private fun runRewrite(
+        rawText: String,
+        style: RewriteStyle,
+        styleId: String = style.id,
+        styleLabel: String = style.label,
+        availableStyles: List<com.typeneo.settings.RewriteStyleItem> = currentEnabledStyles(),
+    ) {
         if (activeTxnId >= 0) {
             aiClient.cancelRequest(activeTxnId)
         }
@@ -474,6 +549,9 @@ class RewritePanelController(
         updateState {
             it.copy(
                 style = style,
+                activeStyleId = styleId,
+                activeStyleLabel = styleLabel,
+                availableStyles = availableStyles,
                 isSelection = currentAnchor.isSelection,
                 isStreaming = true,
                 rawText = rawText,
@@ -506,7 +584,7 @@ class RewritePanelController(
 
         aiClient.streamRewrite(
             txn = txn,
-            styleId = style.id,
+            styleId = styleId,
             onDelta = { id, chunk ->
                 if (!isCallbackCurrent(id, expectedSessionId)) return@streamRewrite
                 sb.append(chunk)
@@ -575,8 +653,10 @@ class RewritePanelView(
     private val tokens: ThemeTokens,
     private val onOpenByokSettings: (() -> Unit)? = null,
     private val onReadClipboardText: (() -> String?)? = null,
+    private val onOpenStyleSettings: (() -> Unit)? = null,
 ) : LinearLayout(context) {
 
+    private var managingStylesInline: Boolean = false
     private val pillsRow = LinearLayout(context).apply { orientation = HORIZONTAL }
     private val outputText = TextView(context)
     private val actionCtaBtn = Button(context).apply { visibility = View.GONE }
@@ -732,24 +812,109 @@ class RewritePanelView(
     fun render(state: RewriteUiState = controller.uiState) {
         val d = resources.displayMetrics.density
         pillsRow.removeAllViews()
-        RewriteStyle.entries.forEach { st ->
-            val active = st == state.style
+        if (managingStylesInline) {
             pillsRow.addView(PanelTheme.flatButton(
                 context = context,
-                label = st.label,
-                textColor = if (active) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens),
-                bgColor = if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
+                label = "‹ 返回",
+                textColor = PanelTheme.text(tokens),
+                bgColor = PanelTheme.surface(tokens),
                 radiusDp = 999f,
                 density = d,
-                textSizeSp = 12f,
-                padHDp = 10,
+                textSizeSp = 11.5f,
+                padHDp = 9,
                 padVDp = 2,
             ) {
-                controller.selectStyle(st)
+                managingStylesInline = false
                 render()
             }.apply {
                 layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
                     marginEnd = PanelTheme.dp(5, d)
+                }
+            })
+            controller.allConfiguredStyles().forEach { item ->
+                val enabled = item.enabled
+                pillsRow.addView(PanelTheme.flatButton(
+                    context = context,
+                    label = (if (enabled) "✓ " else "○ ") + item.label,
+                    textColor = if (enabled) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens),
+                    bgColor = if (enabled) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
+                    radiusDp = 999f,
+                    density = d,
+                    textSizeSp = 11.5f,
+                    padHDp = 9,
+                    padVDp = 2,
+                ) {
+                    controller.toggleStyleEnabledInline(item.id, !enabled)
+                    render()
+                }.apply {
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
+                        marginEnd = PanelTheme.dp(5, d)
+                    }
+                })
+            }
+            if (onOpenStyleSettings != null) {
+                pillsRow.addView(PanelTheme.flatButton(
+                    context = context,
+                    label = "+ 新增/编辑 ›",
+                    textColor = PanelTheme.accent(tokens),
+                    bgColor = PanelTheme.surface(tokens),
+                    radiusDp = 999f,
+                    density = d,
+                    textSizeSp = 11.5f,
+                    padHDp = 10,
+                    padVDp = 2,
+                ) {
+                    managingStylesInline = false
+                    onOpenStyleSettings.invoke()
+                }.apply {
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
+                        marginEnd = PanelTheme.dp(4, d)
+                    }
+                })
+            }
+        } else {
+            val styles = state.availableStyles.ifEmpty {
+                RewriteStyle.entries.map {
+                    com.typeneo.settings.RewriteStyleItem(it.id, it.label, it.label, true, true)
+                }
+            }
+            styles.forEach { st ->
+                val active = st.id == state.activeStyleId
+                pillsRow.addView(PanelTheme.flatButton(
+                    context = context,
+                    label = st.label,
+                    textColor = if (active) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens),
+                    bgColor = if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
+                    radiusDp = 999f,
+                    density = d,
+                    textSizeSp = 12f,
+                    padHDp = 10,
+                    padVDp = 2,
+                ) {
+                    controller.selectStyleById(st.id)
+                    render()
+                }.apply {
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
+                        marginEnd = PanelTheme.dp(5, d)
+                    }
+                })
+            }
+            pillsRow.addView(PanelTheme.flatButton(
+                context = context,
+                label = "⚙ 管理",
+                textColor = PanelTheme.sub(tokens),
+                bgColor = PanelTheme.surface(tokens),
+                radiusDp = 999f,
+                density = d,
+                textSizeSp = 11.5f,
+                padHDp = 9,
+                padVDp = 2,
+            ) {
+                managingStylesInline = true
+                render()
+            }.apply {
+                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
+                    marginEnd = PanelTheme.dp(4, d)
                 }
             })
         }

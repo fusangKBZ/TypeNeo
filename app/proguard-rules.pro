@@ -1,0 +1,15 @@
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-keep class uniffi.** { *; }
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-keep class com.typeneo.contracts.** { *; }
+-keep class com.typeneo.ime.host.** { *; }
+-keep class com.typeneo.ime.meeting.** { *; }
+-keep class com.typeneo.settings.** { *; }
+-keep class com.typeneo.worker.** { *; }
+-dontwarn com.sun.jna.**
+-dontwarn com.k2fsa.sherpa.onnx.**
+-dontwarn org.codehaus.mojo.animal_sniffer.**
+-dontwarn javax.annotation.**
+-dontwarn okhttp3.**
+-dontwarn okio.**

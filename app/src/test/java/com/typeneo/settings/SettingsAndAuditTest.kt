@@ -20,6 +20,7 @@ import com.typeneo.worker.ModelDownloader
 import com.typeneo.worker.ModelPackKind
 import com.typeneo.worker.ModelPackRegistry
 import com.typeneo.worker.ModelPackSpec
+import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
 import kotlinx.coroutines.test.runTest
@@ -260,6 +261,129 @@ class SettingsAndAuditTest {
         }
     }
 
+    @Test
+    fun offlinePacksHaveProsConsAndNeverOverwriteOnlineBindingsOrSilentlyBreakOfflineOnly() {
+        val tempDir = Files.createTempDirectory("typeneo_overview_conflict").toFile()
+        val server = MockWebServer()
+        server.start()
+        try {
+            val defaults = OverviewUiState.defaultOfflinePacks()
+            assertEquals(2, defaults.size)
+            for (pack in defaults) {
+                assertTrue("${pack.id} missing roleSummary", pack.roleSummary.isNotBlank())
+                assertTrue("${pack.id} missing pros", pack.pros.isNotBlank())
+                assertTrue("${pack.id} missing cons", pack.cons.isNotBlank())
+            }
+
+            val prefs = InMemoryPrefStore()
+            val registry = ModelPackRegistry(tempDir)
+            val downloader = ModelDownloader(registry)
+            val gateway = ByokGateway(
+                vault = InMemoryCredentialVault(),
+                prefsProvider = { prefs.prefs.value },
+                offlinePackReadyProvider = { scene ->
+                    prefs.prefs.value.workerEnabled && when (scene) {
+                        AiScene.ONLINE_ASR -> registry.isKindReady(ModelPackKind.OFFLINE_ASR)
+                        AiScene.THINK_REWRITE_ASK, AiScene.VOICE_POST_PROCESS ->
+                            registry.isKindReady(ModelPackKind.OFFLINE_SLM)
+                    }
+                },
+            )
+            gateway.saveProvider(
+                gateway.listProviders().first { it.id == "deepseek" },
+                rawApiKeyUpdate = "sk-keep-online-binding",
+            )
+            gateway.bindScene(AiScene.THINK_REWRITE_ASK, RouteBinding.Provider("deepseek"))
+            gateway.bindScene(AiScene.VOICE_POST_PROCESS, RouteBinding.Provider("deepseek"))
+
+            val payload = "offline-asr-pack-content".toByteArray(Charsets.UTF_8)
+            val sha256 = MessageDigest.getInstance("SHA-256")
+                .digest(payload)
+                .joinToString("") { "%02x".format(it) }
+            server.enqueue(MockResponse().setResponseCode(200).setBody(okio.Buffer().write(payload)))
+            val spec = ModelPackSpec(
+                packId = "asr_conflict_test",
+                kind = ModelPackKind.OFFLINE_ASR,
+                version = "1.0.0",
+                downloadUrl = server.url("/asr.bin").toString(),
+                fileName = "asr.bin",
+                expectedSha256Hex = sha256,
+                expectedBytes = payload.size.toLong(),
+            )
+
+            val ctrl = OverviewSettingsController(
+                prefStore = prefs,
+                byokGateway = gateway,
+                dictRepository = InMemoryPersonalDictRepository(),
+                modelPackRegistry = registry,
+                modelDownloader = downloader,
+                packSpecsById = mapOf("asr" to spec),
+            )
+
+            // Downloading & enabling offline pack must NOT overwrite online Provider bindings
+            assertTrue(ctrl.downloadOfflinePack("asr", userInitiated = true) is DownloadResult.Success)
+            ctrl.setWorkerEnabled(true)
+            assertEquals(RouteBinding.Provider("deepseek"), gateway.getBinding(AiScene.THINK_REWRITE_ASK))
+            assertEquals(RouteBinding.Provider("deepseek"), gateway.getBinding(AiScene.VOICE_POST_PROCESS))
+            assertNull(ctrl.state.value.offlineRouteConflictNotice)
+
+            // Bind ONLINE_ASR to OfflineOnly while worker is ON and pack is ready -> no conflict notice
+            gateway.bindScene(AiScene.ONLINE_ASR, RouteBinding.OfflineOnly)
+            ctrl.refresh()
+            assertNull(ctrl.state.value.offlineRouteConflictNotice)
+
+            // Turning OFF workerEnabled produces conflict notice + warning statusMessage
+            ctrl.setWorkerEnabled(false)
+            assertNotNull(ctrl.state.value.offlineRouteConflictNotice)
+            assertTrue(ctrl.state.value.offlineRouteConflictNotice!!.contains("语音识别"))
+            assertTrue(ctrl.state.value.statusMessage.orEmpty().contains("仅离线"))
+
+            // Re-enable worker, then remove pack -> warning statusMessage + conflict notice
+            ctrl.setWorkerEnabled(true)
+            assertNull(ctrl.state.value.offlineRouteConflictNotice)
+            ctrl.removeOfflinePack("asr")
+            assertNotNull(ctrl.state.value.offlineRouteConflictNotice)
+            assertTrue(ctrl.state.value.statusMessage.orEmpty().contains("仅离线"))
+            assertTrue(ctrl.state.value.statusMessage.orEmpty().contains("语音识别"))
+
+            // Resolving conflict externally + refresh() clears stale OfflineOnly warning statusMessage
+            gateway.bindScene(AiScene.ONLINE_ASR, RouteBinding.SystemNativeAsr)
+            ctrl.refresh()
+            assertNull(ctrl.state.value.offlineRouteConflictNotice)
+            assertNull(ctrl.state.value.statusMessage)
+
+            // reclaimWorkerNow() warns clearly when a scene is bound to OfflineOnly
+            gateway.bindScene(AiScene.THINK_REWRITE_ASK, RouteBinding.OfflineOnly)
+            gateway.bindScene(AiScene.VOICE_POST_PROCESS, RouteBinding.OfflineOnly)
+            ctrl.reclaimWorkerNow()
+            assertFalse(prefs.prefs.value.workerEnabled)
+            assertNotNull(ctrl.state.value.offlineRouteConflictNotice)
+            assertTrue(ctrl.state.value.statusMessage.orEmpty().contains("仅离线"))
+            assertTrue(ctrl.state.value.statusMessage.orEmpty().contains("帮写与问 AI"))
+            assertTrue(ctrl.state.value.statusMessage.orEmpty().contains("语音后处理"))
+
+            // Removing "slm" warns for SLM scenes without falsely flagging ONLINE_ASR
+            ctrl.setWorkerEnabled(true)
+            ctrl.removeOfflinePack("slm")
+            assertTrue(ctrl.state.value.statusMessage.orEmpty().contains("帮写与问 AI"))
+            assertTrue(ctrl.state.value.statusMessage.orEmpty().contains("语音后处理"))
+            assertFalse(ctrl.state.value.statusMessage.orEmpty().contains("语音识别"))
+
+            // Removing "asr" while only SLM scenes are OfflineOnly does NOT falsely mention them
+            ctrl.removeOfflinePack("asr")
+            assertFalse(ctrl.state.value.statusMessage.orEmpty().contains("仅离线"))
+
+            // Restore online bindings check via separate scene
+            gateway.bindScene(AiScene.THINK_REWRITE_ASK, RouteBinding.Provider("deepseek"))
+            gateway.bindScene(AiScene.VOICE_POST_PROCESS, RouteBinding.Provider("deepseek"))
+            assertEquals(RouteBinding.Provider("deepseek"), gateway.getBinding(AiScene.THINK_REWRITE_ASK))
+            assertEquals(RouteBinding.Provider("deepseek"), gateway.getBinding(AiScene.VOICE_POST_PROCESS))
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
     // ==================== 3. View 2 BYOK Gateway Tests ====================
 
     @Test
@@ -293,13 +417,13 @@ class SettingsAndAuditTest {
         // When cloud provider without ASR is bound and autoFallbackOn = true with offline ready, BOTH selected & actual are shown!
         offlineReady = true
         gateway.saveProvider(
-            gateway.listProviders().first { it.id == "deepseek" },
+            gateway.listProviders().first { it.id == "antdigital" },
             rawApiKeyUpdate = "sk-test-key",
         )
-        controller.bindScene(AiScene.THINK_REWRITE_ASK, RouteBinding.Provider("deepseek"))
-        controller.bindScene(AiScene.ONLINE_ASR, RouteBinding.Provider("deepseek"))
+        controller.bindScene(AiScene.THINK_REWRITE_ASK, RouteBinding.Provider("antdigital"))
+        controller.bindScene(AiScene.ONLINE_ASR, RouteBinding.Provider("antdigital"))
         val asrFallback = controller.state.value.sceneRoutes.first { it.scene == AiScene.ONLINE_ASR }
-        assertEquals("DeepSeek", asrFallback.selectedLabel)
+        assertEquals("蚂蚁数科 DTMaaS", asrFallback.selectedLabel)
         assertTrue(asrFallback.actualLabel.contains("SenseVoice"))
         assertTrue(asrFallback.isFallbackActive)
         assertTrue(asrFallback.reason.contains("autoFallbackOn"))
@@ -310,7 +434,7 @@ class SettingsAndAuditTest {
         assertEquals(RouteBinding.Unconfigured, thinkAfter.selectedBinding)
         assertEquals("未配置", thinkAfter.actualLabel)
         assertEquals(
-            RouteBinding.Provider("deepseek"),
+            RouteBinding.Provider("antdigital"),
             controller.state.value.sceneRoutes.first { it.scene == AiScene.ONLINE_ASR }.selectedBinding,
         )
     }
@@ -536,6 +660,85 @@ class SettingsAndAuditTest {
         assertEquals(BackupRestoreMode.MERGE, controller.state.value.backupRestoreDialog.mode)
     }
 
+    @Test
+    fun overviewCancelOfflinePackDownloadResolvesSpecPackIdAndCleansState() {
+        val tempDir = Files.createTempDirectory("typeneo_overview_cancel").toFile()
+        val server = MockWebServer()
+        server.start()
+        val exec = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            val largePayload = ByteArray(512 * 1024) { 0x5A }
+            val sha256 = MessageDigest.getInstance("SHA-256")
+                .digest(largePayload)
+                .joinToString("") { "%02x".format(it) }
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(okio.Buffer().write(largePayload))
+                    .throttleBody(8 * 1024, 150, java.util.concurrent.TimeUnit.MILLISECONDS),
+            )
+            val resolvedSpec = ModelPackSpec(
+                packId = "sensevoice_small_int8_2024_07_17",
+                kind = ModelPackKind.OFFLINE_ASR,
+                version = "2024-07-17",
+                downloadUrl = server.url("/model.int8.onnx").toString(),
+                fileName = "sensevoice_model.int8.onnx",
+                expectedSha256Hex = sha256,
+                expectedBytes = largePayload.size.toLong(),
+            )
+            val prefs = InMemoryPrefStore()
+            val registry = ModelPackRegistry(tempDir)
+            val downloader = ModelDownloader(registry)
+            val gateway = ByokGateway(
+                vault = InMemoryCredentialVault(),
+                prefsProvider = { prefs.prefs.value },
+                offlinePackReadyProvider = { false },
+            )
+            val ctrl = OverviewSettingsController(
+                prefStore = prefs,
+                byokGateway = gateway,
+                dictRepository = InMemoryPersonalDictRepository(),
+                modelPackRegistry = registry,
+                modelDownloader = downloader,
+                packSpecResolver = { packId -> if (packId == "asr") resolvedSpec else null },
+            )
+
+            assertTrue(ctrl.requestOfflinePackDownload("asr", userInitiated = true))
+            val startedLatch = java.util.concurrent.CountDownLatch(1)
+            val doneLatch = java.util.concurrent.CountDownLatch(1)
+            val resultRef = java.util.concurrent.atomic.AtomicReference<DownloadResult>()
+            exec.execute {
+                startedLatch.countDown()
+                resultRef.set(ctrl.downloadOfflinePack("asr", userInitiated = true))
+                doneLatch.countDown()
+            }
+            assertTrue(startedLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            val deadline = System.currentTimeMillis() + 3000L
+            while (!downloader.isDownloading(resolvedSpec.packId) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L)
+            }
+            assertTrue("Expected downloader to track resolved spec.packId", downloader.isDownloading(resolvedSpec.packId))
+
+            ctrl.cancelOfflinePackDownload("asr")
+            val afterCancel = ctrl.state.value.offlinePacks.first { it.id == "asr" }
+            assertFalse(afterCancel.downloading)
+            assertEquals(0, afterCancel.progressPercent)
+
+            assertTrue(doneLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("Expected Cancelled, got ${resultRef.get()}", resultRef.get() is DownloadResult.Cancelled)
+            val afterJoin = ctrl.state.value.offlinePacks.first { it.id == "asr" }
+            assertFalse(afterJoin.downloading)
+            assertFalse(afterJoin.downloaded)
+            assertEquals(0, afterJoin.progressPercent)
+            assertFalse(registry.tempFileFor(resolvedSpec).exists())
+            assertFalse(registry.isKindReady(ModelPackKind.OFFLINE_ASR))
+        } finally {
+            exec.shutdownNow()
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
     private class RecordingBackupCoordinator : BackupCoordinatorPort {
         var lastMode: BackupRestoreMode? = null
         var lastImportTouchCalib: Boolean? = null
@@ -555,5 +758,143 @@ class SettingsAndAuditTest {
         }
 
         override fun reconcileOnStartup(): ActiveRestoreRecord? = null
+    }
+
+    @Test
+    fun byokGatewayExposesDownloadedSenseVoiceInPrimaryAndFallbackAndAutoEnablesWorker() {
+        val tempDir = Files.createTempDirectory("typeneo_sensevoice_byok").toFile()
+        try {
+            val registry = ModelPackRegistry(tempDir)
+            val payload = ByteArray(1024) { 0x42 }
+            val sha256 = MessageDigest.getInstance("SHA-256")
+                .digest(payload)
+                .joinToString("") { "%02x".format(it) }
+            val spec = ModelPackSpec(
+                packId = "sensevoice_small_int8_2024_07_17",
+                kind = ModelPackKind.OFFLINE_ASR,
+                version = "2024-07-17",
+                downloadUrl = "https://example.com/model.int8.onnx",
+                fileName = "sensevoice_model.int8.onnx",
+                expectedSha256Hex = sha256,
+                expectedBytes = payload.size.toLong(),
+            )
+            val target = File(tempDir, spec.fileName)
+            target.writeBytes(payload)
+            registry.markPackReady(spec, target, sha256, payload.size.toLong())
+            assertTrue(registry.isKindReady(ModelPackKind.OFFLINE_ASR))
+
+            val prefs = InMemoryPrefStore()
+            assertFalse(prefs.prefs.value.workerEnabled)
+            val gateway = ByokGateway(
+                vault = InMemoryCredentialVault(),
+                prefsProvider = { prefs.prefs.value },
+                offlinePackReadyProvider = {
+                    prefs.prefs.value.workerEnabled && registry.isKindReady(ModelPackKind.OFFLINE_ASR)
+                },
+            )
+            val routingStore = com.typeneo.ai.gateway.AiGatewayRoutingStore()
+            val controller = ByokGatewayController(
+                prefStore = prefs,
+                byokGateway = gateway,
+                routingStore = routingStore,
+                modelPackRegistry = registry,
+            )
+
+            assertTrue(controller.state.value.offlineAsrDownloaded)
+            assertFalse(controller.state.value.workerEnabled)
+
+            // Binding ONLINE_ASR to OfflineOnly auto-enables workerEnabled and displays SenseVoice-Small INT8.
+            controller.bindScene(AiScene.ONLINE_ASR, RouteBinding.OfflineOnly)
+            assertTrue(prefs.prefs.value.workerEnabled)
+            val asrRoute1 = controller.state.value.sceneRoutes.first { it.scene == AiScene.ONLINE_ASR }
+            assertTrue(asrRoute1.isAvailable)
+            assertEquals(
+                com.typeneo.ai.gateway.AiGatewayRoutingStore.OFFLINE_ASR_MODEL_LABEL,
+                asrRoute1.primaryModelId,
+            )
+
+            // Turn worker off again and select offline SenseVoice as fallback -> auto-enables workerEnabled.
+            prefs.update { it.copy(workerEnabled = false) }
+            controller.setFallback(
+                AiScene.ONLINE_ASR,
+                com.typeneo.ai.gateway.AiGatewayRoutingStore.OFFLINE_ASR_FALLBACK_PROVIDER_ID,
+                com.typeneo.ai.gateway.AiGatewayRoutingStore.OFFLINE_ASR_MODEL_LABEL,
+            )
+            assertTrue(prefs.prefs.value.workerEnabled)
+            val asrRoute2 = controller.state.value.sceneRoutes.first { it.scene == AiScene.ONLINE_ASR }
+            assertEquals("离线 SenseVoice（端侧已下载）", asrRoute2.fallbackLabel)
+            assertEquals(
+                com.typeneo.ai.gateway.AiGatewayRoutingStore.OFFLINE_ASR_MODEL_LABEL,
+                asrRoute2.fallbackModelId,
+            )
+            assertTrue(
+                com.typeneo.ai.gateway.AiGatewayRoutingStore.isOfflineAsrFallback(
+                    routingStore.getFallback(AiScene.ONLINE_ASR),
+                ),
+            )
+
+            // Reject offline SenseVoice sentinel on non-ASR scenes so chat scenes cannot persist it.
+            controller.setFallback(
+                AiScene.THINK_REWRITE_ASK,
+                com.typeneo.ai.gateway.AiGatewayRoutingStore.OFFLINE_ASR_FALLBACK_PROVIDER_ID,
+                com.typeneo.ai.gateway.AiGatewayRoutingStore.OFFLINE_ASR_MODEL_LABEL,
+            )
+            assertNull(routingStore.getFallback(AiScene.THINK_REWRITE_ASK))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun overviewDownloadOfflinePackAutoEnablesWorkerOnSuccess() {
+        val tempDir = Files.createTempDirectory("typeneo_overview_auto_worker").toFile()
+        val server = MockWebServer()
+        server.start()
+        try {
+            val payload = ByteArray(2048) { 0x33 }
+            val sha256 = MessageDigest.getInstance("SHA-256")
+                .digest(payload)
+                .joinToString("") { "%02x".format(it) }
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(okio.Buffer().write(payload)),
+            )
+            val spec = ModelPackSpec(
+                packId = "sensevoice_small_int8_2024_07_17",
+                kind = ModelPackKind.OFFLINE_ASR,
+                version = "2024-07-17",
+                downloadUrl = server.url("/model.int8.onnx").toString(),
+                fileName = "sensevoice_model.int8.onnx",
+                expectedSha256Hex = sha256,
+                expectedBytes = payload.size.toLong(),
+            )
+            val prefs = InMemoryPrefStore()
+            assertFalse(prefs.prefs.value.workerEnabled)
+            val registry = ModelPackRegistry(tempDir)
+            val downloader = ModelDownloader(registry)
+            val gateway = ByokGateway(
+                vault = InMemoryCredentialVault(),
+                prefsProvider = { prefs.prefs.value },
+                offlinePackReadyProvider = {
+                    prefs.prefs.value.workerEnabled && registry.isKindReady(ModelPackKind.OFFLINE_ASR)
+                },
+            )
+            val ctrl = OverviewSettingsController(
+                prefStore = prefs,
+                byokGateway = gateway,
+                dictRepository = InMemoryPersonalDictRepository(),
+                modelPackRegistry = registry,
+                modelDownloader = downloader,
+                packSpecResolver = { packId -> if (packId == "asr") spec else null },
+            )
+            val res = ctrl.downloadOfflinePack("asr", userInitiated = true)
+            assertTrue(res is DownloadResult.Success)
+            assertTrue(prefs.prefs.value.workerEnabled)
+            assertTrue(ctrl.state.value.statusMessage.orEmpty().contains("已自动开启独立离线进程"))
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
     }
 }

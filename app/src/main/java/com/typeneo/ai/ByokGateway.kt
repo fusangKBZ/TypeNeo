@@ -2,6 +2,9 @@ package com.typeneo.ai
 
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import com.typeneo.ai.gateway.AiGatewayCatalog
+import com.typeneo.ai.gateway.ModelCapability
+import com.typeneo.ai.gateway.ModelOption
 import com.typeneo.contracts.AiScene
 import com.typeneo.contracts.AsrScopeTag
 import com.typeneo.contracts.ByokGatewayPort
@@ -482,7 +485,7 @@ class ByokGateway(
             if (restored.providers.isNotEmpty()) {
                 providers.clear()
                 restored.providers.forEach { raw ->
-                    val migrated = migrateLegacyMiniMaxIfNeeded(raw)
+                    val migrated = refreshBuiltinPresetModelsIfNeeded(migrateLegacyMiniMaxIfNeeded(raw))
                     if (migrated != raw) migratedAny = true
                     providers[migrated.id] = migrated
                 }
@@ -815,7 +818,7 @@ class ByokGateway(
         val bodyJson = JSONObject().apply {
             put("model", provider.chatModelId)
             put("stream", true)
-            put("max_tokens", 16)
+            put("max_tokens", 64)
             put(
                 "messages",
                 JSONArray().put(
@@ -824,6 +827,13 @@ class ByokGateway(
                         put("content", "ping")
                     },
                 ),
+            )
+            AiGatewayCatalog.applyThinkingParameters(
+                body = this,
+                providerId = provider.id,
+                modelId = provider.chatModelId,
+                preferDisableThinking = true,
+                reasoningEffort = "low",
             )
         }
 
@@ -875,7 +885,7 @@ class ByokGateway(
                             break
                         }
                         if (payload.isEmpty()) continue
-                        val chunk = extractSseDelta(payload)
+                        val chunk = extractSseProbeChunk(payload)
                         if (chunk.isNotEmpty()) {
                             if (firstTokenNs < 0L) {
                                 firstTokenNs = System.nanoTime()
@@ -976,6 +986,64 @@ class ByokGateway(
         }
     }
 
+    /**
+     * Fetches the live `/models` list for [providerId] behind [resolveAuthorizedCredential],
+     * merging remote entries after local presets without duplicates.
+     * Providers without a `/models` endpoint (e.g. MiniMax, Doubao ASR) return presets directly.
+     */
+    suspend fun fetchAvailableModels(providerId: String): Result<List<ModelOption>> = withContext(Dispatchers.IO) {
+        val presets = AiGatewayCatalog.presetModelsFor(providerId)
+        val auth = resolveAuthorizedCredential(providerId)
+        if (auth is CredentialAuthResult.Denied) {
+            return@withContext Result.failure(
+                IOException("${auth.errorKind}: ${auth.detail}"),
+            )
+        }
+        val (provider, apiKey) = auth as CredentialAuthResult.Authorized
+        val modelsPath = AiGatewayCatalog.modelsPathFor(providerId)
+            ?: return@withContext Result.success(presets)
+
+        val endpoint = "${normalizeBaseUrl(provider.baseUrl)}$modelsPath"
+        val request = Request.Builder()
+            .url(endpoint)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .get()
+            .build()
+
+        return@withContext try {
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val errorKind = mapHttpStatusToErrorKind(response.code)
+                    return@withContext Result.failure(
+                        IOException("LIST_MODELS_HTTP_${response.code} ($errorKind): ${response.message}"),
+                    )
+                }
+                val rawBody = response.body?.string().orEmpty()
+                val data = JSONObject(rawBody).optJSONArray("data") ?: JSONArray()
+                val merged = linkedMapOf<String, ModelOption>()
+                presets.forEach { merged[it.id] = it }
+                for (i in 0 until data.length()) {
+                    val item = data.optJSONObject(i) ?: continue
+                    val id = item.optString("id", "").trim()
+                    if (id.isEmpty() || merged.containsKey(id)) continue
+                    val lower = id.lowercase()
+                    val isAsr = lower.contains("asr") || lower.contains("sensevoice") || lower.contains("whisper")
+                    val displayName = item.optString("name", id).ifBlank { id }
+                    merged[id] = ModelOption(
+                        id = id,
+                        displayName = displayName,
+                        providerId = providerId,
+                        capability = if (isAsr) ModelCapability.ASR else ModelCapability.CHAT,
+                        thinkingPolicy = AiGatewayCatalog.inferThinkingPolicy(providerId, id),
+                    )
+                }
+                Result.success(merged.values.toList())
+            }
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
     private fun newCredRef(providerId: String): String = "cred:$providerId:${UUID.randomUUID()}"
 
     companion object {
@@ -989,9 +1057,20 @@ class ByokGateway(
                 baseUrl = "https://api.deepseek.com/v1",
                 authorizedBaseUrl = "https://api.deepseek.com/v1",
                 credRef = null,
-                chatModelId = "deepseek-chat",
+                chatModelId = "deepseek-flash",
+                asrModelId = "deepseek-asr",
+                presetModels = listOf("deepseek-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"),
+            ),
+            ProviderConfig(
+                id = "antdigital",
+                name = "蚂蚁数科 DTMaaS",
+                isBuiltinPreset = true,
+                baseUrl = "https://maas-api.antdigital.com/v1",
+                authorizedBaseUrl = "https://maas-api.antdigital.com/v1",
+                credRef = null,
+                chatModelId = "DeepSeek-V4.1-Flash",
                 asrModelId = null,
-                presetModels = listOf("deepseek-chat", "deepseek-reasoner"),
+                presetModels = listOf("DeepSeek-V4.1-Flash", "lingdt-3.0-flash"),
             ),
             ProviderConfig(
                 id = "doubao",
@@ -1025,10 +1104,13 @@ class ByokGateway(
                 chatModelId = "MiniMax-M2.5",
                 asrModelId = "asr-1.0",
                 presetModels = listOf(
+                    "MiniMax-M4-Highspeed",
+                    "DeepSeek-Flash",
+                    "MiniMax-M4",
+                    "MiniMax-M3.1-Flash",
+                    "MiniMax-M3",
                     "MiniMax-M2.5",
                     "MiniMax-M2.5-highspeed",
-                    "MiniMax-M3.1-Flash",
-                    "MiniMax-M4",
                 ),
             ),
             ProviderConfig(
@@ -1038,9 +1120,13 @@ class ByokGateway(
                 baseUrl = "https://api.siliconflow.cn/v1",
                 authorizedBaseUrl = "https://api.siliconflow.cn/v1",
                 credRef = null,
-                chatModelId = "Qwen/Qwen2.5-7B-Instruct",
+                chatModelId = "Qwen/Qwen3-8B",
                 asrModelId = "FunAudioLLM/SenseVoiceSmall",
                 presetModels = listOf(
+                    "Qwen/Qwen3-8B",
+                    "THUDM/glm-4-9b-chat",
+                    "Qwen/Qwen3.8-27B",
+                    "deepseek-ai/DeepSeek-V3.1-Terminus",
                     "Qwen/Qwen2.5-7B-Instruct",
                     "deepseek-ai/DeepSeek-V3",
                 ),
@@ -1079,11 +1165,33 @@ class ByokGateway(
         private const val MINIMAX_DEFAULT_CHAT_MODEL = "MiniMax-M2.5"
         private const val MINIMAX_DEFAULT_ASR_MODEL = "asr-1.0"
         private val MINIMAX_PRESET_MODELS = listOf(
+            "MiniMax-M4-Highspeed",
+            "DeepSeek-Flash",
+            "MiniMax-M4",
+            "MiniMax-M3.1-Flash",
+            "MiniMax-M3",
             "MiniMax-M2.5",
             "MiniMax-M2.5-highspeed",
-            "MiniMax-M3.1-Flash",
-            "MiniMax-M4",
         )
+
+        internal fun refreshBuiltinPresetModelsIfNeeded(config: ProviderConfig): ProviderConfig {
+            if (!config.isBuiltinPreset) return config
+            val catalogChatIds = AiGatewayCatalog.chatPresetIdsFor(config.id)
+            if (catalogChatIds.isEmpty()) return config
+            val mergedPresets = (catalogChatIds + config.presetModels).distinct()
+            val updatedAsrModel = if (config.id == "deepseek" && config.asrModelId.isNullOrBlank()) {
+                "deepseek-asr"
+            } else {
+                config.asrModelId
+            }
+            if (mergedPresets == config.presetModels && updatedAsrModel == config.asrModelId) {
+                return config
+            }
+            return config.copy(
+                presetModels = mergedPresets,
+                asrModelId = updatedAsrModel,
+            )
+        }
 
         internal fun migrateLegacyMiniMaxIfNeeded(config: ProviderConfig): ProviderConfig {
             if (config.id != "minimax" || !config.isBuiltinPreset) return config
@@ -1146,6 +1254,26 @@ class ByokGateway(
                     if (content.isNotEmpty() && content != "null") return content
                 }
                 ""
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
+        /**
+         * Probe-only SSE extractor that also recognizes `delta.reasoning_content` so
+         * adaptive thinking models (e.g. MiniMax-M4-Highspeed) don't falsely fail probe.
+         * User-facing text paths MUST keep using [extractSseDelta].
+         */
+        internal fun extractSseProbeChunk(jsonPayload: String): String {
+            val content = extractSseDelta(jsonPayload)
+            if (content.isNotEmpty()) return content
+            return try {
+                val obj = JSONObject(jsonPayload)
+                val choices = obj.optJSONArray("choices") ?: return ""
+                if (choices.length() == 0) return ""
+                val delta = choices.optJSONObject(0)?.optJSONObject("delta") ?: return ""
+                val reasoning = delta.optString("reasoning_content", "")
+                if (reasoning.isNotEmpty() && reasoning != "null") reasoning else ""
             } catch (_: Throwable) {
                 ""
             }

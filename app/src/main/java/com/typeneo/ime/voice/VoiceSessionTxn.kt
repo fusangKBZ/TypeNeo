@@ -751,7 +751,13 @@ class VoiceSessionController(
             cancelTimersLocked()
 
             // Verify ownership before writing; if external edit / box switch occurred, convert to INTERRUPTED.
-            if (!isStillOwnedLocked(txn)) {
+            val stillOwned = if (!txn.wroteComposing) {
+                dispatcher.currentTarget() == txn.target &&
+                    dispatcher.snapshot(txn.target).sessionId == txn.sessionId
+            } else {
+                isStillOwnedLocked(txn)
+            }
+            if (!stillOwned) {
                 val interrupted = txn.copy(
                     stage = VoiceSessionStage.INTERRUPTED,
                     terminalState = VoiceTerminalState.INTERRUPTED,

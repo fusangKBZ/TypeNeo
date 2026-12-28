@@ -15,10 +15,12 @@ import com.typeneo.di.PolicySynthesizer
 import com.typeneo.ime.host.EngineSessionBridge
 import com.typeneo.ime.topbar.ComposingPhase
 import com.typeneo.ime.topbar.TopBarActionCallbacks
+import com.typeneo.ime.topbar.TopBarMode
 import com.typeneo.ime.topbar.TopBarStateMachine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.rust_ime_core.BackspaceOutcome
@@ -591,6 +593,49 @@ class TopBarStateMachineTest {
     }
 
     @Test
+    fun commitCandidateAtIndex_picksSecondAndThirdCandidatesAndClearsState() {
+        val dispatcher = FakeDispatcher(normalPolicy)
+        val sm = TopBarStateMachine(dispatcher, editorGuard = null)
+        val session = FakeSession(
+            sessionId = 1L,
+            target = RustInputTarget.HOST_EDITOR,
+        )
+        session.planMap[10L to 2L] = "来" to RustKeyRange(0u, 1u)
+        session.planMap[11L to 3L] = "里" to RustKeyRange(0u, 1u)
+        sm.attachSession(InputTarget.HOST_EDITOR, 1L, session, normalPolicy)
+
+        val batch = CandidateBatch(
+            target = RustInputTarget.HOST_EDITOR,
+            sessionId = 1UL,
+            inputRev = 1UL,
+            batchId = 10UL,
+            isReranked = false,
+            defaultCandidateId = 1UL,
+            items = listOf(cand(1L, "了", 1), cand(2L, "来", 1), cand(3L, "里", 1)),
+            activeDisplayPath = emptyList(),
+            hasOddTailKey = true,
+            oddTailDisplay = "L",
+        )
+        sm.onFirstPassBatchArrived(batch, target = InputTarget.HOST_EDITOR)
+
+        // Index 1 (Comma) -> "来"
+        val out2 = sm.commitCandidateAtIndex(1, InputTarget.HOST_EDITOR)
+        assertEquals(WriteResult.COMMITTED, out2?.result)
+        assertEquals("来", dispatcher.committedTexts.last())
+        assertEquals(com.typeneo.ime.topbar.TopBarMode.IDLE, sm.uiState.value.mode)
+
+        // Index 2 (Period) -> "里"
+        sm.onFirstPassBatchArrived(
+            batch.copy(inputRev = 2UL, batchId = 11UL),
+            target = InputTarget.HOST_EDITOR,
+        )
+        val out3 = sm.commitCandidateAtIndex(2, InputTarget.HOST_EDITOR)
+        assertEquals(WriteResult.COMMITTED, out3?.result)
+        assertEquals("里", dispatcher.committedTexts.last())
+        assertEquals(com.typeneo.ime.topbar.TopBarMode.IDLE, sm.uiState.value.mode)
+    }
+
+    @Test
     fun lockedSyllableWithEmptyMatchesPreservesDisplayPathAndBackspaceNeverLeaksAndClearsCleanly() {
         val dispatcher = FakeDispatcher(normalPolicy)
         val emptyBatch = CandidateBatch(
@@ -702,5 +747,670 @@ class TopBarStateMachineTest {
 
         // Now buffer is empty, next backspace returns false (allowed to reach host box)
         assertFalse(sm.onBackspaceKeyInComposing())
+    }
+
+    @Test
+    fun associationModeShowsChipsAndSpaceCommitsPlainSpaceNeverAssociation() {
+        val dispatcher = FakeDispatcher(normalPolicy)
+        val session = FakeSession().apply {
+            planMap[7L to 1L] = "智能" to RustKeyRange(0u, 0u)
+            planMap[7L to 2L] = "技术" to RustKeyRange(0u, 0u)
+        }
+        val sm = TopBarStateMachine(dispatcher, editorGuard = null)
+        sm.attachSession(InputTarget.HOST_EDITOR, 1L, session, normalPolicy)
+
+        val assocBatch = CandidateBatch(
+            target = RustInputTarget.HOST_EDITOR,
+            sessionId = 1UL,
+            inputRev = 3UL,
+            batchId = 7UL,
+            isReranked = true,
+            defaultCandidateId = null,
+            items = listOf(cand(1L, "智能", 0, full = false), cand(2L, "技术", 0, full = false)),
+            activeDisplayPath = emptyList(),
+            hasOddTailKey = false,
+            oddTailDisplay = null,
+        )
+        assertTrue(sm.applyAssociationBatch(assocBatch))
+        assertEquals(TopBarMode.ASSOCIATION, sm.uiState.value.mode)
+        assertEquals(ComposingPhase.IDLE, sm.uiState.value.composingPhase)
+        assertEquals(listOf("智能", "技术"), sm.uiState.value.candidates.map { it.text })
+        assertEquals(null, sm.uiState.value.defaultCandidateId)
+
+        // Space MUST dismiss associations and commit plain space, NEVER an association!
+        assertTrue(sm.submitIntent(PendingIntentKind.SPACE_COMMIT))
+        assertEquals(TopBarMode.IDLE, sm.uiState.value.mode)
+        assertEquals(listOf(" "), dispatcher.committedTexts)
+        assertEquals(0, session.prepareCalls)
+    }
+
+    @Test
+    fun associationClickCommitsViaTwoPhaseAndClearsAndChainedApplyWorks() {
+        val dispatcher = FakeDispatcher(normalPolicy)
+        val session = FakeSession().apply {
+            planMap[10L to 1L] = "智能" to RustKeyRange(0u, 0u)
+            planMap[11L to 1L] = "助手" to RustKeyRange(0u, 0u)
+        }
+        val sm = TopBarStateMachine(dispatcher, editorGuard = null)
+        sm.attachSession(InputTarget.HOST_EDITOR, 1L, session, normalPolicy)
+
+        val firstAssoc = CandidateBatch(
+            target = RustInputTarget.HOST_EDITOR,
+            sessionId = 1UL,
+            inputRev = 2UL,
+            batchId = 10UL,
+            isReranked = false,
+            defaultCandidateId = null,
+            items = listOf(cand(1L, "智能", 0, full = false)),
+            activeDisplayPath = emptyList(),
+            hasOddTailKey = false,
+            oddTailDisplay = null,
+        )
+        assertTrue(sm.applyAssociationBatch(firstAssoc))
+        val outcome = sm.onAssociationClicked(1L)
+        assertNotNull(outcome)
+        assertEquals(WriteResult.COMMITTED, outcome!!.result)
+        assertEquals(listOf("智能"), dispatcher.committedTexts)
+        assertEquals(1, session.prepareCalls)
+        assertEquals(listOf(RustWriteResult.COMMITTED), session.finishedResults)
+        assertEquals(TopBarMode.IDLE, sm.uiState.value.mode)
+
+        // Chained prediction
+        val secondAssoc = CandidateBatch(
+            target = RustInputTarget.HOST_EDITOR,
+            sessionId = 1UL,
+            inputRev = 3UL,
+            batchId = 11UL,
+            isReranked = true,
+            defaultCandidateId = null,
+            items = listOf(cand(1L, "助手", 0, full = false)),
+            activeDisplayPath = emptyList(),
+            hasOddTailKey = false,
+            oddTailDisplay = null,
+        )
+        assertTrue(sm.applyAssociationBatch(secondAssoc))
+        assertEquals(TopBarMode.ASSOCIATION, sm.uiState.value.mode)
+        assertEquals(listOf("助手"), sm.uiState.value.candidates.map { it.text })
+    }
+
+    @Test
+    fun associationBlockedOnSensitiveOrComposingOrTypingDismisses() {
+        // 1. Password policy blocks both fetch and apply
+        val passwordPolicy = policySynth.synthesize(
+            EditorInfo().apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD },
+            TypeNeoPrefs(),
+            hostSupportsComposing = false,
+        )
+        val pwSession = FakeSession().apply {
+            redecodeBatch = CandidateBatch(
+                target = RustInputTarget.HOST_EDITOR,
+                sessionId = 1UL,
+                inputRev = 1UL,
+                batchId = 1UL,
+                isReranked = false,
+                defaultCandidateId = null,
+                items = listOf(cand(1L, "密码", 0, full = false)),
+                activeDisplayPath = emptyList(),
+                hasOddTailKey = false,
+                oddTailDisplay = null,
+            )
+        }
+        val pwSm = TopBarStateMachine(FakeDispatcher(passwordPolicy), editorGuard = null)
+        pwSm.attachSession(InputTarget.HOST_EDITOR, 1L, pwSession, passwordPolicy)
+        assertEquals(null, pwSm.fetchAssociationBatch("你好"))
+        assertFalse(pwSm.applyAssociationBatch(pwSession.redecodeBatch!!))
+        assertEquals(TopBarMode.IDLE, pwSm.uiState.value.mode)
+
+        // 2. Incognito policy blocks both fetch and apply
+        val incognitoPolicy = policySynth.synthesize(
+            EditorInfo().apply {
+                inputType = InputType.TYPE_CLASS_TEXT
+                imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            },
+            TypeNeoPrefs(),
+            hostSupportsComposing = true,
+        )
+        val incSm = TopBarStateMachine(FakeDispatcher(incognitoPolicy), editorGuard = null)
+        incSm.attachSession(InputTarget.HOST_EDITOR, 1L, pwSession, incognitoPolicy)
+        assertEquals(null, incSm.fetchAssociationBatch("你好"))
+        assertFalse(incSm.applyAssociationBatch(pwSession.redecodeBatch!!))
+
+        // 3. Typing / sub-panel / composing dismisses associations
+        val typingSession = object : EngineSessionBridge {
+            override fun pushKey(key: KeyInput, contextBefore: String?, prevWord: String?) = CandidateBatch(
+                target = RustInputTarget.HOST_EDITOR,
+                sessionId = 1UL,
+                inputRev = 2UL,
+                batchId = 2UL,
+                isReranked = false,
+                defaultCandidateId = 1UL,
+                items = listOf(cand(1L, "你", 1)),
+                activeDisplayPath = listOf("ni"),
+                hasOddTailKey = false,
+                oddTailDisplay = null,
+            )
+            override fun popKey(contextBefore: String?, prevWord: String?) = error("unused")
+            override fun redecode(contextBefore: String?, prevWord: String?) = error("unused")
+            override fun lockSyllable(slot: Int, code: String, contextBefore: String?, prevWord: String?) = error("unused")
+            override fun pinChar(slot: Int, ch: String, contextBefore: String?, prevWord: String?) = error("unused")
+            override fun clearTempFilter(contextBefore: String?, prevWord: String?) = error("unused")
+            override fun unlockSlot(slot: Int, contextBefore: String?, prevWord: String?) = error("unused")
+            override fun unlockAll(contextBefore: String?, prevWord: String?) = error("unused")
+            override fun enumerateValidSyllables(slot: Int) = emptyList<SyllableOption>()
+            override fun clearComposingWithSnapshot() = 1L
+            override fun restoreSnapshot(snapshotId: Long, contextBefore: String?, prevWord: String?) = error("unused")
+            override fun prepareCommit(inputRev: Long, batchId: Long, candidateId: Long) = error("unused")
+            override fun finishCommit(commitId: Long, result: RustWriteResult, writtenRange: RustUtf16Range?, rangeConfidence: RustRangeConfidence, monotonicTsMs: Long) = Unit
+            override fun reconcileCommitRange(commitId: Long, verifiedRange: RustUtf16Range?, upgradePriorOptimistic: Boolean, monotonicTsMs: Long) = Unit
+            override fun reconcileCommitRangesUpTo(upToCommitId: Long, verifiedRange: RustUtf16Range?, monotonicTsMs: Long) = Unit
+            override fun onBackspaceProgress(deletedRange: RustUtf16Range, isContiguousSuffixFromTail: Boolean, monotonicTsMs: Long) = BackspaceOutcome(0u, 0u, false)
+            override fun onExternalEditOrInsert(affectedRange: RustUtf16Range, monotonicTsMs: Long) = Unit
+            override fun flushMaturedLearning(monotonicTsMs: Long) = Unit
+            override fun abortPendingRollbacks() = Unit
+            override fun cancelRerank() = Unit
+            override fun setRerankCallback(callback: RerankCallback?) = Unit
+            override fun updateConfig(config: SessionConfig) = Unit
+            override fun endSession(monotonicTsMs: Long) = Unit
+        }
+        val sm = TopBarStateMachine(FakeDispatcher(normalPolicy), editorGuard = null)
+        sm.attachSession(InputTarget.HOST_EDITOR, 1L, typingSession, normalPolicy)
+        val assoc = CandidateBatch(
+            target = RustInputTarget.HOST_EDITOR,
+            sessionId = 1UL,
+            inputRev = 1UL,
+            batchId = 5UL,
+            isReranked = false,
+            defaultCandidateId = null,
+            items = listOf(cand(1L, "好吗", 0, full = false)),
+            activeDisplayPath = emptyList(),
+            hasOddTailKey = false,
+            oddTailDisplay = null,
+        )
+        assertTrue(sm.applyAssociationBatch(assoc))
+        assertEquals(TopBarMode.ASSOCIATION, sm.uiState.value.mode)
+
+        // Sub-panel open blocks & clears association
+        sm.openSubPanelHeader(SubPanelId.EMOJI, "表情")
+        assertEquals(TopBarMode.SUB_PANEL_HEADER, sm.uiState.value.mode)
+        assertFalse(sm.applyAssociationBatch(assoc))
+        sm.closeSubPanelHeader()
+        assertEquals(TopBarMode.IDLE, sm.uiState.value.mode)
+
+        // Keystroke transitions from ASSOCIATION to CANDIDATE
+        assertTrue(sm.applyAssociationBatch(assoc))
+        sm.onKeyInput(KeyInput.PhysicalKey("n", 10UL), contextBefore = "你")
+        assertEquals(TopBarMode.CANDIDATE, sm.uiState.value.mode)
+        assertFalse(sm.applyAssociationBatch(assoc))
+    }
+
+    @Test
+    fun associationClickRejectsStaleBatchIdSnapshot() {
+        val dispatcher = FakeDispatcher(normalPolicy)
+        val session = FakeSession().apply {
+            planMap[20L to 1L] = "新词" to RustKeyRange(0u, 0u)
+        }
+        val sm = TopBarStateMachine(dispatcher, editorGuard = null)
+        sm.attachSession(InputTarget.HOST_EDITOR, 1L, session, normalPolicy)
+
+        val newerBatch = CandidateBatch(
+            target = RustInputTarget.HOST_EDITOR,
+            sessionId = 1UL,
+            inputRev = 4UL,
+            batchId = 20UL,
+            isReranked = false,
+            defaultCandidateId = null,
+            items = listOf(cand(1L, "新词", 0, full = false)),
+            activeDisplayPath = emptyList(),
+            hasOddTailKey = false,
+            oddTailDisplay = null,
+        )
+        assertTrue(sm.applyAssociationBatch(newerBatch))
+        assertEquals(20L, sm.uiState.value.associationBatchId)
+        assertEquals(4L, sm.uiState.value.associationInputRev)
+
+        // Click rendered against an older batchId (19) or older inputRev (3) MUST be rejected!
+        assertEquals(null, sm.onAssociationClicked(1L, expectedBatchId = 19L, expectedInputRev = 4L))
+        assertEquals(null, sm.onAssociationClicked(1L, expectedBatchId = 20L, expectedInputRev = 3L))
+        assertEquals(0, session.prepareCalls)
+        assertTrue(dispatcher.committedTexts.isEmpty())
+
+        // Matching snapshot commits cleanly
+        val outcome = sm.onAssociationClicked(1L, expectedBatchId = 20L, expectedInputRev = 4L)
+        assertNotNull(outcome)
+        assertEquals(listOf("新词"), dispatcher.committedTexts)
+    }
+
+    @Test
+    fun activeSlotAdvancesFrontToBackAndUnlockIsContiguousAndFailedLockDoesNotMutate() {
+        val dispatcher = FakeDispatcher(normalPolicy)
+        var failNextLock = false
+        val baseSession = FakeSession()
+        val session = object : com.typeneo.ime.host.EngineSessionBridge by baseSession {
+            override fun lockSyllable(
+                slot: Int,
+                code: String,
+                contextBefore: String?,
+                prevWord: String?,
+            ): CandidateBatch {
+                if (failNextLock) throw IllegalStateException("InvalidSyllableCode")
+                return CandidateBatch(
+                    target = RustInputTarget.HOST_EDITOR,
+                    sessionId = 1UL,
+                    inputRev = (10 + slot).toULong(),
+                    batchId = (10 + slot).toULong(),
+                    isReranked = false,
+                    defaultCandidateId = 1UL,
+                    items = listOf(cand(1L, "后会有期", 8)),
+                    activeDisplayPath = listOf("hou", "hui", "you", "qi"),
+                    hasOddTailKey = false,
+                    oddTailDisplay = null,
+                )
+            }
+
+            override fun unlockSlot(
+                slot: Int,
+                contextBefore: String?,
+                prevWord: String?,
+            ): CandidateBatch = CandidateBatch(
+                target = RustInputTarget.HOST_EDITOR,
+                sessionId = 1UL,
+                inputRev = 30UL,
+                batchId = 30UL,
+                isReranked = false,
+                defaultCandidateId = 1UL,
+                items = listOf(cand(1L, "后会有期", 8)),
+                activeDisplayPath = listOf("hou", "hui", "you", "qi"),
+                hasOddTailKey = false,
+                oddTailDisplay = null,
+            )
+        }
+        val sm = TopBarStateMachine(dispatcher, editorGuard = null)
+        sm.attachSession(InputTarget.HOST_EDITOR, 1L, session, normalPolicy)
+        sm.onFirstPassBatchArrived(
+            CandidateBatch(
+                target = RustInputTarget.HOST_EDITOR,
+                sessionId = 1UL,
+                inputRev = 1UL,
+                batchId = 1UL,
+                isReranked = false,
+                defaultCandidateId = 1UL,
+                items = listOf(cand(1L, "后会有期", 8)),
+                activeDisplayPath = listOf("hou", "hui", "you", "qi"),
+                hasOddTailKey = false,
+                oddTailDisplay = null,
+            ),
+        )
+        // Front-to-back: first unlocked slot must be 0 (NOT 3).
+        assertEquals(0, sm.uiState.value.activeSyllableSlot)
+
+        // Failed lock must NOT mutate lockedSlots or advance activeSyllableSlot.
+        failNextLock = true
+        assertNull(sm.onLockSyllable(0, "qi"))
+        assertEquals(0, sm.uiState.value.activeSyllableSlot)
+        assertTrue(sm.uiState.value.pinyinSegments.none { it.isLocked })
+
+        // Locking slot 0 succeeds and advances activeSyllableSlot to 1.
+        failNextLock = false
+        assertNotNull(sm.onLockSyllable(0, "hz"))
+        assertEquals(1, sm.uiState.value.activeSyllableSlot)
+        assertEquals(listOf(true, false, false, false), sm.uiState.value.pinyinSegments.map { it.isLocked })
+
+        // Locking slot 2 auto-locks 0..=2 and advances activeSyllableSlot to 3.
+        assertNotNull(sm.onLockSyllable(2, "yz"))
+        assertEquals(3, sm.uiState.value.activeSyllableSlot)
+        assertEquals(listOf(true, true, true, false), sm.uiState.value.pinyinSegments.map { it.isLocked })
+
+        // Unlocking slot 1 contiguously unlocks 1..=3, leaving only slot 0 locked.
+        assertNotNull(sm.onUnlockSlot(1))
+        assertEquals(1, sm.uiState.value.activeSyllableSlot)
+        assertEquals(listOf(true, false, false, false), sm.uiState.value.pinyinSegments.map { it.isLocked })
+    }
+
+    @Test
+    fun openSpotEditImmediatelyLocksPrefixAndFiltersCandidates() {
+        val dispatcher = FakeDispatcher(normalPolicy)
+        val baseSession = FakeSession()
+        val lockedCalls = mutableListOf<Pair<Int, String>>()
+        val unlockedCalls = mutableListOf<Int>()
+        val lockedBatch = CandidateBatch(
+            target = RustInputTarget.HOST_EDITOR,
+            sessionId = 1UL,
+            inputRev = 5UL,
+            batchId = 5UL,
+            isReranked = false,
+            defaultCandidateId = 10UL,
+            items = listOf(cand(10L, "后会有期", 8)),
+            activeDisplayPath = listOf("hou", "hui", "you", "qi"),
+            hasOddTailKey = false,
+            oddTailDisplay = null,
+        )
+        val railOpts = listOf(
+            SyllableOption(code = "qi", displayPinyin = "qi", touchLogProb = -0.1f, isLocked = true),
+            SyllableOption(code = "qu", displayPinyin = "qu", touchLogProb = -0.5f, isLocked = false),
+            SyllableOption(code = "wu", displayPinyin = "wu", touchLogProb = -0.8f, isLocked = false),
+        )
+        val session = object : EngineSessionBridge by baseSession {
+            override fun lockSyllable(
+                slot: Int,
+                code: String,
+                contextBefore: String?,
+                prevWord: String?,
+            ): CandidateBatch {
+                lockedCalls.add(slot to code)
+                return lockedBatch
+            }
+
+            override fun unlockSlot(
+                slot: Int,
+                contextBefore: String?,
+                prevWord: String?,
+            ): CandidateBatch {
+                unlockedCalls.add(slot)
+                return lockedBatch.copy(inputRev = 6UL, batchId = 6UL)
+            }
+
+            override fun enumerateValidSyllables(slot: Int): List<SyllableOption> =
+                if (slot == 3) railOpts else emptyList()
+        }
+
+        val sm = TopBarStateMachine(dispatcher, editorGuard = null)
+        sm.attachSession(InputTarget.HOST_EDITOR, 1L, session, normalPolicy)
+        sm.onFirstPassBatchArrived(
+            CandidateBatch(
+                target = RustInputTarget.HOST_EDITOR,
+                sessionId = 1UL,
+                inputRev = 1UL,
+                batchId = 1UL,
+                isReranked = false,
+                defaultCandidateId = 1UL,
+                items = listOf(
+                    CandidateItem(
+                        candidateId = 1UL,
+                        text = "后会有期",
+                        syllablePath = listOf("hz", "hv", "yz", "qi"),
+                        altPaths = emptyList(),
+                        consumedKeys = RustKeyRange(0u, 8u),
+                        wordSegments = emptyList(),
+                        isFullCoverage = true,
+                        isEnWhitelist = false,
+                        sourceFlags = 1u,
+                        allowedFlows = 0x0Fu,
+                        score = -1.0f,
+                    ),
+                    cand(2L, "挂会尤其", 8),
+                ),
+                activeDisplayPath = listOf("hou", "hui", "you", "qi"),
+                hasOddTailKey = false,
+                oddTailDisplay = null,
+            ),
+        )
+
+        // Tapping "qi" (slot 3) on the pinyin strip must immediately lock 0..=3 and filter candidates.
+        sm.openSpotEdit(3)
+        assertEquals(listOf(3 to "qi"), lockedCalls)
+        assertEquals(ComposingPhase.SPOT_EDIT, sm.uiState.value.composingPhase)
+        assertEquals(listOf(true, true, true, true), sm.uiState.value.pinyinSegments.map { it.isLocked })
+        assertEquals(listOf(false, false, false, true), sm.uiState.value.pinyinSegments.map { it.isEditing })
+        assertEquals(listOf("后会有期"), sm.uiState.value.candidates.map { it.text })
+        assertEquals(railOpts, sm.uiState.value.activeSyllableOptions)
+
+        // Unlocking slot 3 clears spotEditSlot and returns to COMPOSING.
+        sm.onUnlockSlot(3)
+        assertEquals(listOf(3), unlockedCalls)
+        assertEquals(ComposingPhase.COMPOSING, sm.uiState.value.composingPhase)
+        assertNull(sm.uiState.value.tempSyllableSlot)
+        assertEquals(listOf(true, true, true, false), sm.uiState.value.pinyinSegments.map { it.isLocked })
+    }
+
+    @Test
+    fun clearAllEditorUndo_restoresTextAndCursor_guardsSessionMismatch_andAutoClears() {
+        val conn = object : com.typeneo.ime.guard.EditorConnectionPort {
+            var buffer = StringBuilder("今天天气不错")
+            var selStart = 2
+            var selEnd = 2
+            override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+                val s = minOf(selStart, selEnd).coerceIn(0, buffer.length)
+                val e = maxOf(selStart, selEnd).coerceIn(s, buffer.length)
+                buffer.replace(s, e, text.toString())
+                selStart = s + text.length
+                selEnd = selStart
+                return true
+            }
+            override fun setComposingText(text: CharSequence, newCursorPosition: Int) = true
+            override fun finishComposingText() = true
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                val s = (minOf(selStart, selEnd) - beforeLength).coerceAtLeast(0)
+                val e = (maxOf(selStart, selEnd) + afterLength).coerceAtMost(buffer.length)
+                buffer.delete(s, e)
+                selStart = s
+                selEnd = s
+                return true
+            }
+            override fun sendBackspaceKeyEvent() = true
+            override fun sendMoveCursorKeyEvent(delta: Int, extendSelection: Boolean) = true
+            override fun setSelection(start: Int, end: Int): Boolean {
+                selStart = start.coerceIn(0, buffer.length)
+                selEnd = end.coerceIn(0, buffer.length)
+                return true
+            }
+            override fun getTextBeforeCursor(maxChars: Int, flags: Int): CharSequence =
+                buffer.substring((minOf(selStart, selEnd) - maxChars).coerceAtLeast(0), minOf(selStart, selEnd))
+            override fun getTextAfterCursor(maxChars: Int, flags: Int): CharSequence =
+                buffer.substring(maxOf(selStart, selEnd), (maxOf(selStart, selEnd) + maxChars).coerceAtMost(buffer.length))
+            override fun getSelectedText(flags: Int): CharSequence =
+                buffer.substring(minOf(selStart, selEnd), maxOf(selStart, selEnd))
+            override fun getCursorCapsMode(reqModes: Int) = 0
+            override fun performEditorAction(editorAction: Int) = true
+        }
+        val guard = com.typeneo.ime.guard.EditorGuard(normalPolicy, clockMs = { 10L })
+        guard.attachHost(42L, null, conn, normalPolicy, Utf16Range(2, 2))
+        val session = FakeSession(sessionId = 42L)
+        val sm = TopBarStateMachine(guard, guard, clockMs = { 10L })
+        sm.attachSession(InputTarget.HOST_EDITOR, 42L, session, normalPolicy)
+
+        // Clear all and register undo snapshot
+        val cleared = guard.clearAllTextWithSnapshot(InputTarget.HOST_EDITOR)
+        assertNotNull(cleared)
+        assertEquals("", conn.buffer.toString())
+        sm.onClearAllEditorText(
+            target = InputTarget.HOST_EDITOR,
+            clearedText = cleared?.text,
+            cursorOffset = cleared?.cursorOffset ?: 0,
+            composingSnapshotId = null,
+        )
+        assertTrue(sm.uiState.value.showUndoChip)
+        assertEquals("已清空输入框", sm.uiState.value.undoChipLabel)
+
+        // Undo restores full text AND cursor offset 2
+        sm.onUndoClear(target = InputTarget.HOST_EDITOR)
+        assertEquals("今天天气不错", conn.buffer.toString())
+        assertEquals(2, conn.selStart)
+        assertEquals(2, conn.selEnd)
+        assertFalse(sm.uiState.value.showUndoChip)
+        assertNull(sm.uiState.value.undoChipLabel)
+
+        // Session mismatch MUST NOT restore stale text into a new editor session
+        sm.onClearAllEditorText(InputTarget.HOST_EDITOR, clearedText = "旧会话文本", cursorOffset = 2)
+        guard.attachHost(99L, null, conn, normalPolicy, Utf16Range(conn.buffer.length, conn.buffer.length))
+        sm.onUndoClear(target = InputTarget.HOST_EDITOR)
+        assertEquals("今天天气不错", conn.buffer.toString())
+        assertFalse(sm.uiState.value.showUndoChip)
+
+        // clearUndoState hides chip explicitly
+        sm.onClearAllEditorText(InputTarget.HOST_EDITOR, clearedText = "abc", cursorOffset = 3)
+        assertTrue(sm.uiState.value.showUndoChip)
+        sm.clearUndoState(InputTarget.HOST_EDITOR)
+        assertFalse(sm.uiState.value.showUndoChip)
+
+        // submitIntent auto-clears editor undo state
+        sm.onClearAllEditorText(InputTarget.HOST_EDITOR, clearedText = "xyz", cursorOffset = 1)
+        assertTrue(sm.uiState.value.showUndoChip)
+        sm.submitIntent(PendingIntentKind.SPACE_COMMIT, target = InputTarget.HOST_EDITOR)
+        assertFalse(sm.uiState.value.showUndoChip)
+
+        // onUndoClear skips setSelection when commitText fails
+        var failCommit = true
+        var setSelectionCalls = 0
+        val failConn = object : com.typeneo.ime.guard.EditorConnectionPort {
+            override fun commitText(text: CharSequence, newCursorPosition: Int) = !failCommit
+            override fun setComposingText(text: CharSequence, newCursorPosition: Int) = true
+            override fun finishComposingText() = true
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) = true
+            override fun sendBackspaceKeyEvent() = true
+            override fun sendMoveCursorKeyEvent(delta: Int, extendSelection: Boolean) = true
+            override fun setSelection(start: Int, end: Int): Boolean {
+                setSelectionCalls++
+                return true
+            }
+            override fun getTextBeforeCursor(maxChars: Int, flags: Int) = ""
+            override fun getTextAfterCursor(maxChars: Int, flags: Int) = ""
+            override fun getSelectedText(flags: Int) = ""
+            override fun getCursorCapsMode(reqModes: Int) = 0
+            override fun performEditorAction(editorAction: Int) = true
+        }
+        guard.attachHost(101L, null, failConn, normalPolicy, Utf16Range(0, 0))
+        sm.onClearAllEditorText(InputTarget.HOST_EDITOR, clearedText = "hello", cursorOffset = 2)
+        sm.onUndoClear(target = InputTarget.HOST_EDITOR)
+        assertEquals(0, setSelectionCalls)
+        failCommit = false
+    }
+
+    @Test
+    fun swipeUpDoubleQuotes_commitsQuotesAndCentersCursor() {
+        val conn = object : com.typeneo.ime.guard.EditorConnectionPort {
+            var buffer = StringBuilder("说")
+            var selStart = 1
+            var selEnd = 1
+            override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+                val s = minOf(selStart, selEnd).coerceIn(0, buffer.length)
+                val e = maxOf(selStart, selEnd).coerceIn(s, buffer.length)
+                buffer.replace(s, e, text.toString())
+                selStart = s + text.length
+                selEnd = selStart
+                return true
+            }
+            override fun setComposingText(text: CharSequence, newCursorPosition: Int) = true
+            override fun finishComposingText() = true
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) = true
+            override fun sendBackspaceKeyEvent() = true
+            override fun sendMoveCursorKeyEvent(delta: Int, extendSelection: Boolean) = true
+            override fun setSelection(start: Int, end: Int): Boolean {
+                selStart = start.coerceIn(0, buffer.length)
+                selEnd = end.coerceIn(0, buffer.length)
+                return true
+            }
+            override fun getTextBeforeCursor(maxChars: Int, flags: Int): CharSequence =
+                buffer.substring((minOf(selStart, selEnd) - maxChars).coerceAtLeast(0), minOf(selStart, selEnd))
+            override fun getTextAfterCursor(maxChars: Int, flags: Int): CharSequence =
+                buffer.substring(maxOf(selStart, selEnd), (maxOf(selStart, selEnd) + maxChars).coerceAtMost(buffer.length))
+            override fun getSelectedText(flags: Int): CharSequence = ""
+            override fun getCursorCapsMode(reqModes: Int) = 0
+            override fun performEditorAction(editorAction: Int) = true
+        }
+        val guard = com.typeneo.ime.guard.EditorGuard(normalPolicy, clockMs = { 10L })
+        guard.attachHost(7L, null, conn, normalPolicy, Utf16Range(1, 1))
+        val sm = TopBarStateMachine(guard, guard, clockMs = { 10L })
+        sm.attachSession(InputTarget.HOST_EDITOR, 7L, FakeSession(sessionId = 7L), normalPolicy)
+
+        assertTrue(sm.submitIntent(PendingIntentKind.SWIPE_UP_SYMBOL_AFTER_COMMIT, payload = "“”", target = InputTarget.HOST_EDITOR))
+        assertEquals("说“”", conn.buffer.toString())
+        assertEquals(2, conn.selStart)
+        assertEquals(2, conn.selEnd)
+    }
+
+    @Test
+    fun singleKeyRerankWithInvalidSlotDoesNotCrashAndLeavesSyllableOptionsEmpty() {
+        val dispatcher = FakeDispatcher(normalPolicy)
+        val throwingSession = object : EngineSessionBridge {
+            override fun pushKey(key: KeyInput, contextBefore: String?, prevWord: String?): CandidateBatch =
+                error("unused")
+            override fun popKey(contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun redecode(contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun lockSyllable(slot: Int, code: String, contextBefore: String?, prevWord: String?): CandidateBatch =
+                error("unused")
+            override fun pinChar(slot: Int, ch: String, contextBefore: String?, prevWord: String?): CandidateBatch =
+                error("unused")
+            override fun clearTempFilter(contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun unlockSlot(slot: Int, contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun unlockAll(contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun enumerateValidSyllables(slot: Int): List<SyllableOption> =
+                throw IllegalStateException("InvalidSlot")
+            override fun clearComposingWithSnapshot(): Long = 1L
+            override fun restoreSnapshot(snapshotId: Long, contextBefore: String?, prevWord: String?): CandidateBatch =
+                error("unused")
+            override fun prepareCommit(inputRev: Long, batchId: Long, candidateId: Long): CommitPlan =
+                error("unused")
+            override fun finishCommit(
+                commitId: Long,
+                result: RustWriteResult,
+                writtenRange: RustUtf16Range?,
+                rangeConfidence: RustRangeConfidence,
+                monotonicTsMs: Long,
+            ) = Unit
+            override fun reconcileCommitRange(
+                commitId: Long,
+                verifiedRange: RustUtf16Range?,
+                upgradePriorOptimistic: Boolean,
+                monotonicTsMs: Long,
+            ) = Unit
+            override fun reconcileCommitRangesUpTo(
+                upToCommitId: Long,
+                verifiedRange: RustUtf16Range?,
+                monotonicTsMs: Long,
+            ) = Unit
+            override fun onBackspaceProgress(
+                deletedRange: RustUtf16Range,
+                isContiguousSuffixFromTail: Boolean,
+                monotonicTsMs: Long,
+            ) = BackspaceOutcome(0u, 0u, false)
+            override fun onExternalEditOrInsert(affectedRange: RustUtf16Range, monotonicTsMs: Long) = Unit
+            override fun flushMaturedLearning(monotonicTsMs: Long) = Unit
+            override fun abortPendingRollbacks() = Unit
+            override fun cancelRerank() = Unit
+            override fun setRerankCallback(callback: RerankCallback?) = Unit
+            override fun updateConfig(config: SessionConfig) = Unit
+            override fun endSession(monotonicTsMs: Long) = Unit
+        }
+
+        val sm = TopBarStateMachine(dispatcher, editorGuard = null, clockMs = { 100L })
+        sm.attachSession(InputTarget.HOST_EDITOR, 1L, throwingSession, normalPolicy)
+
+        // Initial single-key first-pass batch (empty activeDisplayPath, hasOddTailKey = true)
+        sm.onFirstPassBatchArrived(
+            CandidateBatch(
+                target = RustInputTarget.HOST_EDITOR,
+                sessionId = 1UL,
+                inputRev = 1UL,
+                batchId = 1UL,
+                isReranked = false,
+                defaultCandidateId = null,
+                items = listOf(cand(1L, "了", 1, full = true)),
+                activeDisplayPath = emptyList(),
+                hasOddTailKey = true,
+                oddTailDisplay = "KL",
+            ),
+        )
+
+        // Stale/malformed rerank batch arrives claiming activeDisplayPath.size = 1 while Rust rejects slot 0.
+        sm.onRerankBatch(
+            CandidateBatch(
+                target = RustInputTarget.HOST_EDITOR,
+                sessionId = 1UL,
+                inputRev = 1UL,
+                batchId = 2UL,
+                isReranked = true,
+                defaultCandidateId = 1UL,
+                items = listOf(cand(1L, "了", 1, full = true)),
+                activeDisplayPath = listOf("le"),
+                hasOddTailKey = true,
+                oddTailDisplay = "KL",
+            ),
+        )
+        assertTrue(sm.uiState.value.activeSyllableOptions.isEmpty())
+
+        // Opening spot-edit on the invalid slot must not crash or enter broken SPOT_EDIT phase.
+        sm.openSpotEdit(slot = 0)
+        assertEquals(ComposingPhase.COMPOSING, sm.uiState.value.composingPhase)
+        assertTrue(sm.uiState.value.tempSyllableOptions.isEmpty())
     }
 }

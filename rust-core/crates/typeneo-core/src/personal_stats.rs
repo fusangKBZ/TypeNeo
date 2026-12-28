@@ -51,12 +51,27 @@ pub struct PendingCommitRecord {
     pub learning_flushed: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingCompound {
+    pub text: String,
+    pub code: String,
+    pub constituent_commit_ids: Vec<u64>,
+    pub last_commit_id: u64,
+    pub committed_ts_ms: u64,
+    pub source_flags: u32,
+    pub allowed_flows: u32,
+    pub direct_promote: bool,
+    pub cancelled: bool,
+    pub flushed: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct RollbackQueue {
     records: HashMap<u64, PendingCommitRecord>,
     order: Vec<u64>,
     penalized_seg_keys: HashSet<(u64, u32)>,
     revoked_bigram_keys: HashSet<(u64, u32)>,
+    pending_compounds: Vec<PendingCompound>,
 }
 
 impl RollbackQueue {
@@ -127,8 +142,47 @@ impl RollbackQueue {
         }
     }
 
-    pub fn queue_ids(&self) -> &[u64] {
-        &self.order
+    pub fn record_pending_compound(&mut self, compound: PendingCompound) {
+        if let Some(existing) = self.pending_compounds.iter_mut().find(|pc| {
+            !pc.flushed
+                && !pc.cancelled
+                && pc.text == compound.text
+                && pc.code == compound.code
+                && pc.last_commit_id == compound.last_commit_id
+        }) {
+            existing.direct_promote |= compound.direct_promote;
+            if compound.committed_ts_ms > existing.committed_ts_ms {
+                existing.committed_ts_ms = compound.committed_ts_ms;
+            }
+            return;
+        }
+        self.pending_compounds.push(compound);
+        while self.pending_compounds.len() > MAX_PENDING_COMMITS {
+            if let Some(pos) = self
+                .pending_compounds
+                .iter()
+                .position(|pc| pc.flushed || pc.cancelled)
+            {
+                self.pending_compounds.remove(pos);
+            } else {
+                self.pending_compounds.remove(0);
+            }
+        }
+    }
+
+    pub fn active_direct_compounds(&self) -> Vec<(String, String, u32, u32)> {
+        self.pending_compounds
+            .iter()
+            .filter(|pc| !pc.cancelled && !pc.flushed && pc.direct_promote)
+            .map(|pc| {
+                (
+                    pc.text.clone(),
+                    pc.code.clone(),
+                    pc.source_flags,
+                    pc.allowed_flows,
+                )
+            })
+            .collect()
     }
 
     pub fn reconcile_single(
@@ -260,6 +314,7 @@ impl RollbackQueue {
         let mut cancelled_positive_words = 0u32;
         let mut penalized_any = false;
         let mut any_rolled_back = false;
+        let mut affected_cids: HashSet<u64> = HashSet::new();
 
         let ids = self.order.clone();
         for cid in ids.into_iter().rev() {
@@ -285,6 +340,7 @@ impl RollbackQueue {
                 if !overlaps {
                     continue;
                 }
+                affected_cids.insert(cid);
                 let seg_key = (cid, cs.seg.seg_idx);
                 if is_contiguous_suffix_from_tail {
                     if cs.eligibility == SegmentEligibility::Staged {
@@ -328,6 +384,19 @@ impl RollbackQueue {
             }
         }
 
+        if !affected_cids.is_empty() {
+            for pc in &mut self.pending_compounds {
+                if !pc.flushed
+                    && pc
+                        .constituent_commit_ids
+                        .iter()
+                        .any(|cid| affected_cids.contains(cid))
+                {
+                    pc.cancelled = true;
+                }
+            }
+        }
+
         let restored = if any_rolled_back {
             Some(self.compute_surviving_prev_word())
         } else {
@@ -365,6 +434,11 @@ impl RollbackQueue {
                 }
             }
         }
+        for pc in &mut self.pending_compounds {
+            if !pc.flushed {
+                pc.cancelled = true;
+            }
+        }
     }
 
     /// Cancels all staged positive learning & touch EMA on policy tightening.
@@ -388,12 +462,20 @@ impl RollbackQueue {
                 }
             }
         }
+        if cancel_positive {
+            for pc in &mut self.pending_compounds {
+                if !pc.flushed {
+                    pc.cancelled = true;
+                }
+            }
+        }
     }
 
     pub fn abort_all(&mut self, touch_model: &mut TouchModel) {
         for cid in self.order.drain(..) {
             touch_model.cancel_commit(cid);
         }
+        self.pending_compounds.clear();
     }
 
     /// Computes the accurate surviving `prev_word` across remaining commits after rollback.
@@ -484,6 +566,50 @@ impl RollbackQueue {
                 }
             }
         }
+        for pc in &mut self.pending_compounds {
+            if pc.flushed || pc.cancelled {
+                continue;
+            }
+            if !force_all && monotonic_ts_ms.saturating_sub(pc.committed_ts_ms) < ROLLBACK_WINDOW_MS
+            {
+                continue;
+            }
+            let all_constituents_ok = pc.constituent_commit_ids.iter().all(|cid| {
+                match self.records.get(cid) {
+                    Some(rec) => {
+                        rec.final_result == Some(WriteResult::Committed)
+                            && rec
+                                .segments
+                                .iter()
+                                .all(|cs| cs.eligibility == SegmentEligibility::Staged)
+                    }
+                    None => true,
+                }
+            });
+            if !all_constituents_ok {
+                pc.cancelled = true;
+                continue;
+            }
+            pc.flushed = true;
+            if !allow_learn {
+                continue;
+            }
+            if pc.direct_promote {
+                user_dict.record_unigram(&pc.text, &pc.code, pc.source_flags, pc.allowed_flows);
+            } else {
+                user_dict.observe_staging_word(
+                    &pc.text,
+                    &pc.code,
+                    pc.last_commit_id,
+                    pc.source_flags,
+                    pc.allowed_flows,
+                    monotonic_ts_ms,
+                );
+            }
+            wrote_any = true;
+        }
+        self.pending_compounds
+            .retain(|pc| !pc.flushed && !pc.cancelled);
         wrote_any
     }
 }

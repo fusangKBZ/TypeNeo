@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Region
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.util.AttributeSet
@@ -34,13 +35,12 @@ data class VoiceRect(
 }
 
 /**
- * The 5 actions rendered in the voice overlay arc (or compact split-screen bar).
+ * The 4 actions rendered in the voice overlay arc (or compact split-screen bar).
  */
 enum class VoiceOrbAction {
     TRANSLATE_LEFT,
     POLISH,
     CANCEL,
-    ASK_AI,
     TRANSLATE_RIGHT;
 
     /** Maps to C-3 [VoicePostAction]; `null` means explicit cancel. */
@@ -48,7 +48,6 @@ enum class VoiceOrbAction {
         TRANSLATE_LEFT -> VoicePostAction.TRANSLATE_LEFT
         POLISH -> VoicePostAction.POLISH
         CANCEL -> null
-        ASK_AI -> VoicePostAction.ASK_AI
         TRANSLATE_RIGHT -> VoicePostAction.TRANSLATE_RIGHT
     }
 }
@@ -98,9 +97,8 @@ object VoiceLanguageMeta {
             VoiceOrbAction.TRANSLATE_LEFT -> "松手直译为${left.plainName}并替换（4s 超时回退原文）"
             VoiceOrbAction.POLISH -> "松手去除口癖、规范标点后上屏"
             VoiceOrbAction.CANCEL -> "松手取消语音，撤回本轮文字并恢复原选区"
-            VoiceOrbAction.ASK_AI -> "松手携语音进入「问 AI」"
             VoiceOrbAction.TRANSLATE_RIGHT -> "松手直译为${right.plainName}并替换（4s 超时回退原文）"
-            null -> "已识别 $partialCharCount 字 · 松手上屏，滑向居中「取消」撤回"
+            null -> "已识别 $partialCharCount 字 · 松手上屏，滑向「取消」撤回"
         }
     }
 }
@@ -163,14 +161,16 @@ class VoiceOrbGeometry(
     fun hitTestAction(x: Float, y: Float): VoiceOrbAction? = hitTest(x, y).action
 
     companion object {
-        const val NORMAL_HIT_RADIUS_DP: Float = 36f
-        const val CANCEL_HIT_RADIUS_DP: Float = 42f
+        const val NORMAL_HIT_RADIUS_DP: Float = 58f
+        const val CANCEL_HIT_RADIUS_DP: Float = 52f
         const val CANCEL_PRIORITY_BIAS_DP: Float = 6f
-        const val MIN_ARC_OVERLAY_HEIGHT_DP: Float = 280f
-        const val DEFAULT_ARC_HEIGHT_DP: Float = 126f
+        const val MIN_ARC_OVERLAY_HEIGHT_DP: Float = 230f
+        const val DEFAULT_ARC_HEIGHT_DP: Float = 140f
+        const val ORB_DIAMETER_DP: Int = 72
+        const val COMPACT_ORB_HEIGHT_DP: Int = 58
         const val DEFAULT_RELEASE_PAD_HEIGHT_DP: Float = 98f
         const val DEFAULT_COMPACT_BAR_CLEARANCE_DP: Float = 68f
-        const val DEFAULT_ACTIVE_ZONE_TOP_GUARD_DP: Float = 80f
+        const val DEFAULT_ACTIVE_ZONE_TOP_GUARD_DP: Float = 24f
 
         fun bubbleBottomMarginDp(isCompact: Boolean): Float =
             if (isCompact) DEFAULT_COMPACT_BAR_CLEARANCE_DP else DEFAULT_ARC_HEIGHT_DP + DEFAULT_RELEASE_PAD_HEIGHT_DP
@@ -179,8 +179,9 @@ class VoiceOrbGeometry(
             overlayHeightPx < MIN_ARC_OVERLAY_HEIGHT_DP * density
 
         /**
-         * Computes either the full-screen 5-bubble arc layout (`EN` / `润` / red `取消` / `问AI` / `日`)
-         * or the split-screen / short-height compact 5-button horizontal bar fallback.
+         * Computes either the full-screen 3-bubble wide arc layout (`EN` / `润` / `日`)
+         * or the split-screen / short-height compact 3-button horizontal bar fallback.
+         * Leaving the active zone cancels the voice session.
          */
         fun buildLayout(
             widthPx: Float,
@@ -198,29 +199,23 @@ class VoiceOrbGeometry(
             val rightMeta = VoiceLanguageMeta.resolve(rightLang)
 
             val normalRadius = NORMAL_HIT_RADIUS_DP * density
-            val cancelRadius = CANCEL_HIT_RADIUS_DP * density
-            val cancelBias = CANCEL_PRIORITY_BIAS_DP * density
 
             val orbs = if (compact) {
                 val cy = heightPx * 0.5f
-                val step = widthPx / 5f
+                val step = widthPx / 3f
                 listOf(
                     VoiceOrbSpec(VoiceOrbAction.TRANSLATE_LEFT, false, step * 0.5f, cy, normalRadius, 0f, leftMeta.mainLabel, leftMeta.subLabel),
                     VoiceOrbSpec(VoiceOrbAction.POLISH, false, step * 1.5f, cy, normalRadius, 0f, "润", "口语规范"),
-                    VoiceOrbSpec(VoiceOrbAction.CANCEL, true, step * 2.5f, cy, cancelRadius, cancelBias, "取消", "撤回文字"),
-                    VoiceOrbSpec(VoiceOrbAction.ASK_AI, false, step * 3.5f, cy, normalRadius, 0f, "问AI", "语音提问"),
-                    VoiceOrbSpec(VoiceOrbAction.TRANSLATE_RIGHT, false, step * 4.5f, cy, normalRadius, 0f, rightMeta.mainLabel, rightMeta.subLabel),
+                    VoiceOrbSpec(VoiceOrbAction.TRANSLATE_RIGHT, false, step * 2.5f, cy, normalRadius, 0f, rightMeta.mainLabel, rightMeta.subLabel),
                 )
             } else {
                 val resolvedArcH = arcHeightPx ?: (DEFAULT_ARC_HEIGHT_DP * density)
-                val resolvedArcTop = arcTopPx ?: (heightPx - resolvedArcH - 98f * density).coerceAtLeast(0f)
-                // Coordinates match typeneo_14_wave_0-v2.html .v-orb positions.
+                val resolvedArcTop = arcTopPx ?: (heightPx - resolvedArcH - DEFAULT_RELEASE_PAD_HEIGHT_DP * density).coerceAtLeast(12f * density)
+                // Wide balanced 3-orb triangle: outer pair lower, center polish elevated
                 listOf(
-                    VoiceOrbSpec(VoiceOrbAction.TRANSLATE_LEFT, false, widthPx * 0.11f, resolvedArcTop + resolvedArcH * 0.72f, normalRadius, 0f, leftMeta.mainLabel, leftMeta.subLabel),
-                    VoiceOrbSpec(VoiceOrbAction.POLISH, false, widthPx * 0.29f, resolvedArcTop + resolvedArcH * 0.41f, normalRadius, 0f, "润", "口语规范"),
-                    VoiceOrbSpec(VoiceOrbAction.CANCEL, true, widthPx * 0.50f, resolvedArcTop + resolvedArcH * 0.24f, cancelRadius, cancelBias, "取消", "撤回文字"),
-                    VoiceOrbSpec(VoiceOrbAction.ASK_AI, false, widthPx * 0.71f, resolvedArcTop + resolvedArcH * 0.41f, normalRadius, 0f, "问AI", "语音提问"),
-                    VoiceOrbSpec(VoiceOrbAction.TRANSLATE_RIGHT, false, widthPx * 0.89f, resolvedArcTop + resolvedArcH * 0.72f, normalRadius, 0f, rightMeta.mainLabel, rightMeta.subLabel),
+                    VoiceOrbSpec(VoiceOrbAction.TRANSLATE_LEFT, false, widthPx * 0.18f, resolvedArcTop + resolvedArcH * 0.62f, normalRadius, 0f, leftMeta.mainLabel, leftMeta.subLabel),
+                    VoiceOrbSpec(VoiceOrbAction.POLISH, false, widthPx * 0.50f, resolvedArcTop + resolvedArcH * 0.28f, normalRadius, 0f, "润", "口语规范"),
+                    VoiceOrbSpec(VoiceOrbAction.TRANSLATE_RIGHT, false, widthPx * 0.82f, resolvedArcTop + resolvedArcH * 0.62f, normalRadius, 0f, rightMeta.mainLabel, rightMeta.subLabel),
                 )
             }
 
@@ -290,7 +285,7 @@ object VoiceInsetsHelper {
 }
 
 /**
- * Full-screen 5-bubble arc voice overlay with automatic compact 5-button bar fallback
+ * Full-screen 4-bubble symmetric arc voice overlay with automatic compact 4-button bar fallback
  * in split-screen / short-height windows.
  */
 class VoiceOverlayView @JvmOverloads constructor(
@@ -324,10 +319,6 @@ class VoiceOverlayView @JvmOverloads constructor(
     var onOverlayStateChanged: ((isOpen: Boolean) -> Unit)? = null
     var onActionSelected: ((action: VoiceOrbAction?) -> Unit)? = null
 
-    private val centerColumn: LinearLayout
-    private val statusBubble: LinearLayout
-    private val liveTextView: TextView
-    private val hintView: TextView
     private val arcContainer: FrameLayout
     private val compactBar: LinearLayout
     private val orbViews = LinkedHashMap<VoiceOrbAction, Pair<TextView, TextView>>()
@@ -340,62 +331,27 @@ class VoiceOverlayView @JvmOverloads constructor(
         visibility = View.GONE
         isClickable = true
         isFocusable = false
+        clipChildren = false
+        clipToPadding = false
 
-        // Live-transcript bubble + plain-language hint anchored cleanly above the 5-orb arc (or compact bar).
-        centerColumn = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+        // Full 3-bubble wide arc container
+        arcContainer = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
         }
-
-        statusBubble = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            background = bubbleDrawable(isCancel = false)
-            minimumWidth = dp(188)
-        }
-        liveTextView = TextView(context).apply {
-            text = "正在聆听，实时转写中..."
-            textSize = 13.5f
-            gravity = Gravity.CENTER
-            setTextColor(0xFF163010.toInt())
-        }
-        statusBubble.addView(liveTextView)
-        centerColumn.addView(statusBubble)
-
-        hintView = TextView(context).apply {
-            text = VoiceLanguageMeta.hintFor(null, false, 0, leftLang, rightLang)
-            textSize = 12f
-            gravity = Gravity.CENTER
-            setTextColor(0xEBFFFFFF.toInt())
-            setPadding(dp(10), dp(6), dp(10), 0)
-        }
-        centerColumn.addView(hintView)
-
-        addView(
-            centerColumn,
-            LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-            ).apply {
-                bottomMargin = dp(VoiceOrbGeometry.bubbleBottomMarginDp(isCompact = geometry.layout.isCompactBar).roundToInt())
-            },
-        )
-
-        // Full 5-bubble arc container
-        arcContainer = FrameLayout(context)
+        val orbSizePx = dp(VoiceOrbGeometry.ORB_DIAMETER_DP)
+        val arcHeightDp = VoiceOrbGeometry.DEFAULT_ARC_HEIGHT_DP.roundToInt()
         for (spec in geometry.layout.orbs) {
             val (container, mainTv, subTv) = createOrbView(spec)
             orbContainers[spec.action] = container
             orbViews[spec.action] = mainTv to subTv
-            arcContainer.addView(container, LayoutParams(dp(56), dp(56)))
+            arcContainer.addView(container, LayoutParams(orbSizePx, orbSizePx))
         }
         addView(
             arcContainer,
-            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(126), Gravity.BOTTOM).apply {
-                bottomMargin = dp(98)
+            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(arcHeightDp), Gravity.TOP).apply {
+                val initArcTop = (resources.displayMetrics.heightPixels - dp(arcHeightDp) - dp(98)).coerceAtLeast(dp(12))
+                topMargin = initArcTop
             },
         )
 
@@ -424,11 +380,13 @@ class VoiceOverlayView @JvmOverloads constructor(
             LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(98), Gravity.BOTTOM),
         )
 
-        // Split-screen / short-height compact 5-button bar fallback
+        // Split-screen / short-height compact 3-button bar fallback
         compactBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
+            clipChildren = false
+            clipToPadding = false
             setPadding(dp(8), dp(6), dp(8), dp(6))
             setBackgroundColor(0xEB181D26.toInt())
         }
@@ -438,9 +396,9 @@ class VoiceOverlayView @JvmOverloads constructor(
             compactOrbViews[spec.action] = mainTv to subTv
             compactBar.addView(
                 container,
-                LinearLayout.LayoutParams(0, dp(52), 1f).apply {
-                    marginStart = dp(4)
-                    marginEnd = dp(4)
+                LinearLayout.LayoutParams(0, dp(VoiceOrbGeometry.COMPACT_ORB_HEIGHT_DP), 1f).apply {
+                    marginStart = dp(8)
+                    marginEnd = dp(8)
                 },
             )
         }
@@ -488,7 +446,6 @@ class VoiceOverlayView @JvmOverloads constructor(
         rightLang = rightLangCode
         rebuildGeometry(width.toFloat(), height.toFloat())
         applyLanguageLabels()
-        updateHint(leftZone = false)
     }
 
     fun setCompactMode(compact: Boolean) {
@@ -496,19 +453,17 @@ class VoiceOverlayView @JvmOverloads constructor(
         rebuildGeometry(width.toFloat(), height.toFloat())
     }
 
-    fun showOverlay(minHeightPx: Int = dp(320), hostKeyboardHeightPx: Int = 0) {
+    fun showOverlay(minHeightPx: Int = 0, hostKeyboardHeightPx: Int = 0) {
         isOverlayOpen = true
         activeAction = null
-        val targetHeight = maxOf(hostKeyboardHeightPx + dp(120), dp(340), minHeightPx)
-        minimumHeight = minHeightPx
+        minimumHeight = 0
         val lp = layoutParams
-        if (lp != null && lp.height != targetHeight) {
-            lp.height = targetHeight
+        if (lp != null && lp.height != ViewGroup.LayoutParams.MATCH_PARENT) {
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT
             layoutParams = lp
         }
         visibility = View.VISIBLE
         applyHighlight(null, leftZone = false)
-        requestLayout()
         onOverlayStateChanged?.invoke(true)
     }
 
@@ -527,14 +482,6 @@ class VoiceOverlayView @JvmOverloads constructor(
 
     fun updateLiveText(text: String, charCount: Int = text.length) {
         partialCharCount = charCount
-        liveTextView.text = text.ifBlank { "正在聆听，实时转写中..." }
-        if (activeAction != VoiceOrbAction.CANCEL) {
-            updateHint(leftZone = false)
-        }
-    }
-
-    fun updateStatusMessage(message: String) {
-        hintView.text = message
     }
 
     /** Updates highlight using the single shared [VoiceOrbGeometry.hitTest]. */
@@ -577,16 +524,17 @@ class VoiceOverlayView @JvmOverloads constructor(
         isCompactRendered = geometry.layout.isCompactBar
         arcContainer.visibility = if (isCompactRendered) View.GONE else View.VISIBLE
         compactBar.visibility = if (isCompactRendered) View.VISIBLE else View.GONE
-        val desiredBubbleBottom = dp(VoiceOrbGeometry.bubbleBottomMarginDp(isCompact = isCompactRendered).roundToInt())
-        val bubbleLp = centerColumn.layoutParams as? LayoutParams
-        if (bubbleLp != null && bubbleLp.bottomMargin != desiredBubbleBottom) {
-            bubbleLp.bottomMargin = desiredBubbleBottom
-            centerColumn.layoutParams = bubbleLp
-        }
 
         if (!isCompactRendered) {
-            val arcTop = (safeH - dp(126) - dp(98)).coerceAtLeast(0f)
-            val orbHalf = dp(28)
+            val arcHeightDp = VoiceOrbGeometry.DEFAULT_ARC_HEIGHT_DP.roundToInt()
+            val arcTop = (safeH - dp(arcHeightDp) - dp(98)).coerceAtLeast(dp(12).toFloat())
+            val arcLp = arcContainer.layoutParams as LayoutParams
+            val arcTopPx = arcTop.roundToInt()
+            if (arcLp.topMargin != arcTopPx) {
+                arcLp.topMargin = arcTopPx
+                arcContainer.layoutParams = arcLp
+            }
+            val orbHalf = dp(VoiceOrbGeometry.ORB_DIAMETER_DP / 2)
             for (spec in geometry.layout.orbs) {
                 val container = orbContainers[spec.action] ?: continue
                 val lp = container.layoutParams as LayoutParams
@@ -619,10 +567,6 @@ class VoiceOverlayView @JvmOverloads constructor(
     }
 
     private fun applyHighlight(action: VoiceOrbAction?, leftZone: Boolean) {
-        val cancelHot = action == VoiceOrbAction.CANCEL
-        statusBubble.background = bubbleDrawable(isCancel = cancelHot)
-        liveTextView.setTextColor(if (cancelHot) Color.WHITE else 0xFF163010.toInt())
-
         val map = if (isCompactRendered) compactOrbContainers else orbContainers
         val textMap = if (isCompactRendered) compactOrbViews else orbViews
         for ((orbAction, container) in map) {
@@ -640,17 +584,6 @@ class VoiceOverlayView @JvmOverloads constructor(
             mainTv.setTextColor(textColor)
             subTv.setTextColor(textColor)
         }
-        updateHint(leftZone)
-    }
-
-    private fun updateHint(leftZone: Boolean) {
-        hintView.text = VoiceLanguageMeta.hintFor(
-            action = activeAction,
-            leftZone = leftZone,
-            partialCharCount = partialCharCount,
-            leftLang = leftLang,
-            rightLang = rightLang,
-        )
     }
 
     private fun createOrbView(spec: VoiceOrbSpec): Triple<LinearLayout, TextView, TextView> {
@@ -661,13 +594,14 @@ class VoiceOverlayView @JvmOverloads constructor(
         }
         val mainTv = TextView(context).apply {
             text = spec.mainLabel
-            textSize = 13f
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
         }
         val subTv = TextView(context).apply {
             text = spec.subLabel
-            textSize = 9f
+            textSize = 10.5f
             setTextColor(0xE0FFFFFF.toInt())
             gravity = Gravity.CENTER
         }
@@ -696,11 +630,6 @@ class VoiceOverlayView @JvmOverloads constructor(
                 setStroke(dp(1), 0x3DFFFFFF.toInt())
             }
         }
-    }
-
-    private fun bubbleDrawable(isCancel: Boolean): GradientDrawable = GradientDrawable().apply {
-        cornerRadius = dp(16).toFloat()
-        setColor(if (isCancel) 0xFFE5484D.toInt() else 0xFF95EC69.toInt())
     }
 
     private fun dp(value: Int): Int = (value * density).roundToInt()

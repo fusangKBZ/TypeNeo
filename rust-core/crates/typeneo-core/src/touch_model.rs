@@ -9,9 +9,24 @@ use std::collections::HashMap;
 
 pub const DEFAULT_SIGMA_X: f64 = 0.25;
 pub const DEFAULT_SIGMA_Y: f64 = 0.35;
-pub const MIN_SIGMA: f64 = 0.08;
+pub const MIN_SIGMA: f64 = 0.14;
 pub const MAX_SIGMA: f64 = 0.60;
 pub const DEFAULT_EMA_ALPHA: f64 = 0.08;
+
+/// Clamps horizontal centroid `mu_x` strictly to its letter's half of the key so left/right
+/// letters on dual-letter 14-key keys can never cross or invert during EMA calibration.
+#[inline]
+pub fn clamp_mu_x_for_side(mu_x: f64, letter_idx: usize, key_letter_count: usize) -> f64 {
+    if key_letter_count >= 2 {
+        if letter_idx == 0 {
+            mu_x.clamp(0.08, 0.45)
+        } else {
+            mu_x.clamp(0.55, 0.92)
+        }
+    } else {
+        mu_x.clamp(0.15, 0.85)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TouchSceneKey {
@@ -58,13 +73,21 @@ impl GaussianParams2D {
             - (2.0 * std::f64::consts::PI * self.sigma_x * self.sigma_y).ln()
     }
 
-    pub fn update_ema(&mut self, norm_x: f64, norm_y: f64, alpha: f64) {
+    pub fn update_ema_for_side(
+        &mut self,
+        norm_x: f64,
+        norm_y: f64,
+        alpha: f64,
+        letter_idx: usize,
+        key_letter_count: usize,
+    ) {
         let x = norm_x.clamp(0.0, 1.0);
         let y = norm_y.clamp(0.0, 1.0);
         let prev_var_x = self.sigma_x * self.sigma_x;
         let prev_var_y = self.sigma_y * self.sigma_y;
 
-        let new_mu_x = ((1.0 - alpha) * self.mu_x + alpha * x).clamp(0.05, 0.95);
+        let new_mu_x =
+            clamp_mu_x_for_side((1.0 - alpha) * self.mu_x + alpha * x, letter_idx, key_letter_count);
         let new_mu_y = ((1.0 - alpha) * self.mu_y + alpha * y).clamp(0.10, 0.90);
 
         let dx = x - new_mu_x;
@@ -121,14 +144,6 @@ impl TouchModel {
             params: HashMap::new(),
             staged: Vec::new(),
             ema_alpha: DEFAULT_EMA_ALPHA,
-        }
-    }
-
-    pub fn with_ema_alpha(ema_alpha: f64) -> Self {
-        Self {
-            params: HashMap::new(),
-            staged: Vec::new(),
-            ema_alpha: ema_alpha.clamp(0.001, 0.5),
         }
     }
 
@@ -300,7 +315,7 @@ impl TouchModel {
                     .params
                     .entry(key)
                     .or_insert_with(|| GaussianParams2D::default_for_slot(idx, letters.len()));
-                p.update_ema(s.norm_x as f64, s.norm_y as f64, alpha);
+                p.update_ema_for_side(s.norm_x as f64, s.norm_y as f64, alpha, idx, letters.len());
                 folded += 1;
             }
         }
@@ -308,15 +323,6 @@ impl TouchModel {
         // Retain only unflushed entries.
         self.staged.retain(|e| !e.flushed);
         folded
-    }
-
-    pub fn pending_sample_count(&self) -> usize {
-        self.staged
-            .iter()
-            .filter(|e| !e.flushed && !e.cancelled)
-            .flat_map(|e| e.samples.iter())
-            .filter(|s| s.eligible)
-            .count()
     }
 
     pub fn calibrated_sample_count(&self, scene: TouchSceneKey) -> u64 {
@@ -424,14 +430,21 @@ impl TouchModel {
                 hand_mode,
                 keyboard_width_px: width as u32,
             };
+            let upper_key = key_id.to_ascii_uppercase();
+            let lower_ch = ch.to_ascii_lowercase();
+            let letters = letters_for_key_id(scene.layout_id, &upper_key);
+            let (letter_idx, letter_count) = match letters.iter().position(|&c| c == lower_ch) {
+                Some(idx) => (idx, letters.len()),
+                None => continue,
+            };
             self.params.insert(
                 KeyCharKey {
                     scene,
-                    key_id: key_id.to_ascii_uppercase(),
-                    ch: ch.to_ascii_lowercase(),
+                    key_id: upper_key,
+                    ch: lower_ch,
                 },
                 GaussianParams2D {
-                    mu_x: mu_x.clamp(0.05, 0.95),
+                    mu_x: clamp_mu_x_for_side(mu_x, letter_idx, letter_count),
                     mu_y: mu_y.clamp(0.10, 0.90),
                     sigma_x: sigma_x.clamp(MIN_SIGMA, MAX_SIGMA),
                     sigma_y: sigma_y.clamp(MIN_SIGMA, MAX_SIGMA),
@@ -526,5 +539,57 @@ mod tests {
         m.cancel_commit_segment(2, 0);
         assert_eq!(m.flush_matured(9_000, true), 0);
         assert_eq!(m.calibrated_sample_count(sc_std), 1);
+    }
+
+    #[test]
+    fn ema_bounds_prevent_left_right_inversion_and_clamp_legacy_json() {
+        let mut m = TouchModel::new();
+        let sc = scene(LayoutId::Standard14, HandMode::Standard, 1080);
+
+        // Repeatedly feed extreme corrupted normX=1.0 samples for left-side letter 'q' on QW
+        // and normX=0.0 samples for right-side letter 'w' on QW.
+        for i in 0..40u64 {
+            m.stage_commit_touches(
+                i + 1,
+                sc,
+                100 + i,
+                vec![
+                    StagedTouchSample { seg_idx: 0, key_id: "QW".into(), ch: 'q', norm_x: 1.0, norm_y: 0.5, eligible: true },
+                    StagedTouchSample { seg_idx: 1, key_id: "QW".into(), ch: 'w', norm_x: 0.0, norm_y: 0.5, eligible: true },
+                ],
+            );
+        }
+        assert_eq!(m.flush_matured(5_000, true), 80);
+        let pq = m.params_for(sc, "QW", 'q').unwrap();
+        let pw = m.params_for(sc, "QW", 'w').unwrap();
+        assert!(pq.mu_x <= 0.45 && pq.mu_x >= 0.08, "pq.mu_x={}", pq.mu_x);
+        assert!(pw.mu_x >= 0.55 && pw.mu_x <= 0.92, "pw.mu_x={}", pw.mu_x);
+        assert!(pq.mu_x < pw.mu_x);
+        assert!(pq.sigma_x >= MIN_SIGMA && pw.sigma_x >= MIN_SIGMA);
+
+        // Legacy skewed JSON with inverted centroids and tiny sigma self-heals on import.
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "buckets": [
+                {
+                    "layout_id": "Standard14", "hand_mode": "Standard", "keyboard_width_px": 1080,
+                    "key_id": "CV", "ch": "c", "mu_x": 0.91, "mu_y": 0.50,
+                    "sigma_x": 0.05, "sigma_y": 0.06, "sample_count": 20
+                },
+                {
+                    "layout_id": "Standard14", "hand_mode": "Standard", "keyboard_width_px": 1080,
+                    "key_id": "CV", "ch": "v", "mu_x": 0.12, "mu_y": 0.50,
+                    "sigma_x": 0.04, "sigma_y": 0.05, "sample_count": 20
+                }
+            ]
+        })
+        .to_string();
+        m.import_calibration_json(&legacy_json, true).unwrap();
+        let pc = m.params_for(sc, "CV", 'c').unwrap();
+        let pv = m.params_for(sc, "CV", 'v').unwrap();
+        assert!((pc.mu_x - 0.45).abs() < 1e-9);
+        assert!((pv.mu_x - 0.55).abs() < 1e-9);
+        assert!((pc.sigma_x - MIN_SIGMA).abs() < 1e-9);
+        assert!((pv.sigma_x - MIN_SIGMA).abs() < 1e-9);
     }
 }

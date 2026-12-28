@@ -19,6 +19,7 @@ import android.widget.TextView
 import com.typeneo.contracts.ClipboardBucket
 import com.typeneo.contracts.ClipboardRecord
 import com.typeneo.contracts.ClipboardStorePort
+import com.typeneo.contracts.PhraseStorePort
 import com.typeneo.contracts.GraphemeCount
 import com.typeneo.contracts.InputActionDispatcher
 import com.typeneo.contracts.InputCapabilityPolicy
@@ -379,7 +380,7 @@ sealed interface CursorActionResult {
  *
  * Security invariants:
  * - Honest "文首" / "文末" labels (no fake vertical line navigation claim).
- * - Copy/Cut buttons are hidden & disabled when `!policy.allowContextRead`.
+ * - Copy/Cut buttons are hidden & disabled when `!policy.allowContextRead && !policy.allowClipHistoryWrite`.
  * - Copy/Cut are STRICTLY FORBIDDEN from writing internal clipboard history when
  *   `!policy.allowClipHistoryWrite` (even if `allowContextRead` happens to be true).
  * - Paste never reads internal clipboard history when `!policy.allowClipAutoPresent || !policy.allowClipHistoryWrite`.
@@ -391,6 +392,8 @@ class CursorPanelController(
     private val systemClipboard: SystemClipboardPort,
     private val subPanelHost: SubPanelHost,
     private val selectAllHandler: (InputTarget) -> Boolean = { false },
+    private val copyActionHandler: (InputTarget) -> Boolean = { false },
+    private val cutActionHandler: (InputTarget) -> Boolean = { false },
     private val moveToBoundaryHandler: (target: InputTarget, toEnd: Boolean, extendSelection: Boolean) -> Boolean = { _, _, _ -> false },
     private val moveVerticalHandler: (target: InputTarget, down: Boolean, extendSelection: Boolean) -> Boolean = { _, _, _ -> false },
     private val sensitiveDetector: (String) -> Boolean = { false },
@@ -399,7 +402,7 @@ class CursorPanelController(
         private set
 
     fun buttonStates(policy: InputCapabilityPolicy = dispatcher.currentPolicy()): List<CursorButtonState> {
-        val allowRead = policy.allowContextRead
+        val allowCopyCutSelect = policy.allowContextRead || policy.allowClipHistoryWrite
         val allowHistory = policy.allowClipHistoryWrite && policy.allowClipAutoPresent
         return listOf(
             CursorButtonState(CursorEditAction.UP, "↑", visible = true, enabled = true),
@@ -407,9 +410,9 @@ class CursorPanelController(
             CursorButtonState(CursorEditAction.SELECT_TOGGLE, "选择", visible = true, enabled = true, active = selectMode),
             CursorButtonState(CursorEditAction.RIGHT, "→", visible = true, enabled = true),
             CursorButtonState(CursorEditAction.DOWN, "↓", visible = true, enabled = true),
-            CursorButtonState(CursorEditAction.SELECT_ALL, "全选", visible = allowRead, enabled = allowRead),
-            CursorButtonState(CursorEditAction.COPY, "复制", visible = allowRead, enabled = allowRead),
-            CursorButtonState(CursorEditAction.CUT, "剪切", visible = allowRead, enabled = allowRead),
+            CursorButtonState(CursorEditAction.SELECT_ALL, "全选", visible = allowCopyCutSelect, enabled = allowCopyCutSelect),
+            CursorButtonState(CursorEditAction.COPY, "复制", visible = allowCopyCutSelect, enabled = allowCopyCutSelect),
+            CursorButtonState(CursorEditAction.CUT, "剪切", visible = allowCopyCutSelect, enabled = allowCopyCutSelect),
             CursorButtonState(
                 CursorEditAction.PASTE,
                 label = if (allowHistory) "粘贴" else "系统粘贴",
@@ -425,7 +428,7 @@ class CursorPanelController(
         val policy = dispatcher.currentPolicy()
 
         if ((action == CursorEditAction.COPY || action == CursorEditAction.CUT || action == CursorEditAction.SELECT_ALL) &&
-            !policy.allowContextRead
+            !(policy.allowContextRead || policy.allowClipHistoryWrite)
         ) {
             val msg = "当前敏感输入框禁止通过光标面板读取/复制内容"
             subPanelHost.showToast(msg)
@@ -491,33 +494,53 @@ class CursorPanelController(
             }
 
             CursorEditAction.COPY -> {
-                val selected = readSelectedText(policy) ?: return CursorActionResult.NoSelectionOrEmpty
-                if (selected.isEmpty()) return CursorActionResult.NoSelectionOrEmpty
-                systemClipboard.setText(selected)
-                if (policy.allowClipHistoryWrite) {
-                    clipboardStore.recordCopy(selected, sensitiveDetector(selected), policy)
-                    subPanelHost.showToast("已复制")
-                    CursorActionResult.Success("已复制")
+                if (policy.allowContextRead) {
+                    val selected = readSelectedText(policy) ?: return CursorActionResult.NoSelectionOrEmpty
+                    if (selected.isEmpty()) return CursorActionResult.NoSelectionOrEmpty
+                    systemClipboard.setText(selected)
+                    if (policy.allowClipHistoryWrite) {
+                        clipboardStore.recordCopy(selected, sensitiveDetector(selected), policy)
+                        subPanelHost.showToast("已复制")
+                        CursorActionResult.Success("已复制")
+                    } else {
+                        val msg = "已复制到系统剪贴板（严禁写入内部历史）"
+                        subPanelHost.showToast(msg)
+                        CursorActionResult.Success(msg)
+                    }
                 } else {
-                    val msg = "已复制到系统剪贴板（严禁写入内部历史）"
-                    subPanelHost.showToast(msg)
-                    CursorActionResult.Success(msg)
+                    if (copyActionHandler(originatingTarget)) {
+                        val msg = "已复制到剪贴板（仅本地）"
+                        subPanelHost.showToast(msg)
+                        CursorActionResult.Success(msg)
+                    } else {
+                        CursorActionResult.NoSelectionOrEmpty
+                    }
                 }
             }
 
             CursorEditAction.CUT -> {
-                val selected = readSelectedText(policy) ?: return CursorActionResult.NoSelectionOrEmpty
-                if (selected.isEmpty()) return CursorActionResult.NoSelectionOrEmpty
-                systemClipboard.setText(selected)
-                dispatcher.commitText(originatingTarget, "", 1)
-                if (policy.allowClipHistoryWrite) {
-                    clipboardStore.recordCopy(selected, sensitiveDetector(selected), policy)
-                    subPanelHost.showToast("已剪切")
-                    CursorActionResult.Success("已剪切")
+                if (policy.allowContextRead) {
+                    val selected = readSelectedText(policy) ?: return CursorActionResult.NoSelectionOrEmpty
+                    if (selected.isEmpty()) return CursorActionResult.NoSelectionOrEmpty
+                    systemClipboard.setText(selected)
+                    dispatcher.commitText(originatingTarget, "", 1)
+                    if (policy.allowClipHistoryWrite) {
+                        clipboardStore.recordCopy(selected, sensitiveDetector(selected), policy)
+                        subPanelHost.showToast("已剪切")
+                        CursorActionResult.Success("已剪切")
+                    } else {
+                        val msg = "已剪切到系统剪贴板（严禁写入内部历史）"
+                        subPanelHost.showToast(msg)
+                        CursorActionResult.Success(msg)
+                    }
                 } else {
-                    val msg = "已剪切到系统剪贴板（严禁写入内部历史）"
-                    subPanelHost.showToast(msg)
-                    CursorActionResult.Success(msg)
+                    if (cutActionHandler(originatingTarget)) {
+                        val msg = "已剪切到剪贴板（仅本地）"
+                        subPanelHost.showToast(msg)
+                        CursorActionResult.Success(msg)
+                    } else {
+                        CursorActionResult.NoSelectionOrEmpty
+                    }
                 }
             }
 
@@ -581,9 +604,13 @@ class ClipboardPanelController(
     private val clipboardStore: ClipboardStorePort,
     private val subPanelHost: SubPanelHost,
     private val onLaunchBigBang: (text: String, target: InputTarget) -> Unit,
+    private val phraseStore: PhraseStorePort? = null,
 ) {
     var activeBucket: ClipboardBucket = ClipboardBucket.RECENT
         private set
+
+    val usesUnifiedPhraseStore: Boolean
+        get() = phraseStore != null
 
     fun canPresentInternalHistory(policy: InputCapabilityPolicy = dispatcher.currentPolicy()): Boolean =
         policy.allowClipAutoPresent
@@ -597,6 +624,43 @@ class ClipboardPanelController(
             return emptyList()
         }
         return clipboardStore.listByBucket(activeBucket, limit)
+    }
+
+    fun listFrequentPhrases(): List<String> {
+        if (!canPresentInternalHistory()) return emptyList()
+        return phraseStore?.listPhrases().orEmpty()
+    }
+
+    fun addFrequentPhrase(text: String): Boolean {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return false
+        val ps = phraseStore ?: return false
+        ps.addPhrase(cleaned)
+        subPanelHost.showToast("已添加到常用")
+        return true
+    }
+
+    fun deleteFrequentPhrase(text: String) {
+        phraseStore?.deletePhrase(text)
+    }
+
+    fun commitPhrase(text: String): WriteOutcome {
+        dispatcher.onExternalOrManualEdit(originatingTarget, "phrase_commit")
+        val outcome = dispatcher.commitText(originatingTarget, text, 1)
+        subPanelHost.closeToActiveKeyboard()
+        subPanelHost.showToast("常用已上屏")
+        return outcome
+    }
+
+    fun addRecordToFrequent(record: ClipboardRecord) {
+        val ps = phraseStore
+        if (ps != null) {
+            ps.addPhrase(record.text.trim())
+            subPanelHost.showToast("已添加到常用")
+        } else {
+            clipboardStore.moveBucket(record.id, ClipboardBucket.FREQUENT)
+            subPanelHost.showToast("已移入常用")
+        }
     }
 
     fun commitRecord(record: ClipboardRecord): WriteOutcome {
@@ -625,10 +689,18 @@ class ClipboardPanelController(
     }
 
     fun clearActiveBucket() {
-        clipboardStore.clearBucket(activeBucket)
+        if (activeBucket == ClipboardBucket.FREQUENT && phraseStore != null) {
+            phraseStore.listPhrases().forEach { phraseStore.deletePhrase(it) }
+        } else {
+            clipboardStore.clearBucket(activeBucket)
+        }
     }
 
     fun launchBigBang(record: ClipboardRecord) {
+        if (record.isSensitive) {
+            subPanelHost.showToast("敏感内容禁止发送至大爆炸")
+            return
+        }
         onLaunchBigBang(record.text, originatingTarget)
     }
 }
@@ -1119,10 +1191,15 @@ class ClipboardPanelView(
     private val controller: ClipboardPanelController,
     private val tokens: ThemeTokens,
     private val onSyncSystemClipboard: (() -> Unit)? = null,
+    private val systemClipboardProvider: (() -> String?)? = null,
+    private val currentInputTextProvider: (() -> String?)? = null,
+    private val onOpenPhraseEditor: (() -> Unit)? = null,
 ) : LinearLayout(context) {
 
     private val tabsRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+    private val clearBtn = Button(context)
     private val listContainer = LinearLayout(context).apply { orientation = VERTICAL }
+    private var openSwipeCard: View? = null
 
     init {
         val d = resources.displayMetrics.density
@@ -1160,23 +1237,26 @@ class ClipboardPanelView(
                 }
             })
         }
-        header.addView(PanelTheme.flatButton(
-            context = context,
-            label = "清空",
-            textColor = PanelTheme.sub(tokens),
-            bgColor = PanelTheme.surface(tokens),
-            radiusDp = 6f,
-            density = d,
-            textSizeSp = 11.5f,
-            strokeColor = PanelTheme.border(tokens),
-            strokeWidthDp = 0.75f,
-            padHDp = 10,
-        ) {
-            controller.clearActiveBucket()
-            render()
-        }.apply {
+        clearBtn.apply {
+            PanelTheme.applyFlatStyle(this)
+            text = "清空"
+            textSize = 11.5f
+            setTextColor(PanelTheme.sub(tokens))
+            background = PanelTheme.roundedBg(
+                PanelTheme.surface(tokens),
+                6f,
+                d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.75f,
+            )
+            setPadding(PanelTheme.dp(10, d), 0, PanelTheme.dp(10, d), 0)
             layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d))
-        })
+            setOnClickListener {
+                controller.clearActiveBucket()
+                render()
+            }
+        }
+        header.addView(clearBtn)
         addView(header)
 
         val scroll = ScrollView(context).apply {
@@ -1190,6 +1270,7 @@ class ClipboardPanelView(
 
     fun render() {
         val d = resources.displayMetrics.density
+        openSwipeCard = null
         tabsRow.removeAllViews()
         val bucketLabels = listOf(
             ClipboardBucket.RECENT to "最近",
@@ -1218,6 +1299,9 @@ class ClipboardPanelView(
             })
         }
 
+        val isUnifiedFrequent = controller.activeBucket == ClipboardBucket.FREQUENT && controller.usesUnifiedPhraseStore
+        clearBtn.visibility = if (isUnifiedFrequent) View.GONE else View.VISIBLE
+
         listContainer.removeAllViews()
         if (!controller.canPresentInternalHistory()) {
             listContainer.addView(TextView(context).apply {
@@ -1230,11 +1314,16 @@ class ClipboardPanelView(
             return
         }
 
+        if (isUnifiedFrequent) {
+            renderFrequentPhrasesTab(d)
+            return
+        }
+
         val records = controller.listActiveRecords()
         if (records.isEmpty()) {
             listContainer.addView(TextView(context).apply {
-                text = "剪贴板为空"
-                textSize = 12.5f
+                text = "剪贴板为空\n提示：条目左划删除 · 右划加入常用"
+                textSize = 12f
                 gravity = Gravity.CENTER
                 setTextColor(PanelTheme.sub(tokens))
                 setPadding(0, PanelTheme.dp(24, d), 0, PanelTheme.dp(24, d))
@@ -1248,10 +1337,6 @@ class ClipboardPanelView(
                 gravity = Gravity.CENTER_VERTICAL
                 background = PanelTheme.roundedBg(PanelTheme.surface(tokens), 10f, d)
                 setPadding(PanelTheme.dp(10, d), PanelTheme.dp(8, d), PanelTheme.dp(10, d), PanelTheme.dp(8, d))
-                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = PanelTheme.dp(6, d)
-                }
-                setOnClickListener { controller.commitRecord(record) }
             }
             val textView = TextView(context).apply {
                 text = if (record.isSensitive) "🛡 ${record.text}" else record.text
@@ -1263,7 +1348,9 @@ class ClipboardPanelView(
                 }
             }
             val actions = LinearLayout(context).apply { orientation = HORIZONTAL }
-            actions.addView(makeMiniBtn("💥 炸", highlighted = true, d) { controller.launchBigBang(record) })
+            if (!record.isSensitive) {
+                actions.addView(makeMiniBtn("💥 炸", highlighted = true, d) { controller.launchBigBang(record) })
+            }
             actions.addView(makeMiniBtn(
                 if (record.bucket == ClipboardBucket.PINNED) "已顶" else "置顶",
                 highlighted = record.bucket == ClipboardBucket.PINNED,
@@ -1272,14 +1359,274 @@ class ClipboardPanelView(
                 controller.togglePin(record)
                 render()
             })
-            actions.addView(makeMiniBtn("删", highlighted = false, d) {
-                controller.deleteRecord(record.id)
-                render()
-            })
             card.addView(textView)
             card.addView(actions)
-            listContainer.addView(card)
+
+            val swipeRow = buildSwipeRow(
+                foregroundCard = card,
+                enableRightAddFrequent = record.bucket != ClipboardBucket.FREQUENT,
+                d = d,
+                onTap = { controller.commitRecord(record) },
+                onRightSwipeAddFrequent = {
+                    controller.addRecordToFrequent(record)
+                    render()
+                },
+                onDeleteClick = {
+                    controller.deleteRecord(record.id)
+                    render()
+                },
+            )
+            listContainer.addView(swipeRow)
         }
+    }
+
+    private fun renderFrequentPhrasesTab(d: Float) {
+        val addRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = PanelTheme.dp(6, d)
+            }
+        }
+        addRow.addView(PanelTheme.flatButton(
+            context = context,
+            label = "+ 存剪贴板",
+            textColor = PanelTheme.accent(tokens),
+            bgColor = PanelTheme.accentSoft(tokens),
+            radiusDp = 8f,
+            density = d,
+            textSizeSp = 11.5f,
+            padHDp = 6,
+        ) {
+            val clip = systemClipboardProvider?.invoke()?.trim().orEmpty()
+            if (clip.isEmpty()) {
+                android.widget.Toast.makeText(context, "系统剪贴板为空", android.widget.Toast.LENGTH_SHORT).show()
+            } else {
+                controller.addFrequentPhrase(clip)
+                render()
+            }
+        }.apply {
+            layoutParams = LayoutParams(0, PanelTheme.dp(30, d), 1f).apply {
+                marginEnd = PanelTheme.dp(4, d)
+            }
+        })
+        addRow.addView(PanelTheme.flatButton(
+            context = context,
+            label = "+ 存当前输入",
+            textColor = PanelTheme.text(tokens),
+            bgColor = PanelTheme.surface(tokens),
+            radiusDp = 8f,
+            density = d,
+            textSizeSp = 11.5f,
+            strokeColor = PanelTheme.border(tokens),
+            strokeWidthDp = 0.7f,
+            padHDp = 6,
+        ) {
+            val draft = currentInputTextProvider?.invoke()?.trim().orEmpty()
+            if (draft.isEmpty()) {
+                android.widget.Toast.makeText(context, "当前输入框为空", android.widget.Toast.LENGTH_SHORT).show()
+            } else {
+                controller.addFrequentPhrase(draft)
+                render()
+            }
+        }.apply {
+            layoutParams = LayoutParams(0, PanelTheme.dp(30, d), 1f).apply {
+                marginEnd = if (onOpenPhraseEditor != null) PanelTheme.dp(4, d) else 0
+            }
+        })
+        if (onOpenPhraseEditor != null) {
+            addRow.addView(PanelTheme.flatButton(
+                context = context,
+                label = "✎ 自定义",
+                textColor = 0xFFFFFFFF.toInt(),
+                bgColor = PanelTheme.accent(tokens),
+                radiusDp = 8f,
+                density = d,
+                textSizeSp = 11.5f,
+                padHDp = 8,
+            ) {
+                onOpenPhraseEditor.invoke()
+            }.apply {
+                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d))
+            })
+        }
+        listContainer.addView(addRow)
+
+        val phrases = controller.listFrequentPhrases()
+        if (phrases.isEmpty()) {
+            listContainer.addView(TextView(context).apply {
+                text = "暂无常用短语\n可从「最近」右划添加，或点击上方按钮自定义"
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setTextColor(PanelTheme.sub(tokens))
+                setPadding(0, PanelTheme.dp(20, d), 0, PanelTheme.dp(20, d))
+            })
+            return
+        }
+
+        phrases.forEach { phrase ->
+            val card = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = PanelTheme.roundedBg(PanelTheme.surface(tokens), 10f, d)
+                setPadding(PanelTheme.dp(11, d), PanelTheme.dp(9, d), PanelTheme.dp(11, d), PanelTheme.dp(9, d))
+            }
+            card.addView(TextView(context).apply {
+                text = phrase
+                textSize = 12.5f
+                maxLines = 2
+                setTextColor(PanelTheme.text(tokens))
+                layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            })
+            val swipeRow = buildSwipeRow(
+                foregroundCard = card,
+                enableRightAddFrequent = false,
+                d = d,
+                onTap = { controller.commitPhrase(phrase) },
+                onRightSwipeAddFrequent = {},
+                onDeleteClick = {
+                    controller.deleteFrequentPhrase(phrase)
+                    render()
+                },
+            )
+            listContainer.addView(swipeRow)
+        }
+    }
+
+    private fun buildSwipeRow(
+        foregroundCard: View,
+        enableRightAddFrequent: Boolean,
+        d: Float,
+        onTap: () -> Unit,
+        onRightSwipeAddFrequent: () -> Unit,
+        onDeleteClick: () -> Unit,
+    ): android.widget.FrameLayout {
+        val deleteWidthPx = PanelTheme.dp(72, d).toFloat()
+        val addTriggerPx = PanelTheme.dp(56, d).toFloat()
+        val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+
+        val row = android.widget.FrameLayout(context).apply {
+            background = PanelTheme.roundedBg(PanelTheme.fnSurface(tokens), 10f, d)
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = PanelTheme.dp(6, d)
+            }
+            clipChildren = true
+            clipToOutline = true
+        }
+
+        // Left revealed layer ("+ 常用")
+        if (enableRightAddFrequent) {
+            row.addView(TextView(context).apply {
+                text = "+ 常用"
+                textSize = 12f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(0xFFFFFFFF.toInt())
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setPadding(PanelTheme.dp(14, d), 0, 0, 0)
+                setBackgroundColor(0xFF10B981.toInt())
+                layoutParams = android.widget.FrameLayout.LayoutParams(
+                    LayoutParams.MATCH_PARENT,
+                    LayoutParams.MATCH_PARENT,
+                )
+            })
+        }
+
+        // Right revealed red "删除" button
+        val delBtn = TextView(context).apply {
+            text = "删除"
+            textSize = 12.5f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = Gravity.CENTER
+            setBackgroundColor(0xFFEF4444.toInt())
+            layoutParams = android.widget.FrameLayout.LayoutParams(
+                deleteWidthPx.toInt(),
+                LayoutParams.MATCH_PARENT,
+                Gravity.END,
+            )
+            setOnClickListener { onDeleteClick() }
+        }
+        row.addView(delBtn)
+
+        var downX = 0f
+        var downY = 0f
+        var startTx = 0f
+        var draggingH = false
+
+        foregroundCard.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    if (openSwipeCard != null && openSwipeCard !== v) {
+                        openSwipeCard?.animate()?.translationX(0f)?.setDuration(140)?.start()
+                        openSwipeCard = null
+                    }
+                    downX = ev.rawX
+                    downY = ev.rawY
+                    startTx = v.translationX
+                    draggingH = false
+                    true
+                }
+
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downX
+                    val dy = ev.rawY - downY
+                    if (!draggingH && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.15f) {
+                        draggingH = true
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (draggingH) {
+                        val maxRight = if (enableRightAddFrequent) addTriggerPx * 1.35f else 0f
+                        val nextTx = (startTx + dx).coerceIn(-deleteWidthPx * 1.15f, maxRight)
+                        v.translationX = nextTx
+                        return@setOnTouchListener true
+                    }
+                    false
+                }
+
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    if (draggingH) {
+                        val tx = v.translationX
+                        when {
+                            enableRightAddFrequent && tx >= addTriggerPx -> {
+                                v.animate().translationX(0f).setDuration(160).start()
+                                openSwipeCard = null
+                                onRightSwipeAddFrequent()
+                            }
+                            tx <= -deleteWidthPx * 0.45f -> {
+                                v.animate().translationX(-deleteWidthPx).setDuration(150).start()
+                                openSwipeCard = v
+                            }
+                            else -> {
+                                v.animate().translationX(0f).setDuration(150).start()
+                                if (openSwipeCard === v) openSwipeCard = null
+                            }
+                        }
+                        draggingH = false
+                        return@setOnTouchListener true
+                    }
+                    if (ev.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                        if (kotlin.math.abs(v.translationX) > 4f) {
+                            v.animate().translationX(0f).setDuration(140).start()
+                            if (openSwipeCard === v) openSwipeCard = null
+                        } else {
+                            onTap()
+                        }
+                    }
+                    true
+                }
+
+                else -> false
+            }
+        }
+
+        row.addView(
+            foregroundCard,
+            android.widget.FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT,
+                LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        return row
     }
 
     private fun makeMiniBtn(label: String, highlighted: Boolean, d: Float, onClick: () -> Unit): Button =

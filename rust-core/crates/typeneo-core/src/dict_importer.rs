@@ -284,7 +284,7 @@ fn parse_scel(
     if magic != SCEL_MAGIC_DCS && magic != SCEL_MAGIC_ECS {
         return Err(ImeCoreError::ImportFailed);
     }
-    if &bytes[SCEL_PINYIN_OFFSET..SCEL_PINYIN_OFFSET + 4] != &SCEL_PINYIN_MAGIC {
+    if bytes[SCEL_PINYIN_OFFSET..SCEL_PINYIN_OFFSET + 4] != SCEL_PINYIN_MAGIC {
         return Err(ImeCoreError::ImportFailed);
     }
 

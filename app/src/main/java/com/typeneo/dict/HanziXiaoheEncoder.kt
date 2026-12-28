@@ -34,6 +34,22 @@ class HanziXiaoheEncoder(
         const val DEFAULT_ASSET_PATH: String = "core_assets/hanzi_xiaohe_map.tsv"
         private const val MAX_WORD_LEN: Int = 12
 
+        // Canonical Xiaohe overrides for ü-vowel Hanzi omitted or mis-mapped as 'u' in hanzi_xiaohe_map.tsv.
+        private val UE_CHAR_OVERRIDES: Map<Char, String> = mapOf(
+            '女' to "nv",
+            '绿' to "lv",
+            '律' to "lv",
+            '略' to "lt",
+            '虐' to "nt",
+            '旅' to "lv",
+            '榈' to "lv",
+            '侣' to "lv",
+            '滤' to "lv",
+            '屡' to "lv",
+            '驴' to "lv",
+            '缕' to "lv",
+        )
+
         fun fromInputStream(input: InputStream): HanziXiaoheEncoder {
             val map = HashMap<Char, String>(9000)
             BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { reader ->
@@ -49,6 +65,7 @@ class HanziXiaoheEncoder(
                     }
                 }
             }
+            map.putAll(UE_CHAR_OVERRIDES)
             return HanziXiaoheEncoder(map)
         }
 

@@ -1,6 +1,7 @@
 package com.typeneo.ime.host
 
 import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.view.KeyEvent
 import android.view.View
@@ -19,6 +20,13 @@ class TypeNeoImeService : InputMethodService() {
         super.onCreate()
         delegate = TypeNeoImeServiceDelegate(this)
         delegate.onCreate()
+    }
+
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        delegate.onConfigurationChanged(newConfig)
     }
 
     override fun onCreateInputView(): View {

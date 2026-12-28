@@ -2,11 +2,7 @@ package com.typeneo.di
 
 import android.content.Context
 import android.content.SharedPreferences
-import com.typeneo.contracts.HandModePref
-import com.typeneo.contracts.KeyboardHeightTier
-import com.typeneo.contracts.LayoutPref
 import com.typeneo.contracts.PrefStorePort
-import com.typeneo.contracts.SylRailPolicy
 import com.typeneo.contracts.TypeNeoPrefs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow

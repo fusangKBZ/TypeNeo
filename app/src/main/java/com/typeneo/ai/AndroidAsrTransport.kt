@@ -303,6 +303,8 @@ class AndroidAsrSessionTransport(
     },
     private val pipeFactory: () -> Pair<ParcelFileDescriptor, ParcelFileDescriptor>? = { createAndroidPipe() },
     private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val asrModelOverrideProvider: (providerId: String) -> String? = { null },
+    private val fallbackAsrModelOverrideProvider: (providerId: String) -> String? = { null },
 ) : AsrSessionTransport {
 
     private data class SystemSession(
@@ -335,6 +337,10 @@ class AndroidAsrSessionTransport(
     private val systemSessions = ConcurrentHashMap<String, SystemSession>()
     private val offlineSessions = ConcurrentHashMap<String, OfflineSession>()
     private val cloudSessions = ConcurrentHashMap<String, CloudSession>()
+    private val bufferedPcmBySession = ConcurrentHashMap<String, ByteArray>()
+
+    fun getBufferedPcm(voiceTxnId: Long, captureId: Long): ByteArray? =
+        bufferedPcmBySession[sessionKey(voiceTxnId, captureId)]
 
     override fun openSystemSession(
         voiceTxnId: Long,
@@ -580,9 +586,14 @@ class AndroidAsrSessionTransport(
                 if (pcmBytes.isEmpty()) {
                     if (session.terminated.compareAndSet(false, true)) {
                         cloudSessions.remove(key, session)
+                        bufferedPcmBySession.remove(key)
                         listener.onIncompleteOrFailed(voiceTxnId, captureId, null, "EMPTY_AUDIO")
                     }
                     return@submit
+                }
+
+                if (pcmBytes.size <= MAX_FALLBACK_PCM_BYTES) {
+                    bufferedPcmBySession[key] = pcmBytes
                 }
 
                 executeCloudUpload(
@@ -592,6 +603,7 @@ class AndroidAsrSessionTransport(
                     pcmBytes = pcmBytes,
                     hotwords = hotwords,
                     listener = listener,
+                    isFallback = false,
                 )
             } catch (e: IOException) {
                 if (session.terminated.compareAndSet(false, true)) {
@@ -699,6 +711,7 @@ class AndroidAsrSessionTransport(
                 }
             }
             AsrScopeTag.CLOUD_ASR -> {
+                bufferedPcmBySession.remove(key)
                 val session = cloudSessions.remove(key) ?: return
                 if (!session.terminated.compareAndSet(false, true)) return
                 session.httpCall?.cancel()
@@ -730,7 +743,10 @@ class AndroidAsrSessionTransport(
                 val providerId = targetProviderId?.takeIf { it.isNotBlank() } ?: return false
                 val auth = gateway.resolveAuthorizedCredential(providerId)
                 if (auth !is CredentialAuthResult.Authorized) return false
-                if (auth.provider.asrModelId.isNullOrBlank()) return false
+                val fbModel = fallbackAsrModelOverrideProvider(providerId)?.takeIf { it.isNotBlank() }
+                    ?: asrModelOverrideProvider(providerId)?.takeIf { it.isNotBlank() }
+                    ?: auth.provider.asrModelId
+                if (fbModel.isNullOrBlank()) return false
 
                 val key = sessionKey(voiceTxnId, captureId)
                 val session = CloudSession(voiceTxnId = voiceTxnId, captureId = captureId)
@@ -743,6 +759,7 @@ class AndroidAsrSessionTransport(
                         pcmBytes = bufferedPcm,
                         hotwords = hotwords,
                         listener = listener,
+                        isFallback = true,
                     )
                 }
                 true
@@ -794,6 +811,7 @@ class AndroidAsrSessionTransport(
                 }
             }
         }
+        bufferedPcmBySession.clear()
         workerIpcExecutor.shutdownNow()
         cloudExecutor.shutdownNow()
     }
@@ -805,10 +823,12 @@ class AndroidAsrSessionTransport(
         pcmBytes: ByteArray,
         hotwords: List<String>,
         listener: AsrStreamListener,
+        isFallback: Boolean = false,
     ) {
         // Re-check authorization immediately before upload (catches mid-session key revoke or URL change).
         val auth = gateway.resolveAuthorizedCredential(providerId)
         if (auth is CredentialAuthResult.Denied) {
+            if (isFallback) bufferedPcmBySession.remove(key)
             if (session.terminated.compareAndSet(false, true)) {
                 cloudSessions.remove(key, session)
                 listener.onIncompleteOrFailed(
@@ -821,8 +841,13 @@ class AndroidAsrSessionTransport(
             return
         }
         val (provider, apiKey) = auth as CredentialAuthResult.Authorized
-        val asrModel = provider.asrModelId
+        val asrModel = (if (isFallback) {
+            fallbackAsrModelOverrideProvider(providerId)
+        } else {
+            asrModelOverrideProvider(providerId)
+        })?.takeIf { it.isNotBlank() } ?: provider.asrModelId
         if (asrModel.isNullOrBlank()) {
+            if (isFallback) bufferedPcmBySession.remove(key)
             if (session.terminated.compareAndSet(false, true)) {
                 cloudSessions.remove(key, session)
                 listener.onIncompleteOrFailed(
@@ -851,7 +876,20 @@ class AndroidAsrSessionTransport(
                 hotwords = hotwords,
                 requestSpeakerInfo = false,
             )
+        } catch (e: DeepSeekPayloadTooLargeException) {
+            bufferedPcmBySession.remove(key)
+            if (session.terminated.compareAndSet(false, true)) {
+                cloudSessions.remove(key, session)
+                listener.onIncompleteOrFailed(
+                    session.voiceTxnId,
+                    session.captureId,
+                    null,
+                    e.message ?: "CLOUD_ASR_HTTP_413: Payload too large",
+                )
+            }
+            return
         } catch (e: Throwable) {
+            if (isFallback) bufferedPcmBySession.remove(key)
             if (session.terminated.compareAndSet(false, true)) {
                 cloudSessions.remove(key, session)
                 listener.onIncompleteOrFailed(
@@ -923,6 +961,7 @@ class AndroidAsrSessionTransport(
 
                 if (session.terminated.compareAndSet(false, true)) {
                     cloudSessions.remove(key, session)
+                    bufferedPcmBySession.remove(key)
                     listener.onFinal(
                         session.voiceTxnId,
                         session.captureId,
@@ -932,6 +971,7 @@ class AndroidAsrSessionTransport(
                 }
             }
         } catch (e: IOException) {
+            if (isFallback) bufferedPcmBySession.remove(key)
             if (session.terminated.compareAndSet(false, true)) {
                 cloudSessions.remove(key, session)
                 listener.onIncompleteOrFailed(
@@ -943,6 +983,7 @@ class AndroidAsrSessionTransport(
             }
         } finally {
             session.httpCall = null
+            if (isFallback) bufferedPcmBySession.remove(key)
         }
     }
 
@@ -964,7 +1005,8 @@ class AndroidAsrSessionTransport(
             return Result.failure(IllegalStateException("${auth.errorKind}: ${auth.detail}"))
         }
         val (provider, apiKey) = auth as CredentialAuthResult.Authorized
-        val asrModel = provider.asrModelId?.takeIf { it.isNotBlank() }
+        val asrModel = asrModelOverrideProvider(providerId)?.takeIf { it.isNotBlank() }
+            ?: provider.asrModelId?.takeIf { it.isNotBlank() }
             ?: return Result.failure(IllegalStateException("UNSUPPORTED_ASR: Provider '$providerId' has no asrModelId"))
 
         return try {
@@ -1047,15 +1089,20 @@ class AndroidAsrSessionTransport(
         const val CHANNEL_COUNT = 1
         const val PCM_BIT_DEPTH = 16
         const val WAV_HEADER_SIZE_BYTES = 44
+        const val DEEPSEEK_MAX_AUDIO_BYTES = 8 * 1024 * 1024
+        const val MAX_FALLBACK_PCM_BYTES = 16 * 1024 * 1024
         private const val PIPE_READ_BUFFER_SIZE = 4096
         private val WAV_MEDIA_TYPE = "audio/wav".toMediaType()
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        class DeepSeekPayloadTooLargeException(message: String) : IOException(message)
 
         enum class CloudAsrProviderKind {
             SILICONFLOW,
             DASHSCOPE_QWEN3,
             DOUBAO_FLASH,
             MINIMAX,
+            DEEPSEEK_ASR,
             OPENAI_COMPAT,
         }
 
@@ -1081,6 +1128,10 @@ class AndroidAsrSessionTransport(
                 provider.id.equals("minimax", ignoreCase = true) ||
                     host.contains("minimax", ignoreCase = true) ||
                     asrModel.startsWith("asr-", ignoreCase = true) -> CloudAsrProviderKind.MINIMAX
+
+                provider.id.equals("deepseek", ignoreCase = true) ||
+                    host.contains("deepseek.com", ignoreCase = true) ||
+                    asrModel.equals("deepseek-asr", ignoreCase = true) -> CloudAsrProviderKind.DEEPSEEK_ASR
 
                 else -> CloudAsrProviderKind.OPENAI_COMPAT
             }
@@ -1174,6 +1225,33 @@ class AndroidAsrSessionTransport(
                         builder.addHeader("X-Api-Key", apiKey.trim())
                     }
                     builder.build()
+                }
+
+                CloudAsrProviderKind.DEEPSEEK_ASR -> {
+                    if (wavBytes.size > DEEPSEEK_MAX_AUDIO_BYTES) {
+                        throw DeepSeekPayloadTooLargeException(
+                            "CLOUD_ASR_HTTP_413: Audio size ${wavBytes.size} exceeds DeepSeek 8 MiB limit",
+                        )
+                    }
+                    val root = normalized
+                        .removeSuffix("/v1/tools/asr")
+                        .removeSuffix("/v1")
+                        .removeSuffix("/V1")
+                    val endpoint = "$root/v1/tools/asr"
+                    // DeepSeek official ASR accepts ONLY `file` (must NOT send `model`).
+                    val multipartBody = MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart(
+                            "file",
+                            "audio.wav",
+                            wavBytes.toRequestBody(WAV_MEDIA_TYPE),
+                        )
+                        .build()
+                    Request.Builder()
+                        .url(endpoint)
+                        .addHeader("Authorization", "Bearer $apiKey")
+                        .post(multipartBody)
+                        .build()
                 }
 
                 CloudAsrProviderKind.MINIMAX,

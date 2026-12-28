@@ -1,6 +1,7 @@
 package com.typeneo.ime.panels
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.ColorFilter
 import android.graphics.DashPathEffect
@@ -9,15 +10,22 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.SoundPool
+import android.os.Build
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.os.VibratorManager
+import android.util.Log
+import com.typeneo.ime.R
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import com.typeneo.contracts.HandModePref
 import com.typeneo.contracts.InputActionDispatcher
@@ -30,6 +38,8 @@ import com.typeneo.contracts.SubPanelHost
 import com.typeneo.contracts.SubPanelId
 import com.typeneo.contracts.ThemeTokens
 import com.typeneo.contracts.TypeNeoPrefs
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 enum class QuickMenuItemId(val label: String) {
     DARK("夜间模式"),
@@ -37,7 +47,7 @@ enum class QuickMenuItemId(val label: String) {
     SOUND("音效与振动"),
     FONT("字体大小"),
     TOOLBAR("定制工具栏"),
-    PRIVACY("隐私脱敏"),
+    SWITCH_IME("切换输入法"),
     VOICE_CFG("语音设置"),
     BYOK("BYOK 网关"),
     MODE("模式切换"),
@@ -52,51 +62,282 @@ data class QuickMenuItemSpec(
     val isActive: Boolean,
 )
 
+enum class KeyFeedbackKind {
+    LETTER,
+    MODIFIER,
+    HEAVY,
+}
+
 interface KeyFeedbackDriver {
-    fun playClickSound()
-    fun performClickHaptic()
+    fun playClickSound(kind: KeyFeedbackKind = KeyFeedbackKind.LETTER)
+    fun performClickHaptic(kind: KeyFeedbackKind = KeyFeedbackKind.LETTER)
 }
 
 /**
- * SoundPool + VibrationEffect (API 26+) feedback driver.
+ * Crisp Apple Taptic-inspired SoundPool + linear-motor VibrationEffect feedback driver.
+ *
+ * - Prioritizes API 30+ hardware-braked primitives (`PRIMITIVE_TICK`, or `PRIMITIVE_LOW_TICK`
+ *   only when `PRIMITIVE_TICK` is unsupported) with continuous float `scale` for crisp taps and
+ *   linear slider response; falls back to `VibrationEffect.createOneShot(ms, amp)` on devices
+ *   lacking those primitives.
+ * - Runs SoundPool.play() and Vibrator.vibrate() on a dedicated high-priority daemon executor
+ *   so touch dispatch on the UI thread has zero Binder/audio IPC lag.
+ * - Pre-builds & caches crisp linear-motor VibrationEffect primitives (`PRIMITIVE_LOW_TICK` /
+ *   `PRIMITIVE_TICK` / `PRIMITIVE_CLICK`) with `VibrationAttributes.USAGE_MEDIA` on API 33+
+ *   so HyperOS/Android global Touch Feedback mute does not silently drop TypeNeo's own toggle.
+ * - Loads bundled ultra-short zero-onset click WAVs (`R.raw.key_tap`, `R.raw.key_mod`) with
+ *   graceful fallback to `AudioManager.playSoundEffect`.
  */
-class AndroidKeyFeedbackDriver(context: Context, soundResId: Int = 0) : KeyFeedbackDriver {
-    private val soundPool: SoundPool? = SoundPool.Builder()
-        .setMaxStreams(2)
-        .setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build(),
-        )
-        .build()
+class AndroidKeyFeedbackDriver(
+    context: Context,
+    soundResId: Int = 0,
+    private val soundVolumeProvider: () -> Float = { 0.55f },
+    private val hapticStrengthProvider: () -> Float = { 0.32f },
+) : KeyFeedbackDriver {
+    private val appContext: Context = context.applicationContext ?: context
+    private val audioManager: AudioManager? =
+        appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    private val loadedSoundId: Int = if (soundResId != 0 && soundPool != null) {
-        soundPool.load(context, soundResId, 1)
-    } else {
-        0
-    }
-
-    @Suppress("DEPRECATION")
-    private val vibrator: Vibrator? = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-
-    override fun playClickSound() {
-        if (loadedSoundId != 0) {
-            soundPool?.play(loadedSoundId, 0.35f, 0.35f, 0, 0, 1.0f)
+    private val feedbackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "typeneo-key-feedback").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
         }
     }
 
-    override fun performClickHaptic() {
-        val v = vibrator ?: return
+    private val soundPool: SoundPool? = runCatching {
+        SoundPool.Builder()
+            .setMaxStreams(6)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build(),
+            )
+            .build()
+    }.getOrNull()
+
+    private val readySoundIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
+    private val letterSoundId: Int = runCatching {
+        soundPool?.setOnLoadCompleteListener { _, sampleId, status ->
+            if (status == 0) readySoundIds.add(sampleId)
+        }
+        val res = if (soundResId != 0) soundResId else R.raw.key_tap
+        soundPool?.load(appContext, res, 1) ?: 0
+    }.getOrDefault(0)
+
+    private val modifierSoundId: Int = runCatching {
+        soundPool?.load(appContext, R.raw.key_mod, 1) ?: 0
+    }.getOrDefault(0)
+
+    @Suppress("DEPRECATION")
+    private val vibrator: Vibrator? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+        } else {
+            appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+    }.getOrNull()
+
+    private val hasVibrator: Boolean = runCatching { vibrator?.hasVibrator() == true }.getOrDefault(false)
+
+    private val hasAmplitudeControl: Boolean = runCatching {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && vibrator?.hasAmplitudeControl() == true
+    }.getOrDefault(false)
+
+    private val supportsLowTick: Boolean = runCatching {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            vibrator?.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK) == true
+    }.getOrDefault(false)
+
+    private val supportsTick: Boolean = runCatching {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            vibrator?.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK) == true
+    }.getOrDefault(false)
+
+    private val supportsClick: Boolean = runCatching {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            vibrator?.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK) == true
+    }.getOrDefault(false)
+
+    init {
         runCatching {
-            if (v.hasVibrator()) {
-                v.vibrate(VibrationEffect.createOneShot(12L, VibrationEffect.DEFAULT_AMPLITUDE))
+            Log.i(
+                "TypeNeo",
+                "AndroidKeyFeedbackDriver hasVibrator=$hasVibrator hasAmp=$hasAmplitudeControl lowTick=$supportsLowTick tick=$supportsTick click=$supportsClick",
+            )
+        }
+    }
+
+    private data class HapticEffectCache(
+        val bucket: Int,
+        val letter: VibrationEffect?,
+        val modifier: VibrationEffect?,
+        val heavy: VibrationEffect?,
+    )
+
+    // Pre-built and cached effects avoid repeated IPC capability/allocation work on steady slider values.
+    @Volatile
+    private var effectCache: HapticEffectCache = buildEffectCache(
+        (sanitizeUnit(hapticStrengthProvider(), 0.32f) * 100f).roundToInt(),
+    )
+
+    private fun sanitizeUnit(value: Float, fallback: Float): Float =
+        if (value.isNaN()) fallback else value.coerceIn(0f, 1f)
+
+    private fun buildEffectCache(bucket: Int): HapticEffectCache {
+        val strength = (bucket / 100f).coerceIn(0f, 1f)
+        return HapticEffectCache(
+            bucket = bucket,
+            letter = buildVibrationEffect(KeyFeedbackKind.LETTER, strength),
+            modifier = buildVibrationEffect(KeyFeedbackKind.MODIFIER, strength),
+            heavy = buildVibrationEffect(KeyFeedbackKind.HEAVY, strength),
+        )
+    }
+
+    // USAGE_MEDIA respects TypeNeo's own prefs.vibrateOn switch and prevents Xiaomi HyperOS from
+    // dropping key haptics with IGNORED_FOR_SETTINGS when system global Touch Feedback is OFF.
+    private val mediaVibrationAttrs: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        VibrationAttributes.Builder()
+            .setUsage(VibrationAttributes.USAGE_MEDIA)
+            .build()
+    } else {
+        null
+    }
+
+    private fun buildVibrationEffect(kind: KeyFeedbackKind, strength: Float): VibrationEffect? = runCatching {
+        val s = sanitizeUnit(strength, 0.32f)
+        if (s <= 0.005f) return@runCatching null
+        // Priority 1: API 30+ hardware-braked primitives with continuous float scale.
+        // Prefer PRIMITIVE_TICK for all key kinds (LOW_TICK only if TICK is unavailable) to avoid
+        // dead 1ms taps and unbraked open-loop RTP ringing while preserving smooth slider scaling.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && (supportsTick || supportsLowTick)) {
+            val scale = computePrimitiveScale(kind, s) ?: return@runCatching null
+            val primitiveId = if (supportsTick) {
+                VibrationEffect.Composition.PRIMITIVE_TICK
+            } else {
+                VibrationEffect.Composition.PRIMITIVE_LOW_TICK
+            }
+            return@runCatching VibrationEffect.startComposition()
+                .addPrimitive(primitiveId, scale)
+                .compose()
+        }
+        // Priority 2: fallback on older devices lacking PRIMITIVE_TICK / PRIMITIVE_LOW_TICK.
+        if (hasAmplitudeControl && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return@runCatching computeOneShotParams(kind, s)?.let { (ms, amp) ->
+                VibrationEffect.createOneShot(ms, amp)
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            when (kind) {
+                KeyFeedbackKind.LETTER -> VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK)
+                KeyFeedbackKind.MODIFIER -> VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK)
+                KeyFeedbackKind.HEAVY -> VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)
+            }
+        } else {
+            computeOneShotParams(kind, s)?.let { (ms, amp) ->
+                VibrationEffect.createOneShot(ms, amp)
+            }
+        }
+    }.getOrNull()
+
+    override fun playClickSound(kind: KeyFeedbackKind) {
+        val vol = sanitizeUnit(soundVolumeProvider(), 0.55f)
+        if (vol <= 0.005f || feedbackExecutor.isShutdown) return
+        runCatching {
+            feedbackExecutor.execute {
+                val id = if (kind == KeyFeedbackKind.LETTER) letterSoundId else modifierSoundId
+                val volume = when (kind) {
+                    KeyFeedbackKind.LETTER -> (vol * 0.85f).coerceIn(0f, 1f)
+                    KeyFeedbackKind.MODIFIER -> (vol * 0.96f).coerceIn(0f, 1f)
+                    KeyFeedbackKind.HEAVY -> vol
+                }
+                val rate = when (kind) {
+                    KeyFeedbackKind.LETTER -> 1.0f
+                    KeyFeedbackKind.MODIFIER -> 0.96f
+                    KeyFeedbackKind.HEAVY -> 0.88f
+                }
+                if (id != 0 && readySoundIds.contains(id) && soundPool != null) {
+                    val stream = soundPool.play(id, volume, volume, 1, 0, rate)
+                    if (stream != 0) return@execute
+                }
+                runCatching {
+                    val fx = when (kind) {
+                        KeyFeedbackKind.LETTER -> AudioManager.FX_KEYPRESS_STANDARD
+                        KeyFeedbackKind.MODIFIER -> AudioManager.FX_KEYPRESS_SPACEBAR
+                        KeyFeedbackKind.HEAVY -> AudioManager.FX_KEYPRESS_DELETE
+                    }
+                    audioManager?.playSoundEffect(fx, (vol * 0.85f).coerceIn(0f, 1f))
+                }
+            }
+        }
+    }
+
+    override fun performClickHaptic(kind: KeyFeedbackKind) {
+        if (!hasVibrator || feedbackExecutor.isShutdown) return
+        val v = vibrator ?: return
+        val strength = sanitizeUnit(hapticStrengthProvider(), 0.32f)
+        if (strength <= 0.005f) return
+        val bucket = (strength * 100f).roundToInt()
+        var cache = effectCache
+        if (cache.bucket != bucket) {
+            cache = buildEffectCache(bucket)
+            effectCache = cache
+        }
+        val effect = when (kind) {
+            KeyFeedbackKind.LETTER -> cache.letter
+            KeyFeedbackKind.MODIFIER -> cache.modifier
+            KeyFeedbackKind.HEAVY -> cache.heavy
+        } ?: return
+        runCatching {
+            feedbackExecutor.execute {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && mediaVibrationAttrs is VibrationAttributes) {
+                        v.vibrate(effect, mediaVibrationAttrs)
+                    } else {
+                        v.vibrate(effect)
+                    }
+                }
             }
         }
     }
 
     fun release() {
+        runCatching { feedbackExecutor.shutdownNow() }
         soundPool?.release()
+    }
+
+    companion object {
+        fun computePrimitiveScale(kind: KeyFeedbackKind, strength: Float): Float? {
+            val s = if (strength.isNaN()) 0.32f else strength.coerceIn(0f, 1f)
+            if (s <= 0.005f) return null
+            val p = s.toDouble().pow(1.25).toFloat()
+            return when (kind) {
+                KeyFeedbackKind.LETTER -> (0.08f + 0.72f * p).coerceIn(0.08f, 0.80f)
+                KeyFeedbackKind.MODIFIER -> (0.14f + 0.86f * p).coerceIn(0.14f, 1.00f)
+                KeyFeedbackKind.HEAVY -> (0.20f + 0.80f * p).coerceIn(0.20f, 1.00f)
+            }
+        }
+
+        fun computeOneShotParams(kind: KeyFeedbackKind, strength: Float): Pair<Long, Int>? {
+            val s = if (strength.isNaN()) 0.32f else strength.coerceIn(0f, 1f)
+            if (s <= 0.005f) return null
+            val p = s.toDouble().pow(1.35).toFloat()
+            val (ms, amp) = when (kind) {
+                // Viable LRA start durations for legacy fallback motors lacking primitive support.
+                KeyFeedbackKind.LETTER ->
+                    (4L + (2f * s).roundToInt()).coerceIn(4L, 6L) to
+                        (30f + 225f * p).roundToInt().coerceIn(30, 255)
+                KeyFeedbackKind.MODIFIER ->
+                    (6L + (2f * s).roundToInt()).coerceIn(6L, 8L) to
+                        (38f + 217f * p).roundToInt().coerceIn(30, 255)
+                KeyFeedbackKind.HEAVY ->
+                    (8L + (2f * s).roundToInt()).coerceIn(8L, 10L) to
+                        (48f + 207f * p).roundToInt().coerceIn(30, 255)
+            }
+            return ms to amp
+        }
     }
 }
 
@@ -104,10 +345,18 @@ class KeyFeedbackController(
     private val prefStore: PrefStorePort,
     private val driver: KeyFeedbackDriver,
 ) {
-    fun onKeyFeedback() {
+    fun onKeyFeedback(kind: KeyFeedbackKind = KeyFeedbackKind.LETTER) {
         val prefs = prefStore.prefs.value
-        if (prefs.soundOn) driver.playClickSound()
-        if (prefs.vibrateOn) driver.performClickHaptic()
+        if (prefs.soundOn) driver.playClickSound(kind)
+        if (prefs.vibrateOn) driver.performClickHaptic(kind)
+    }
+
+    fun playSoundSample(kind: KeyFeedbackKind = KeyFeedbackKind.LETTER) {
+        driver.playClickSound(kind)
+    }
+
+    fun playHapticSample(kind: KeyFeedbackKind = KeyFeedbackKind.LETTER) {
+        driver.performClickHaptic(kind)
     }
 }
 
@@ -116,6 +365,7 @@ interface QuickMenuCallbacks {
     fun onOpenByokSettings() {}
     fun onOpenQuickSub(itemId: QuickMenuItemId, label: String) {}
     fun onToggleFloatCapsule(desiredEnabled: Boolean) {}
+    fun onSwitchInputMethod() {}
 }
 
 /**
@@ -135,7 +385,6 @@ class QuickMenuController(
         return QuickMenuItemId.entries.map { id ->
             val active = when (id) {
                 QuickMenuItemId.DARK -> prefs.darkMode
-                QuickMenuItemId.PRIVACY -> prefs.optionalEmailRedactionOn
                 QuickMenuItemId.CAPSULE -> prefs.floatCapsuleOn
                 QuickMenuItemId.MODE -> prefs.handMode != HandModePref.OFF
                 else -> false
@@ -160,6 +409,8 @@ class QuickMenuController(
 
             QuickMenuItemId.BYOK -> callbacks.onOpenByokSettings()
 
+            QuickMenuItemId.SWITCH_IME -> callbacks.onSwitchInputMethod()
+
             else -> {
                 subPanelHost.openPanel(SubPanelId.QUICK_SUB, preserveTarget = true)
                 callbacks.onOpenQuickSub(id, id.label)
@@ -172,6 +423,14 @@ class QuickMenuController(
 
     fun playFeedbackSample() {
         feedbackController.onKeyFeedback()
+    }
+
+    fun playSoundSample() {
+        feedbackController.playSoundSample()
+    }
+
+    fun playHapticSample(kind: KeyFeedbackKind = KeyFeedbackKind.LETTER) {
+        feedbackController.playHapticSample(kind)
     }
 
     fun updateHeightTier(tier: KeyboardHeightTier): TypeNeoPrefs =
@@ -340,18 +599,17 @@ class QuickMenuIconDrawable(
                 canvas.drawLine(9.5f, 14.5f, 14.5f, 14.5f, strokePaint)
             }
 
-            QuickMenuItemId.PRIVACY -> {
-                path.reset()
-                path.moveTo(12f, 3f)
-                path.lineTo(5f, 6f)
-                path.lineTo(5f, 12f)
-                path.cubicTo(5f, 16.5f, 8f, 19.8f, 12f, 21f)
-                path.cubicTo(16f, 19.8f, 19f, 16.5f, 19f, 12f)
-                path.lineTo(19f, 6f)
-                path.close()
-                canvas.drawPath(path, strokePaint)
-                canvas.drawLine(9f, 12f, 11f, 14f, strokePaint)
-                canvas.drawLine(11f, 14f, 15f, 10f, strokePaint)
+            QuickMenuItemId.SWITCH_IME -> {
+                // Clean 24x24 thin-line globe + separated bidirectional swap badge for IME picker.
+                canvas.drawCircle(10f, 10f, 6.5f, strokePaint)
+                canvas.drawLine(3.5f, 10f, 16.5f, 10f, strokePaint)
+                rect.set(7.2f, 3.5f, 12.8f, 16.5f)
+                canvas.drawOval(rect, strokePaint)
+                // Bottom-right bidirectional swap arrows (clear of globe outline)
+                canvas.drawLine(15f, 16.5f, 21f, 16.5f, strokePaint)
+                canvas.drawLine(19f, 14.5f, 21f, 16.5f, strokePaint)
+                canvas.drawLine(15f, 20f, 21f, 20f, strokePaint)
+                canvas.drawLine(17f, 18f, 15f, 20f, strokePaint)
             }
 
             QuickMenuItemId.VOICE_CFG -> {
@@ -468,7 +726,7 @@ class QuickMenuPanelView(
                 setPadding(PanelTheme.dp(2, d), PanelTheme.dp(4, d), PanelTheme.dp(2, d), PanelTheme.dp(4, d))
                 setOnClickListener {
                     controller.onTileClick(item.id)
-                    if (item.id == QuickMenuItemId.DARK || item.id == QuickMenuItemId.CAPSULE || item.id == QuickMenuItemId.PRIVACY) {
+                    if (item.id == QuickMenuItemId.DARK || item.id == QuickMenuItemId.CAPSULE) {
                         tokens = tokens.copy(isDark = controller.currentPrefs().darkMode)
                         render()
                     }
@@ -670,10 +928,25 @@ class QuickSubPanelView(
     private val onOpenByokSettings: () -> Unit = {},
     private val systemClipboardProvider: (() -> String?)? = null,
     private val currentInputTextProvider: (() -> String?)? = null,
+    private val soundVolumeProvider: () -> Float = { 0.55f },
+    private val onSoundVolumeChanged: (Float) -> Unit = {},
+    private val hapticStrengthProvider: () -> Float = { 0.32f },
+    private val onHapticStrengthChanged: (Float) -> Unit = {},
 ) : LinearLayout(context) {
 
     private val body = LinearLayout(context).apply { orientation = VERTICAL }
     private var phrasesView: QuickPhrasesSubPanelView? = null
+    private var isDraggingSlider = false
+    private var activeSoundSlider: SeekBar? = null
+    private var activeSoundValueView: TextView? = null
+    private var activeHapticSlider: SeekBar? = null
+    private var activeHapticValueView: TextView? = null
+    private var lastSliderTokens: ThemeTokens? = null
+
+    override fun onDetachedFromWindow() {
+        isDraggingSlider = false
+        super.onDetachedFromWindow()
+    }
 
     init {
         val d = resources.displayMetrics.density
@@ -707,9 +980,21 @@ class QuickSubPanelView(
             it.render()
             return
         }
+        if (isDraggingSlider) return
         val d = resources.displayMetrics.density
         val prefs = controller.currentPrefs()
-        body.removeAllViews()
+        if (itemId != QuickMenuItemId.SOUND ||
+            lastSliderTokens != tokens ||
+            activeSoundSlider == null ||
+            activeHapticSlider == null
+        ) {
+            body.removeAllViews()
+            activeSoundSlider = null
+            activeSoundValueView = null
+            activeHapticSlider = null
+            activeHapticValueView = null
+            lastSliderTokens = null
+        }
 
         when (itemId) {
             QuickMenuItemId.SIZE -> {
@@ -756,14 +1041,70 @@ class QuickSubPanelView(
             }
 
             QuickMenuItemId.SOUND -> {
-                addCard("按键轻击音效", makeSwitch(prefs.soundOn, d) {
-                    controller.updateSoundOn(it)
-                    render()
-                }, d)
-                addCard("触感振动反馈", makeSwitch(prefs.vibrateOn, d) {
-                    controller.updateVibrateOn(it)
-                    render()
-                }, d)
+                val rawSound = soundVolumeProvider()
+                val safeSound = if (rawSound.isNaN()) 0.55f else rawSound.coerceIn(0f, 1f)
+                val targetSoundPct = if (prefs.soundOn) (safeSound * 100f).roundToInt().coerceIn(0, 100) else 0
+                val rawHaptic = hapticStrengthProvider()
+                val safeHaptic = if (rawHaptic.isNaN()) 0.32f else rawHaptic.coerceIn(0f, 1f)
+                val targetHapticPct = if (prefs.vibrateOn) (safeHaptic * 100f).roundToInt().coerceIn(0, 100) else 0
+
+                val sBar = activeSoundSlider
+                val sVal = activeSoundValueView
+                val hBar = activeHapticSlider
+                val hVal = activeHapticValueView
+                if (lastSliderTokens == tokens && sBar != null && sVal != null && hBar != null && hVal != null) {
+                    if (sBar.progress != targetSoundPct) sBar.progress = targetSoundPct
+                    sVal.text = if (targetSoundPct == 0) "关闭" else "${targetSoundPct}%"
+                    if (hBar.progress != targetHapticPct) hBar.progress = targetHapticPct
+                    hVal.text = if (targetHapticPct == 0) "关闭" else "${targetHapticPct}%"
+                    return
+                }
+
+                val (soundCard, soundBar, soundVal) = makeSliderCard(
+                    title = "按键声音大小",
+                    initialPercent = targetSoundPct,
+                    d = d,
+                    onProgressChanged = { pct ->
+                        onSoundVolumeChanged(pct / 100f)
+                        val desiredOn = pct > 0
+                        if (controller.currentPrefs().soundOn != desiredOn) {
+                            controller.updateSoundOn(desiredOn)
+                        }
+                    },
+                    onStopTracking = { pct ->
+                        if (pct > 0) {
+                            controller.playSoundSample()
+                        }
+                    },
+                )
+                body.addView(soundCard)
+
+                val (hapticCard, hapticBar, hapticVal) = makeSliderCard(
+                    title = "震动强度",
+                    initialPercent = targetHapticPct,
+                    d = d,
+                    onProgressChanged = { pct ->
+                        onHapticStrengthChanged(pct / 100f)
+                        val desiredOn = pct > 0
+                        if (controller.currentPrefs().vibrateOn != desiredOn) {
+                            controller.updateVibrateOn(desiredOn)
+                        }
+                    },
+                    onStopTracking = { pct ->
+                        onHapticStrengthChanged(pct / 100f)
+                        if (pct > 0) {
+                            controller.playHapticSample(KeyFeedbackKind.LETTER)
+                        }
+                    },
+                )
+                body.addView(hapticCard)
+
+                activeSoundSlider = soundBar
+                activeSoundValueView = soundVal
+                activeHapticSlider = hapticBar
+                activeHapticValueView = hapticVal
+                lastSliderTokens = tokens
+
                 body.addView(PanelTheme.flatButton(
                     context = context,
                     label = "试听按键轻击手感",
@@ -814,24 +1155,6 @@ class QuickSubPanelView(
                         render()
                     }, d)
                 }
-            }
-
-            QuickMenuItemId.PRIVACY -> {
-                addCard(
-                    "核心敏感项脱敏（手机/证件/密钥）",
-                    TextView(context).apply {
-                        text = "强制开启"
-                        textSize = 11f
-                        setTextColor(0xFF059669.toInt())
-                        background = PanelTheme.roundedBg(0x2410B981, 999f, d)
-                        setPadding(PanelTheme.dp(8, d), PanelTheme.dp(3, d), PanelTheme.dp(8, d), PanelTheme.dp(3, d))
-                    },
-                    d,
-                )
-                addCard("可选邮箱脱敏", makeSwitch(prefs.optionalEmailRedactionOn, d) {
-                    controller.updateOptionalEmailRedaction(it)
-                    render()
-                }, d)
             }
 
             QuickMenuItemId.VOICE_CFG -> {
@@ -908,6 +1231,7 @@ class QuickSubPanelView(
             }
 
             QuickMenuItemId.MODE -> {
+                val extraStore = com.typeneo.di.TypeNeoAppGraph.get(context).extraPrefsStore
                 addCard(
                     "键盘握持模式",
                     makeSegmented(
@@ -928,6 +1252,14 @@ class QuickSubPanelView(
                         d,
                     ) {
                         controller.updateLayout(it)
+                        render()
+                    },
+                    d,
+                )
+                addCard(
+                    "键面显示声母/韵母辅助",
+                    makeSwitch(extraStore.showShuangpinHints.value, d) {
+                        extraStore.setShowShuangpinHints(it)
                         render()
                     },
                     d,
@@ -964,6 +1296,89 @@ class QuickSubPanelView(
         })
         card.addView(trailing)
         body.addView(card)
+    }
+
+    private fun makeSliderCard(
+        title: String,
+        initialPercent: Int,
+        d: Float,
+        onProgressChanged: (Int) -> Unit,
+        onStopTracking: (Int) -> Unit,
+    ): Triple<LinearLayout, SeekBar, TextView> {
+        val clampedInitial = initialPercent.coerceIn(0, 100)
+        val card = LinearLayout(context).apply {
+            orientation = VERTICAL
+            background = PanelTheme.roundedBg(
+                PanelTheme.surface(tokens),
+                10f,
+                d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.6f,
+            )
+            setPadding(PanelTheme.dp(11, d), PanelTheme.dp(8, d), PanelTheme.dp(11, d), PanelTheme.dp(6, d))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = PanelTheme.dp(6, d)
+            }
+        }
+        val header = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = PanelTheme.dp(2, d)
+            }
+        }
+        val valueView = TextView(context).apply {
+            text = if (clampedInitial == 0) "关闭" else "${clampedInitial}%"
+            textSize = 12f
+            gravity = Gravity.END
+            setTextColor(PanelTheme.accent(tokens))
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+        }
+        header.addView(TextView(context).apply {
+            text = title
+            textSize = 12.5f
+            setTextColor(PanelTheme.text(tokens))
+            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = PanelTheme.dp(8, d)
+            }
+        })
+        header.addView(valueView)
+        card.addView(header)
+
+        val accentTint = ColorStateList.valueOf(PanelTheme.accent(tokens))
+        val trackTint = ColorStateList.valueOf(PanelTheme.border(tokens))
+        val seekBar = SeekBar(context).apply {
+            max = 100
+            progress = clampedInitial
+            progressTintList = accentTint
+            thumbTintList = accentTint
+            progressBackgroundTintList = trackTint
+            setPadding(PanelTheme.dp(6, d), PanelTheme.dp(2, d), PanelTheme.dp(6, d), PanelTheme.dp(2, d))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(28, d))
+            setOnSeekBarChangeListener(
+                object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        val pct = progress.coerceIn(0, 100)
+                        valueView.text = if (pct == 0) "关闭" else "${pct}%"
+                        if (fromUser) {
+                            onProgressChanged(pct)
+                        }
+                    }
+
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                        isDraggingSlider = true
+                    }
+
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                        isDraggingSlider = false
+                        val pct = (seekBar?.progress ?: 0).coerceIn(0, 100)
+                        onStopTracking(pct)
+                    }
+                },
+            )
+        }
+        card.addView(seekBar)
+        return Triple(card, seekBar, valueView)
     }
 
     private fun makeSwitch(checked: Boolean, d: Float, onToggle: (Boolean) -> Unit): Button =

@@ -29,6 +29,7 @@ import com.typeneo.ime.capsule.CapsuleSyncState
 import com.typeneo.ime.capsule.FloatCapsuleController
 import com.typeneo.ime.capsule.FloatOverlayHostPort
 import com.typeneo.ime.guard.EditorGuard
+import com.typeneo.ime.host.TypeNeoImeServiceDelegate
 import com.typeneo.storage.InMemoryClipboardStore
 import com.typeneo.storage.InMemoryPhraseStore
 import org.junit.Assert.assertEquals
@@ -99,6 +100,7 @@ class PanelsBigBangAndAskTest {
         val manualEdits = mutableListOf<Pair<InputTarget, String>>()
         val cursorMoves = mutableListOf<Triple<InputTarget, Int, Boolean>>()
         var getDraftCalls = 0
+        var getSelectedTextCalls = 0
 
         override fun currentTarget(): InputTarget = activeTarget
 
@@ -186,6 +188,7 @@ class PanelsBigBangAndAskTest {
         }
 
         override fun getSelectedText(target: InputTarget): ReadResult {
+            getSelectedTextCalls++
             if (target == InputTarget.HOST_EDITOR && !policy.allowContextRead) {
                 return ReadResult.ForbiddenByPolicy
             }
@@ -768,38 +771,233 @@ class PanelsBigBangAndAskTest {
         assertNull(sysClip.value)
         assertTrue(clipStore.listByBucket(ClipboardBucket.RECENT).isEmpty())
 
-        // Case 2: Even if allowContextRead=true while allowClipHistoryWrite=false, copy/cut MUST NOT write history!
-        dispatcher.policy = defaultPolicy(
-            allowContextRead = true,
-            allowClipAutoPresent = false,
-            allowClipHistoryWrite = false,
+        // Case 2: Password local-clipboard policy (isPasswordOrPin=true, allowContextRead=false, allowClipAutoPresent=true, allowClipHistoryWrite=true)
+        val pwdLocalClipPolicy = defaultPolicy(
+            isPasswordOrPin = true,
+            allowContextRead = false,
+            allowClipAutoPresent = true,
+            allowClipHistoryWrite = true,
+            allowRewrite = false,
+            allowAskAi = false,
+            allowVoice = false,
         )
-        val copyRes = cursor.perform(CursorEditAction.COPY)
+        val normalPolicy = defaultPolicy()
+        clipStore.recordCopy("local-secret-42", isSensitive = true, policy = pwdLocalClipPolicy)
+        val pwdDispatcher = FakeDispatcher(
+            policy = pwdLocalClipPolicy,
+            hostText = "s3cr3t!",
+            hostSelection = Utf16Range(0, 7),
+        )
+        var pwdSelectAllCalls = 0
+        var pwdCopyCalls = 0
+        var pwdCutCalls = 0
+        val pwdCursor = CursorPanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = pwdDispatcher,
+            clipboardStore = clipStore,
+            systemClipboard = sysClip,
+            subPanelHost = host,
+            selectAllHandler = {
+                pwdSelectAllCalls++
+                true
+            },
+            copyActionHandler = {
+                pwdCopyCalls++
+                true
+            },
+            cutActionHandler = {
+                pwdCutCalls++
+                true
+            },
+        )
+        val pwdStates = pwdCursor.buttonStates().associateBy { it.action }
+        assertTrue(pwdStates.getValue(CursorEditAction.SELECT_ALL).visible)
+        assertTrue(pwdStates.getValue(CursorEditAction.SELECT_ALL).enabled)
+        assertTrue(pwdStates.getValue(CursorEditAction.COPY).visible)
+        assertTrue(pwdStates.getValue(CursorEditAction.COPY).enabled)
+        assertTrue(pwdStates.getValue(CursorEditAction.CUT).visible)
+        assertTrue(pwdStates.getValue(CursorEditAction.CUT).enabled)
+        assertEquals("粘贴", pwdStates.getValue(CursorEditAction.PASTE).label)
+
+        val pwdSelectAllRes = pwdCursor.perform(CursorEditAction.SELECT_ALL)
+        assertTrue(pwdSelectAllRes is CursorActionResult.Success)
+        assertEquals(1, pwdSelectAllCalls)
+
+        val pwdCopyRes = pwdCursor.perform(CursorEditAction.COPY)
+        assertTrue(pwdCopyRes is CursorActionResult.Success)
+        assertEquals(1, pwdCopyCalls)
+        assertTrue(host.toasts.contains("已复制到剪贴板（仅本地）"))
+
+        val pwdCutRes = pwdCursor.perform(CursorEditAction.CUT)
+        assertTrue(pwdCutRes is CursorActionResult.Success)
+        assertEquals(1, pwdCutCalls)
+        assertTrue(host.toasts.contains("已剪切到剪贴板（仅本地）"))
+        assertEquals(0, pwdDispatcher.getSelectedTextCalls)
+
+        val pwdPasteRes = pwdCursor.perform(CursorEditAction.PASTE)
+        assertTrue(pwdPasteRes is CursorActionResult.Success)
+        assertEquals(listOf("local-secret-42"), pwdDispatcher.hostCommits)
+
+        val pwdClipPanel = ClipboardPanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = pwdDispatcher,
+            clipboardStore = clipStore,
+            subPanelHost = host,
+            onLaunchBigBang = { _, _ -> },
+        )
+        assertEquals(listOf("local-secret-42"), pwdClipPanel.listActiveRecords().map { it.text })
+
+        // When copy/cut context menu handler returns false, report NoSelectionOrEmpty
+        val failingPwdCursor = CursorPanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = pwdDispatcher,
+            clipboardStore = clipStore,
+            systemClipboard = sysClip,
+            subPanelHost = host,
+        )
+        assertTrue(failingPwdCursor.perform(CursorEditAction.COPY) is CursorActionResult.NoSelectionOrEmpty)
+        assertTrue(failingPwdCursor.perform(CursorEditAction.CUT) is CursorActionResult.NoSelectionOrEmpty)
+
+        // Case 3: Even if allowContextRead=true while allowClipHistoryWrite=false (incognito), copy/cut MUST NOT write history!
+        val incognitoClipStore = InMemoryClipboardStore()
+        val incognitoDispatcher = FakeDispatcher(
+            policy = defaultPolicy(
+                allowContextRead = true,
+                allowClipAutoPresent = false,
+                allowClipHistoryWrite = false,
+            ),
+            hostText = "s3cr3t!",
+            hostSelection = Utf16Range(0, 7),
+        )
+        val incognitoCursor = CursorPanelController(
+            InputTarget.HOST_EDITOR,
+            incognitoDispatcher,
+            incognitoClipStore,
+            sysClip,
+            host,
+        )
+        val copyRes = incognitoCursor.perform(CursorEditAction.COPY)
         assertTrue(copyRes is CursorActionResult.Success)
         assertEquals("s3cr3t!", sysClip.value)
-        assertTrue(clipStore.listByBucket(ClipboardBucket.RECENT).isEmpty())
+        assertTrue(incognitoClipStore.listByBucket(ClipboardBucket.RECENT).isEmpty())
 
         // Clipboard panel returns empty when allowClipAutoPresent == false
         var launchedTarget: InputTarget? = null
         val clipPanel = ClipboardPanelController(
             originatingTarget = InputTarget.ASK_PANEL,
-            dispatcher = dispatcher,
-            clipboardStore = clipStore,
+            dispatcher = incognitoDispatcher,
+            clipboardStore = incognitoClipStore,
             subPanelHost = host,
             onLaunchBigBang = { _, t -> launchedTarget = t },
         )
         assertTrue(clipPanel.listActiveRecords().isEmpty())
 
         // Normal policy: 3-bucket operations + BigBang preserves ASK_PANEL target
-        val normalPolicy = defaultPolicy()
-        clipStore.recordCopy("第一行\n第二行", isSensitive = false, policy = normalPolicy)
-        dispatcher.policy = normalPolicy
+        incognitoClipStore.recordCopy("第一行\n第二行", isSensitive = false, policy = normalPolicy)
+        incognitoDispatcher.policy = normalPolicy
         val record = clipPanel.listActiveRecords().single()
         clipPanel.moveToBucket(record.id, ClipboardBucket.FREQUENT)
         clipPanel.selectBucket(ClipboardBucket.FREQUENT)
         assertEquals(1, clipPanel.listActiveRecords().size)
         clipPanel.launchBigBang(record)
         assertEquals(InputTarget.ASK_PANEL, launchedTarget)
+
+        // Defense-in-depth: controller MUST block launchBigBang for sensitive records
+        launchedTarget = null
+        incognitoClipStore.recordCopy("pwd-sensitive", isSensitive = true, policy = pwdLocalClipPolicy)
+        clipPanel.selectBucket(ClipboardBucket.RECENT)
+        val sensitiveRec = clipPanel.listActiveRecords().single()
+        assertTrue(sensitiveRec.isSensitive)
+        clipPanel.launchBigBang(sensitiveRec)
+        assertNull(launchedTarget)
+        assertTrue(host.toasts.contains("敏感内容禁止发送至大爆炸"))
+    }
+
+    @Test
+    fun resolveBigBangFallbackHardensAgainstAllSensitiveClipboardLeaks() {
+        val normalPolicy = defaultPolicy()
+        val pwdPolicy = defaultPolicy(
+            isPasswordOrPin = true,
+            allowContextRead = false,
+            allowClipAutoPresent = true,
+            allowClipHistoryWrite = true,
+        )
+        val sanitizer = PrivacySanitizer()
+        val store = InMemoryClipboardStore()
+        var clipValue: String? = null
+        var clipSensitive = false
+        val sysClip = object : SystemClipboardPort {
+            override fun setText(text: String) {
+                clipValue = text
+            }
+            override fun getText(): String? = clipValue
+            override fun isCurrentClipSensitive(): Boolean = clipSensitive
+        }
+
+        // Non-sensitive normal clip passes through
+        clipValue = "今天天气很好"
+        clipSensitive = false
+        assertEquals(
+            "今天天气很好",
+            TypeNeoImeServiceDelegate.resolveBigBangFallback(normalPolicy, sysClip, store, sanitizer, emptySet()),
+        )
+
+        // Populate store: older normal record + newer sensitive record
+        store.recordCopy("普通最近记录", isSensitive = false, policy = normalPolicy)
+        Thread.sleep(2)
+        store.recordCopy("my-secret-pwd", isSensitive = true, policy = pwdPolicy)
+
+        // 1. OS-flagged sensitive clip skipped -> returns first non-sensitive recent record
+        clipValue = "my-secret-pwd"
+        clipSensitive = true
+        assertEquals(
+            "普通最近记录",
+            TypeNeoImeServiceDelegate.resolveBigBangFallback(normalPolicy, sysClip, store, sanitizer, emptySet()),
+        )
+
+        // 2. Unflagged clip matching a RECENT sensitive record skipped (pre-API-33 / missing EXTRA_IS_SENSITIVE)
+        clipValue = "my-secret-pwd"
+        clipSensitive = false
+        assertEquals(
+            "普通最近记录",
+            TypeNeoImeServiceDelegate.resolveBigBangFallback(normalPolicy, sysClip, store, sanitizer, emptySet()),
+        )
+
+        // 3. Unflagged clip matching a PINNED sensitive record skipped
+        val pwdRec = store.listByBucket(ClipboardBucket.RECENT).first { it.isSensitive }
+        store.moveBucket(pwdRec.id, ClipboardBucket.PINNED)
+        clipValue = "my-secret-pwd"
+        clipSensitive = false
+        assertEquals(
+            "普通最近记录",
+            TypeNeoImeServiceDelegate.resolveBigBangFallback(normalPolicy, sysClip, store, sanitizer, emptySet()),
+        )
+
+        // 4. Unflagged unsynced API key skipped via PrivacySanitizer
+        clipValue = "sk-proj-1234567890abcdefghijklmnop"
+        clipSensitive = false
+        assertEquals(
+            "普通最近记录",
+            TypeNeoImeServiceDelegate.resolveBigBangFallback(normalPolicy, sysClip, store, sanitizer, emptySet()),
+        )
+
+        // 5. Password box skips unflagged unsynced system clip
+        clipValue = "unsynced-password"
+        clipSensitive = false
+        assertEquals(
+            "普通最近记录",
+            TypeNeoImeServiceDelegate.resolveBigBangFallback(pwdPolicy, sysClip, store, sanitizer, emptySet()),
+        )
+
+        // 6. All sensitive + no non-sensitive recent record -> empty string
+        val onlySensitiveStore = InMemoryClipboardStore()
+        onlySensitiveStore.recordCopy("secret-only", isSensitive = true, policy = pwdPolicy)
+        clipValue = "secret-only"
+        clipSensitive = true
+        assertEquals(
+            "",
+            TypeNeoImeServiceDelegate.resolveBigBangFallback(normalPolicy, sysClip, onlySensitiveStore, sanitizer, emptySet()),
+        )
     }
 
     // ==================== QuickMenu & FloatCapsule Tests ====================
@@ -815,11 +1013,11 @@ class PanelsBigBangAndAskTest {
         val feedback = KeyFeedbackController(
             prefStore = prefStore,
             driver = object : KeyFeedbackDriver {
-                override fun playClickSound() {
+                override fun playClickSound(kind: KeyFeedbackKind) {
                     soundCalls++
                 }
 
-                override fun performClickHaptic() {
+                override fun performClickHaptic(kind: KeyFeedbackKind) {
                     hapticCalls++
                 }
             },
@@ -934,6 +1132,7 @@ class PanelsBigBangAndAskTest {
         var byokOpened = false
         var settingsOpened = false
         var capsuleToggle: Boolean? = null
+        var switchImeCalled = false
 
         val menu = QuickMenuController(
             originatingTarget = InputTarget.HOST_EDITOR,
@@ -944,8 +1143,8 @@ class PanelsBigBangAndAskTest {
             feedbackController = KeyFeedbackController(
                 prefStore = prefStore,
                 driver = object : KeyFeedbackDriver {
-                    override fun playClickSound() = Unit
-                    override fun performClickHaptic() = Unit
+                    override fun playClickSound(kind: KeyFeedbackKind) = Unit
+                    override fun performClickHaptic(kind: KeyFeedbackKind) = Unit
                 },
             ),
             callbacks = object : QuickMenuCallbacks {
@@ -964,16 +1163,20 @@ class PanelsBigBangAndAskTest {
                 override fun onToggleFloatCapsule(desiredEnabled: Boolean) {
                     capsuleToggle = desiredEnabled
                 }
+
+                override fun onSwitchInputMethod() {
+                    switchImeCalled = true
+                }
             },
         )
 
         assertEquals(12, QuickMenuItemId.entries.size)
+        assertEquals("切换输入法", QuickMenuItemId.SWITCH_IME.label)
         val subItems = listOf(
             QuickMenuItemId.SIZE,
             QuickMenuItemId.SOUND,
             QuickMenuItemId.FONT,
             QuickMenuItemId.TOOLBAR,
-            QuickMenuItemId.PRIVACY,
             QuickMenuItemId.VOICE_CFG,
             QuickMenuItemId.MODE,
             QuickMenuItemId.PHRASES,
@@ -988,6 +1191,9 @@ class PanelsBigBangAndAskTest {
         assertTrue(settingsOpened)
         menu.onTileClick(QuickMenuItemId.CAPSULE)
         assertEquals(true, capsuleToggle)
+        menu.onTileClick(QuickMenuItemId.SWITCH_IME)
+        assertTrue(switchImeCalled)
+        assertEquals(subItems.size, host.openedPanels.count { it.first == SubPanelId.QUICK_SUB && it.second })
     }
 
     @Test

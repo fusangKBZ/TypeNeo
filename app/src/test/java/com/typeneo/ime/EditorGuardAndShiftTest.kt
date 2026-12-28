@@ -21,6 +21,7 @@ import com.typeneo.ime.keyboard.ShiftStateController
 import com.typeneo.ime.keyboard.SpaceGestureController
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -399,7 +400,23 @@ class EditorGuardAndShiftTest {
         var verticalCalls = mutableListOf<Pair<Boolean, Boolean>>()
         var boundaryCalls = mutableListOf<Pair<Boolean, Boolean>>()
         var contextActions = mutableListOf<Int>()
+        var contextReadCalls = 0
         val wrapped = object : EditorConnectionPort by conn {
+            override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence? {
+                contextReadCalls++
+                return conn.getTextBeforeCursor(n, flags)
+            }
+
+            override fun getTextAfterCursor(n: Int, flags: Int): CharSequence? {
+                contextReadCalls++
+                return conn.getTextAfterCursor(n, flags)
+            }
+
+            override fun getSelectedText(flags: Int): CharSequence? {
+                contextReadCalls++
+                return conn.getSelectedText(flags)
+            }
+
             override fun sendVerticalCursorKeyEvent(down: Boolean, extendSelection: Boolean): Boolean {
                 verticalCalls.add(down to extendSelection)
                 return true
@@ -412,7 +429,9 @@ class EditorGuardAndShiftTest {
 
             override fun performContextMenuAction(actionId: Int): Boolean {
                 contextActions.add(actionId)
-                return actionId == android.R.id.selectAll
+                return actionId == android.R.id.selectAll ||
+                    actionId == android.R.id.copy ||
+                    actionId == android.R.id.cut
             }
         }
         val askBuf = com.typeneo.ime.panels.InMemoryAskBuffer()
@@ -451,10 +470,322 @@ class EditorGuardAndShiftTest {
         assertEquals(listOf(false to true), verticalCalls)
         assertEquals(listOf(true to false), boundaryCalls)
 
-        // Password box selectAll MUST fail without firing onExternalOrManualEdit
+        // Password box allows context-menu selectAll/copy/cut without reading password text
         guard.updatePolicy(InputTarget.HOST_EDITOR, pwPolicy)
-        val editsBefore = editEvents
-        assertFalse(guard.selectAll(InputTarget.HOST_EDITOR))
-        assertEquals(editsBefore, editEvents)
+        contextActions.clear()
+        val readsBefore = contextReadCalls
+        assertTrue(guard.selectAll(InputTarget.HOST_EDITOR))
+        assertTrue(guard.performContextCopy(InputTarget.HOST_EDITOR))
+        assertTrue(guard.performContextCut(InputTarget.HOST_EDITOR))
+        assertEquals(listOf(android.R.id.selectAll, android.R.id.copy, android.R.id.cut), contextActions)
+        assertEquals(readsBefore, contextReadCalls)
+        assertFalse(guard.performContextCopy(InputTarget.ASK_PANEL))
+        assertFalse(guard.performContextCut(InputTarget.ASK_PANEL))
+    }
+
+    @Test
+    fun setComposingText_followedByMatchingOnUpdateSelectionEcho_doesNotBumpEditVersion() {
+        val normalPolicy = policySynth.synthesize(
+            EditorInfo().apply { inputType = InputType.TYPE_CLASS_TEXT },
+            TypeNeoPrefs(),
+            hostSupportsComposing = true,
+        )
+        val conn = FakeConnection("abc")
+        val guard = EditorGuard(normalPolicy, clockMs = { 50L })
+        guard.attachHost(
+            sessionId = 7L,
+            editorInfo = null,
+            connection = conn,
+            policy = normalPolicy,
+            initialSelection = Utf16Range(0, 0),
+        )
+
+        val out = guard.setComposingText(InputTarget.HOST_EDITOR, "你好")
+        assertEquals(WriteResult.COMMITTED, out.result)
+        val versionAfterSet = guard.snapshot(InputTarget.HOST_EDITOR).editVersion
+
+        // Host echoes composing range update -> must NOT bump editVersion.
+        guard.onUpdateSelection(
+            oldSelStart = 0,
+            oldSelEnd = 0,
+            newSelStart = 2,
+            newSelEnd = 2,
+            candidatesStart = 0,
+            candidatesEnd = 2,
+        )
+        assertEquals(versionAfterSet, guard.snapshot(InputTarget.HOST_EDITOR).editVersion)
+
+        // Subsequent manual selection change (echo flag consumed) MUST bump editVersion.
+        guard.onUpdateSelection(
+            oldSelStart = 2,
+            oldSelEnd = 2,
+            newSelStart = 1,
+            newSelEnd = 1,
+            candidatesStart = 0,
+            candidatesEnd = 2,
+        )
+        assertEquals(versionAfterSet + 1, guard.snapshot(InputTarget.HOST_EDITOR).editVersion)
+
+        // finishComposingText also clears pending echo flag.
+        guard.setComposingText(InputTarget.HOST_EDITOR, "世界")
+        val versionAfterSecondSet = guard.snapshot(InputTarget.HOST_EDITOR).editVersion
+        guard.finishComposingText(InputTarget.HOST_EDITOR)
+        guard.onUpdateSelection(
+            oldSelStart = 1,
+            oldSelEnd = 1,
+            newSelStart = 3,
+            newSelEnd = 3,
+            candidatesStart = 0,
+            candidatesEnd = 3,
+        )
+        assertEquals(versionAfterSecondSet + 1, guard.snapshot(InputTarget.HOST_EDITOR).editVersion)
+
+        // Non-composing selection change clears stale selfComposingPending so a later selection move is NOT swallowed.
+        guard.setComposingText(InputTarget.HOST_EDITOR, "测试")
+        val versionAfterThirdSet = guard.snapshot(InputTarget.HOST_EDITOR).editVersion
+        guard.onUpdateSelection(
+            oldSelStart = 3,
+            oldSelEnd = 3,
+            newSelStart = 0,
+            newSelEnd = 0,
+            candidatesStart = -1,
+            candidatesEnd = -1,
+        )
+        assertEquals(versionAfterThirdSet + 1, guard.snapshot(InputTarget.HOST_EDITOR).editVersion)
+        guard.onUpdateSelection(
+            oldSelStart = 0,
+            oldSelEnd = 0,
+            newSelStart = 2,
+            newSelEnd = 2,
+            candidatesStart = 0,
+            candidatesEnd = 2,
+        )
+        assertEquals(versionAfterThirdSet + 2, guard.snapshot(InputTarget.HOST_EDITOR).editVersion)
+    }
+
+    @Test
+    fun multiTouchRolloverAndComposingSpaceNeverDropOrSwapKeys() {
+        val tracker = com.typeneo.ime.keyboard.MultiTouchPointerTracker<String>()
+
+        // 1. Cross-key rollover: left thumb on QW (0.18), right thumb on CV (0.18), left lifts first.
+        tracker.onDown(pointerId = 0, x = 18f, y = 50f, hitKey = "QW")
+        val pDown = tracker.onPointerDown(
+            pointerId = 1,
+            x = 218f,
+            y = 150f,
+            hitKey = "CV",
+            canInterruptActive = { true },
+        )
+        assertTrue(pDown.secondAccepted)
+        assertEquals("QW", pDown.committedPrior?.key)
+        assertEquals(18f, pDown.committedPrior?.downX) // Keeps QW's landing x, NOT CV's!
+
+        // Non-active pointer 0 lifting must be ignored (must NOT steal or drop CV).
+        assertNull(tracker.onPointerUp(pointerId = 0))
+        assertEquals("CV", tracker.activeKey)
+
+        // Active pointer 1 lifting commits CV with its own landing coordinates.
+        val cvCommit = tracker.onPointerUp(pointerId = 1)
+        assertEquals("CV", cvCommit?.key)
+        assertEquals(218f, cvCommit?.downX)
+        assertNull(tracker.activeKey)
+
+        // 2. Nested rollover: A down -> B down -> B up -> A up emits A then B with zero drop.
+        tracker.onDown(0, 10f, 10f, "A")
+        val bDown = tracker.onPointerDown(1, 20f, 20f, "B") { true }
+        assertEquals("A", bDown.committedPrior?.key)
+        val bUp = tracker.onPointerUp(1)
+        assertEquals("B", bUp?.key)
+        assertNull(tracker.onPointerUp(0))
+
+        // 3. Protected hold (e.g. Space in voice mode) rejects secondary pointer cleanly.
+        tracker.onDown(0, 100f, 200f, "SPACE_VOICE")
+        val blocked = tracker.onPointerDown(1, 50f, 50f, "DF") { it != "SPACE_VOICE" }
+        assertFalse(blocked.secondAccepted)
+        assertNull(blocked.committedPrior)
+        assertEquals("SPACE_VOICE", tracker.activeKey)
+
+        // 4. SpaceGestureController while composing MUST NOT swallow Space on slight horizontal slide.
+        var spaceTaps = 0
+        var cursorSwipes = 0
+        val composingSpace = SpaceGestureController(
+            swipeSlopPx = 16f,
+            cursorStepPx = 12f,
+            allowVoiceProvider = { true },
+            isComposingProvider = { true },
+            onSpaceTap = { spaceTaps++ },
+            onCursorSwipe = { cursorSwipes += it },
+            onVoiceStart = {},
+            onVoiceMove = { _, _ -> },
+            onVoiceEnd = {},
+        )
+        composingSpace.onDown(100f)
+        assertFalse(composingSpace.onMove(180f, 180f, 0f))
+        assertFalse(composingSpace.isSwiping)
+        composingSpace.onUp()
+        assertEquals(1, spaceTaps)
+        assertEquals(0, cursorSwipes)
+    }
+
+    @Test
+    fun clearAllTextWithSnapshot_normalCapturesFullTextAndCursorOffset_includingSelectionAndFallback() {
+        val normalPolicy = policySynth.synthesize(
+            EditorInfo().apply { inputType = InputType.TYPE_CLASS_TEXT },
+            TypeNeoPrefs(),
+            hostSupportsComposing = true,
+        )
+        val conn = object : EditorConnectionPort {
+            var buffer = StringBuilder("你好世界！")
+            var selStart = 2
+            var selEnd = 2
+            override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+                val s = minOf(selStart, selEnd).coerceIn(0, buffer.length)
+                val e = maxOf(selStart, selEnd).coerceIn(s, buffer.length)
+                buffer.replace(s, e, text.toString())
+                selStart = s + text.length
+                selEnd = selStart
+                return true
+            }
+            override fun setComposingText(text: CharSequence, newCursorPosition: Int) = true
+            override fun finishComposingText() = true
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                val start = (minOf(selStart, selEnd) - beforeLength).coerceAtLeast(0)
+                val end = (maxOf(selStart, selEnd) + afterLength).coerceAtMost(buffer.length)
+                buffer.delete(start, end)
+                selStart = start
+                selEnd = start
+                return true
+            }
+            override fun sendBackspaceKeyEvent() = true
+            override fun sendMoveCursorKeyEvent(delta: Int, extendSelection: Boolean) = true
+            override fun setSelection(start: Int, end: Int): Boolean {
+                selStart = start.coerceIn(0, buffer.length)
+                selEnd = end.coerceIn(0, buffer.length)
+                return true
+            }
+            override fun getTextBeforeCursor(maxChars: Int, flags: Int): CharSequence =
+                buffer.substring((minOf(selStart, selEnd) - maxChars).coerceAtLeast(0), minOf(selStart, selEnd))
+            override fun getTextAfterCursor(maxChars: Int, flags: Int): CharSequence =
+                buffer.substring(maxOf(selStart, selEnd), (maxOf(selStart, selEnd) + maxChars).coerceAtMost(buffer.length))
+            override fun getSelectedText(flags: Int): CharSequence =
+                buffer.substring(minOf(selStart, selEnd), maxOf(selStart, selEnd))
+            override fun getCursorCapsMode(reqModes: Int) = 0
+            override fun performEditorAction(editorAction: Int) = true
+        }
+        val guard = EditorGuard(normalPolicy, clockMs = { 10L })
+        guard.attachHost(1L, null, conn, normalPolicy, Utf16Range(2, 2))
+
+        val snap = guard.clearAllTextWithSnapshot(InputTarget.HOST_EDITOR)
+        assertEquals("你好世界！", snap?.text)
+        assertEquals(2, snap?.cursorOffset)
+        assertEquals("", conn.buffer.toString())
+
+        // Selected + surrounding text fallback path (selectAll returns false)
+        conn.buffer = StringBuilder("abcdef")
+        conn.selStart = 2
+        conn.selEnd = 4
+        val snapSel = guard.clearAllTextWithSnapshot(InputTarget.HOST_EDITOR)
+        assertEquals("abcdef", snapSel?.text)
+        assertEquals(4, snapSel?.cursorOffset)
+        assertEquals("", conn.buffer.toString())
+
+        // Empty editor returns null
+        assertNull(guard.clearAllTextWithSnapshot(InputTarget.HOST_EDITOR))
+
+        // Primary selectAll path (performContextMenuAction returns true)
+        val selectAllConn = object : EditorConnectionPort {
+            var buffer = StringBuilder("abcde")
+            var selStart = 3
+            var selEnd = 3
+            var selectAllCalls = 0
+            override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+                val s = minOf(selStart, selEnd).coerceIn(0, buffer.length)
+                val e = maxOf(selStart, selEnd).coerceIn(s, buffer.length)
+                buffer.replace(s, e, text.toString())
+                selStart = s + text.length
+                selEnd = selStart
+                return true
+            }
+            override fun setComposingText(text: CharSequence, newCursorPosition: Int) = true
+            override fun finishComposingText() = true
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) = true
+            override fun sendBackspaceKeyEvent() = true
+            override fun sendMoveCursorKeyEvent(delta: Int, extendSelection: Boolean) = true
+            override fun performContextMenuAction(actionId: Int): Boolean {
+                if (actionId == android.R.id.selectAll) {
+                    selectAllCalls++
+                    selStart = 0
+                    selEnd = buffer.length
+                    return true
+                }
+                return false
+            }
+            override fun setSelection(start: Int, end: Int): Boolean {
+                selStart = start.coerceIn(0, buffer.length)
+                selEnd = end.coerceIn(0, buffer.length)
+                return true
+            }
+            override fun getTextBeforeCursor(maxChars: Int, flags: Int): CharSequence =
+                buffer.substring(0, minOf(selStart, selEnd))
+            override fun getTextAfterCursor(maxChars: Int, flags: Int): CharSequence =
+                buffer.substring(maxOf(selStart, selEnd), buffer.length)
+            override fun getSelectedText(flags: Int): CharSequence =
+                buffer.substring(minOf(selStart, selEnd), maxOf(selStart, selEnd))
+            override fun getCursorCapsMode(reqModes: Int) = 0
+            override fun performEditorAction(editorAction: Int) = true
+        }
+        guard.attachHost(2L, null, selectAllConn, normalPolicy, Utf16Range(3, 3))
+        val snapPrimary = guard.clearAllTextWithSnapshot(InputTarget.HOST_EDITOR)
+        assertEquals(1, selectAllConn.selectAllCalls)
+        assertEquals("abcde", snapPrimary?.text)
+        assertEquals(3, snapPrimary?.cursorOffset)
+        assertEquals("", selectAllConn.buffer.toString())
+    }
+
+    @Test
+    fun clearAllTextWithSnapshot_privacyGuard_neverReadsOrCachesOnPasswordPinOrIncognito() {
+        val pwdPolicy = policySynth.synthesize(
+            EditorInfo().apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            },
+            TypeNeoPrefs(),
+            hostSupportsComposing = true,
+        )
+        val connPwd = FakeConnection("s3cr3t!")
+        val guardPwd = EditorGuard(pwdPolicy, clockMs = { 10L })
+        guardPwd.attachHost(1L, null, connPwd, pwdPolicy, Utf16Range(7, 7))
+        assertNull(guardPwd.clearAllTextWithSnapshot(InputTarget.HOST_EDITOR))
+        assertEquals(0, connPwd.getTextBeforeCalls)
+        assertEquals(0, connPwd.getSelectedTextCalls)
+        assertEquals(1000, connPwd.lastDeletedSurroundingBefore)
+
+        val pinPolicy = policySynth.synthesize(
+            EditorInfo().apply {
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            },
+            TypeNeoPrefs(),
+            hostSupportsComposing = true,
+        )
+        val connPin = FakeConnection("123456")
+        val guardPin = EditorGuard(pinPolicy, clockMs = { 10L })
+        guardPin.attachHost(2L, null, connPin, pinPolicy, Utf16Range(6, 6))
+        assertNull(guardPin.clearAllTextWithSnapshot(InputTarget.HOST_EDITOR))
+        assertEquals(0, connPin.getTextBeforeCalls)
+        assertEquals(0, connPin.getSelectedTextCalls)
+
+        val incognitoPolicy = policySynth.synthesize(
+            EditorInfo().apply {
+                inputType = InputType.TYPE_CLASS_TEXT
+                imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            },
+            TypeNeoPrefs(),
+            hostSupportsComposing = true,
+        )
+        val connInc = FakeConnection("private draft")
+        val guardInc = EditorGuard(incognitoPolicy, clockMs = { 10L })
+        guardInc.attachHost(3L, null, connInc, incognitoPolicy, Utf16Range(13, 13))
+        assertNull(guardInc.clearAllTextWithSnapshot(InputTarget.HOST_EDITOR))
+        assertEquals(0, connInc.getTextBeforeCalls)
+        assertEquals(0, connInc.getSelectedTextCalls)
     }
 }

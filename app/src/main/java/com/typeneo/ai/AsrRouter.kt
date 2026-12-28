@@ -124,11 +124,12 @@ class AsrRouter(
     private val prefsProvider: () -> TypeNeoPrefs = { TypeNeoPrefs() },
     private val offlinePackReadyProvider: () -> Boolean = { false },
     private val alternateCloudProviderId: (failedProviderId: String?) -> String? = { null },
+    private val explicitCloudFallbackProvider: (failedProviderId: String?) -> String? = { null },
+    private val explicitFallbackTargetProvider: (failedProviderId: String?) -> Pair<AsrScopeTag, String?>? = { null },
     private val pipeFactory: () -> Pair<ParcelFileDescriptor, ParcelFileDescriptor>? = { createAndroidPipe() },
     private val enabledOptionalRulesProvider: () -> Set<RedactionRuleKind> = { setOf(RedactionRuleKind.EMAIL) },
     private val bufferedPcmProvider: ((voiceTxnId: Long, captureId: Long) -> ByteArray?)? = null,
     private val scheduler: ScheduledExecutorService = defaultScheduler(),
-    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : AsrRouterPort {
 
     private data class ActiveSession(
@@ -233,8 +234,8 @@ class AsrRouter(
             ) {
                 if (session.terminated.get()) return
                 if (lastPartial != null) session.lastPartial = lastPartial
-                // Post-release batch fallback ONLY (never live mid-session, never to SYSTEM_ASR).
-                if (tryPostReleaseBatchFallback(session)) {
+                // Post-release batch fallback ONLY (never live mid-session, never to SYSTEM_ASR, never on HTTP 413).
+                if (tryPostReleaseBatchFallback(session, reason)) {
                     return
                 }
                 if (!session.terminated.compareAndSet(false, true)) return
@@ -289,7 +290,7 @@ class AsrRouter(
         session.deadlineFuture = scheduler.schedule(
             {
                 if (session.terminated.get()) return@schedule
-                if (tryPostReleaseBatchFallback(session)) return@schedule
+                if (tryPostReleaseBatchFallback(session, "FINISH_AUDIO_TIMEOUT")) return@schedule
                 if (session.terminated.compareAndSet(false, true)) {
                     sessions.remove(sessionKey(voiceTxnId, captureId), session)
                     session.listener.onIncompleteOrFailed(
@@ -313,7 +314,13 @@ class AsrRouter(
         transport.cancelSession(session.currentScope, voiceTxnId, captureId)
     }
 
-    private fun tryPostReleaseBatchFallback(session: ActiveSession): Boolean {
+    private fun tryPostReleaseBatchFallback(session: ActiveSession, reason: String = ""): Boolean {
+        // Strict rule 0: HTTP 413 (payload too large) fails immediately without retrying fallback.
+        if (reason.contains("HTTP_413", ignoreCase = true) ||
+            (reason.contains("413") && reason.contains("ASR", ignoreCase = true))
+        ) {
+            return false
+        }
         // Strict rule 1: NEVER live mid-session fallback; ONLY after finishAudio().
         if (!session.audioFinished.get()) return false
         // Strict rule 2: Only one fallback attempt per session.
@@ -322,20 +329,43 @@ class AsrRouter(
         if (session.route.selected == RouteBinding.OfflineOnly) return false
         // Strict rule 4: SystemNativeAsr never triggers PCM batch fallback.
         if (session.currentScope == AsrScopeTag.SYSTEM_ASR) return false
-        // Strict rule 5: Must have independent autoFallbackOn enabled.
-        if (!prefsProvider().autoFallbackOn) return false
+
+        val failedId = (session.route.selected as? RouteBinding.Provider)?.providerId
+        val explicitTarget = if (session.currentScope == AsrScopeTag.CLOUD_ASR) {
+            (explicitFallbackTargetProvider(failedId)
+                ?: explicitCloudFallbackProvider(failedId)?.let { AsrScopeTag.CLOUD_ASR to it })
+                ?.takeUnless { it.first == AsrScopeTag.CLOUD_ASR && it.second.isNullOrBlank() }
+        } else {
+            null
+        }
+        // Strict rule 5: Must have independent autoFallbackOn enabled OR explicit user-configured fallback slot.
+        if (!prefsProvider().autoFallbackOn && explicitTarget == null) return false
 
         val pcm = bufferedPcmProvider?.invoke(session.voiceTxnId, session.captureId)
         if (pcm == null || pcm.isEmpty()) return false
 
         val fallbackTarget: Pair<AsrScopeTag, String?> = when (session.currentScope) {
             AsrScopeTag.CLOUD_ASR -> {
-                val failedId = (session.route.selected as? RouteBinding.Provider)?.providerId
-                if (offlinePackReadyProvider()) {
-                    AsrScopeTag.OFFLINE_SENSEVOICE to null
-                } else {
-                    val altId = alternateCloudProviderId(failedId) ?: return false
-                    AsrScopeTag.CLOUD_ASR to altId
+                when {
+                    explicitTarget?.first == AsrScopeTag.OFFLINE_SENSEVOICE -> {
+                        if (offlinePackReadyProvider()) {
+                            AsrScopeTag.OFFLINE_SENSEVOICE to null
+                        } else {
+                            if (!prefsProvider().autoFallbackOn) return false
+                            val altId = alternateCloudProviderId(failedId) ?: return false
+                            AsrScopeTag.CLOUD_ASR to altId
+                        }
+                    }
+                    explicitTarget?.first == AsrScopeTag.CLOUD_ASR -> {
+                        AsrScopeTag.CLOUD_ASR to explicitTarget.second
+                    }
+                    offlinePackReadyProvider() -> {
+                        AsrScopeTag.OFFLINE_SENSEVOICE to null
+                    }
+                    else -> {
+                        val altId = alternateCloudProviderId(failedId) ?: return false
+                        AsrScopeTag.CLOUD_ASR to altId
+                    }
                 }
             }
             AsrScopeTag.OFFLINE_SENSEVOICE -> {
@@ -349,6 +379,7 @@ class AsrRouter(
         val (targetScope, targetProviderId) = fallbackTarget
         // Strict rule 6: ALWAYS re-invoke hotwordProvider(targetScope) so LOCAL_ONLY hotwords never leak.
         val filteredHotwords = session.hotwordProvider(targetScope)
+        val prevScope = session.currentScope
         session.currentScope = targetScope
 
         val key = sessionKey(session.voiceTxnId, session.captureId)
@@ -389,7 +420,7 @@ class AsrRouter(
             }
         }
 
-        return transport.submitPostReleaseBatchFallback(
+        val submitted = transport.submitPostReleaseBatchFallback(
             targetScope = targetScope,
             targetProviderId = targetProviderId,
             voiceTxnId = session.voiceTxnId,
@@ -398,6 +429,10 @@ class AsrRouter(
             hotwords = filteredHotwords,
             listener = fallbackListener,
         )
+        if (!submitted) {
+            session.currentScope = prevScope
+        }
+        return submitted
     }
 
     override fun runVoicePostProcess(

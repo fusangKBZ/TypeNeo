@@ -20,6 +20,7 @@ import com.typeneo.ai.FileByokStateStore
 import com.typeneo.ai.FileLegacyRevocationStore
 import com.typeneo.ai.LegacyRevocationStore
 import com.typeneo.ai.PrivacySanitizer
+import com.typeneo.ai.gateway.AiGatewayRoutingStore
 import com.typeneo.contracts.ActiveRestoreRecord
 import com.typeneo.contracts.AiScene
 import com.typeneo.contracts.AsrScopeTag
@@ -33,8 +34,6 @@ import com.typeneo.contracts.RouteBinding
 import com.typeneo.contracts.TypeNeoPrefs
 import com.typeneo.contracts.worker.IAiWorkerService
 import com.typeneo.dict.HanziXiaoheEncoder
-import com.typeneo.dict.LocalEcoEntry
-import com.typeneo.dict.LocalEcoLexiconSink
 import com.typeneo.dict.LocalEcoScanner
 import com.typeneo.dict.LocalEcoSyncCoordinator
 import com.typeneo.dict.RustLocalEcoLexiconSink
@@ -60,7 +59,6 @@ import kotlinx.coroutines.launch
 import uniffi.rust_ime_core.AsrEngineScope
 import uniffi.rust_ime_core.TypeNeoCore
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
@@ -96,13 +94,6 @@ fun filterHotwordsForScope(
         if (merged.size >= limit) break
     }
     return merged.toList()
-}
-
-private class InMemoryLocalEcoSink : LocalEcoLexiconSink {
-    private val bySource = ConcurrentHashMap<Int, List<LocalEcoEntry>>()
-    override fun replaceSourceEntries(sourceFlag: Int, entries: List<LocalEcoEntry>) {
-        bySource[sourceFlag] = entries
-    }
 }
 
 /**
@@ -197,8 +188,14 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     val hanziXiaoheEncoder: HanziXiaoheEncoder by lazy { HanziXiaoheEncoder.fromAssets(appCtx) }
 
     val prefStore: PrefStorePort = SharedPreferencesPrefStore(appCtx)
+    val extraPrefsStore: com.typeneo.settings.ExtraImePrefsStore =
+        com.typeneo.settings.ExtraImePrefsStore.fromContext(appCtx, dataDir)
     val phraseStore: PhraseStorePort = FilePhraseStore(storageDir)
     val clipboardStore: ClipboardStorePort = FileClipboardStore(storageDir)
+    val rewriteStyleStore: com.typeneo.settings.RewriteStyleStorePort =
+        com.typeneo.settings.FileRewriteStyleStore(File(storageDir, "rewrite_styles.json"))
+    val aiGatewayRoutingStore: AiGatewayRoutingStore =
+        AiGatewayRoutingStore(File(storageDir, AiGatewayRoutingStore.FILE_NAME))
 
     val modelPackRegistry: ModelPackRegistry = ModelPackRegistry(modelsDir)
     val modelDownloader: ModelDownloader = ModelDownloader(modelPackRegistry)
@@ -213,7 +210,7 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         vault = credentialVault,
         prefsProvider = { prefStore.prefs.value },
         offlinePackReadyProvider = { scene ->
-            when (scene) {
+            prefStore.prefs.value.workerEnabled && when (scene) {
                 AiScene.ONLINE_ASR -> modelPackRegistry.isKindReady(ModelPackKind.OFFLINE_ASR)
                 AiScene.THINK_REWRITE_ASK, AiScene.VOICE_POST_PROCESS ->
                     modelPackRegistry.isKindReady(ModelPackKind.OFFLINE_SLM)
@@ -225,13 +222,31 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     )
 
     val privacySanitizer: PrivacySanitizer = PrivacySanitizer()
-    val aiTextClient: AiTextClient = AiTextClient(gateway = byokGateway, sanitizer = privacySanitizer)
+    val aiTextClient: AiTextClient = AiTextClient(
+        gateway = byokGateway,
+        sanitizer = privacySanitizer,
+        rewritePromptResolver = { id -> rewriteStyleStore.findById(id)?.promptInstruction },
+        routingStore = aiGatewayRoutingStore,
+    )
 
     val aiWorkerClient: AiWorkerBinderClient = AiWorkerBinderClient(appContext)
     val asrTransport: AndroidAsrSessionTransport = AndroidAsrSessionTransport(
         gateway = byokGateway,
         workerProvider = { aiWorkerClient.getServicePortOrBind() },
         systemRecognizerFactory = { AndroidSystemSpeechRecognizer(appContext) },
+        asrModelOverrideProvider = { providerId ->
+            val primary = byokGateway.getBinding(AiScene.ONLINE_ASR) as? RouteBinding.Provider
+            if (primary?.providerId == providerId) {
+                aiGatewayRoutingStore.getPrimaryModelOverride(AiScene.ONLINE_ASR)
+            } else {
+                null
+            }
+        },
+        fallbackAsrModelOverrideProvider = { providerId ->
+            aiGatewayRoutingStore.getFallback(AiScene.ONLINE_ASR)
+                ?.takeIf { it.providerId == providerId }
+                ?.modelId
+        },
     )
     val asrRouter: AsrRouter = AsrRouter(
         gateway = byokGateway,
@@ -239,7 +254,26 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         sanitizer = privacySanitizer,
         transport = asrTransport,
         prefsProvider = { prefStore.prefs.value },
-        offlinePackReadyProvider = { modelPackRegistry.isKindReady(ModelPackKind.OFFLINE_ASR) },
+        offlinePackReadyProvider = {
+            prefStore.prefs.value.workerEnabled && modelPackRegistry.isKindReady(ModelPackKind.OFFLINE_ASR)
+        },
+        explicitFallbackTargetProvider = { failedId ->
+            val fb = aiGatewayRoutingStore.getFallback(AiScene.ONLINE_ASR)
+            when {
+                fb?.providerId == AiGatewayRoutingStore.OFFLINE_ASR_FALLBACK_PROVIDER_ID -> {
+                    if (prefStore.prefs.value.workerEnabled && modelPackRegistry.isKindReady(ModelPackKind.OFFLINE_ASR)) {
+                        AsrScopeTag.OFFLINE_SENSEVOICE to null
+                    } else {
+                        null
+                    }
+                }
+                fb != null && fb.providerId.isNotBlank() && fb.providerId != failedId -> {
+                    AsrScopeTag.CLOUD_ASR to fb.providerId
+                }
+                else -> null
+            }
+        },
+        bufferedPcmProvider = { txnId, capId -> asrTransport.getBufferedPcm(txnId, capId) },
     )
 
     val rustCore: TypeNeoCore? = runCatching {
@@ -283,8 +317,13 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         InMemoryPersonalDictRepository()
     }
 
-    @Volatile
-    private var recordingIndicatorCallback: ((Boolean) -> Unit)? = null
+    val dailyHotwordsUpdater: com.typeneo.dict.DailyHotwordsUpdater by lazy {
+        com.typeneo.dict.DailyHotwordsUpdater(
+            prefsStore = extraPrefsStore,
+            encoder = hanziXiaoheEncoder,
+            dictRepositoryProvider = { dictRepository as? RustPersonalDictRepository },
+        )
+    }
 
     val meetingRecorderController: com.typeneo.ime.meeting.MeetingRecorderController by lazy {
         com.typeneo.ime.meeting.MeetingRecorderController(
@@ -293,7 +332,6 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
             asrTransport = asrTransport,
             aiTextClient = aiTextClient,
             onRecordingStateChanged = { active ->
-                recordingIndicatorCallback?.invoke(active)
                 meetingFloatController.setRecordingState(active)
             },
         )
@@ -318,10 +356,6 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
 
     fun syncMeetingFloatCapsule(suppressForSensitiveInput: Boolean = false) {
         meetingFloatController.sync(suppressForSensitiveInput = suppressForSensitiveInput)
-    }
-
-    fun setMeetingRecordingIndicatorCallback(cb: ((Boolean) -> Unit)?) {
-        recordingIndicatorCallback = cb
     }
 
     init {
@@ -515,6 +549,9 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
                 workerReclaimAction = { graph.reclaimWorker() },
                 modelPackRegistry = graph.modelPackRegistry,
                 modelDownloader = graph.modelDownloader,
+                rewriteStyleStore = graph.rewriteStyleStore,
+                extraPrefsStore = graph.extraPrefsStore,
+                aiGatewayRoutingStore = graph.aiGatewayRoutingStore,
             )
         }
 

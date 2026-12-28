@@ -61,8 +61,8 @@ class PolicySynthesizerTest {
             assertFalse(policy.allowVoice)
             assertFalse(policy.allowRewrite)
             assertFalse(policy.allowAskAi)
-            assertFalse(policy.allowClipAutoPresent)
-            assertFalse(policy.allowClipHistoryWrite)
+            assertTrue(policy.allowClipAutoPresent)
+            assertTrue(policy.allowClipHistoryWrite)
             assertFalse(policy.hostSupportsComposing)
         }
     }
@@ -108,6 +108,19 @@ class PolicySynthesizerTest {
         assertFalse(policy.allowTouchCalib)
         assertTrue(policy.askSingleTurnOnly)
         assertFalse(policy.allowClipHistoryWrite)
+
+        val pwdIncognito = synthesizer.synthesize(
+            editorInfo(
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING,
+            ),
+            TypeNeoPrefs(),
+            hostSupportsComposing = true,
+        )
+        assertTrue(pwdIncognito.isPasswordOrPin)
+        assertTrue(pwdIncognito.isIncognito)
+        assertFalse(pwdIncognito.allowContextRead)
+        assertFalse(pwdIncognito.allowClipHistoryWrite)
     }
 
     @Test

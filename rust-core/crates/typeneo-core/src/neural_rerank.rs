@@ -345,9 +345,9 @@ impl CharVocab {
         for (ids, mask) in encoded {
             let pad_n = max_len.saturating_sub(ids.len());
             flat_ids.extend_from_slice(ids);
-            flat_ids.extend(std::iter::repeat(self.pad_id).take(pad_n));
+            flat_ids.extend(std::iter::repeat_n(self.pad_id, pad_n));
             flat_mask.extend_from_slice(mask);
-            flat_mask.extend(std::iter::repeat(0i64).take(pad_n));
+            flat_mask.extend(std::iter::repeat_n(0i64, pad_n));
         }
         (flat_ids, flat_mask, bsz, max_len)
     }
@@ -541,7 +541,7 @@ impl P35FusionHead {
             return Err(ImeCoreError::ShardLoadFailed);
         }
         let mut weights = [0.0_f32; P35_FEATURE_COUNT];
-        for (dst, src) in weights.iter_mut().zip(parsed.weights_f32.into_iter()) {
+        for (dst, src) in weights.iter_mut().zip(parsed.weights_f32) {
             if !src.is_finite() {
                 return Err(ImeCoreError::ShardLoadFailed);
             }
@@ -832,10 +832,12 @@ impl RerankBackend for OnnxRerankBackend {
 /// Matches `colab-pipeline/03_rerank_train.py::CharCausalLMReranker`:
 /// - Inputs: `input_ids: int64[batch, seq]`, `attention_mask: int64[batch, seq]`
 /// - Output: `seq_logprob_ln: float32[batch]`
+type EncodedSeq = (Vec<i64>, Vec<i64>);
+
 pub struct CharLmOnnxBackend {
     runnable: Arc<TypedRunnableModel>,
     vocab: Arc<CharVocab>,
-    score_cache: Mutex<HashMap<(Vec<i64>, Vec<i64>), f64>>,
+    score_cache: Mutex<HashMap<EncodedSeq, f64>>,
 }
 
 impl CharLmOnnxBackend {
@@ -853,11 +855,6 @@ impl CharLmOnnxBackend {
         typed
             .into_runnable()
             .map_err(|e| format!("into_runnable: {e:#}"))
-    }
-
-    /// Probes whether raw ONNX bytes can be parsed, optimized, and compiled by `tract-onnx`.
-    pub fn diagnose_onnx_bytes(bytes: &[u8]) -> Result<(), String> {
-        Self::compile_runnable(bytes).map(|_| ())
     }
 
     /// Compiles a dynamic-shape `[batch, seq]` Char-LM ONNX model from raw bytes.
@@ -1068,7 +1065,7 @@ impl RerankBackend for CharLmOnnxBackend {
         if pool.is_empty() {
             return out;
         }
-        let mut misses: Vec<(u64, (Vec<i64>, Vec<i64>))> = Vec::new();
+        let mut misses: Vec<(u64, EncodedSeq)> = Vec::new();
         {
             let cache_guard = self.score_cache.lock().ok();
             for cand in pool {
@@ -1092,7 +1089,7 @@ impl RerankBackend for CharLmOnnxBackend {
             return out;
         };
         if let Ok(mut cache) = self.score_cache.lock() {
-            for ((cand_id, enc), score) in misses.into_iter().zip(scores.into_iter()) {
+            for ((cand_id, enc), score) in misses.into_iter().zip(scores) {
                 if cache.len() >= MAX_RERANK_CACHE_ENTRIES && !cache.contains_key(&enc) {
                     cache.clear();
                 }
@@ -1100,7 +1097,7 @@ impl RerankBackend for CharLmOnnxBackend {
                 out.insert(cand_id, score);
             }
         } else {
-            for ((cand_id, _), score) in misses.into_iter().zip(scores.into_iter()) {
+            for ((cand_id, _), score) in misses.into_iter().zip(scores) {
                 out.insert(cand_id, score);
             }
         }
@@ -1207,7 +1204,7 @@ pub fn run_rerank_job(job: RerankJob) -> RerankJobOutcome {
     let pool: Vec<CandidateItem> = first_pass_batch
         .items
         .iter()
-        .filter(|c| c.is_full_coverage && !c.is_en_whitelist)
+        .filter(|c| c.is_full_coverage && !c.is_en_whitelist && !c.syllable_path.is_empty())
         .take(job.max_pool_size.min(RERANK_POOL_TOP_K))
         .cloned()
         .collect();
@@ -1251,6 +1248,12 @@ pub fn run_rerank_job(job: RerankJob) -> RerankJobOutcome {
             };
         }
     }
+
+    let max_cand_chars = pool
+        .iter()
+        .map(|c| c.text.chars().count())
+        .max()
+        .unwrap_or(1);
 
     let t0 = Instant::now();
     let items_opt = if let Some(ref rt) = job.p35_runtime {
@@ -1305,13 +1308,18 @@ pub fn run_rerank_job(job: RerankJob) -> RerankJobOutcome {
             Err(_) => None,
         }
     } else {
+        let effective_gamma = if max_cand_chars >= 4 {
+            job.gamma_neural * (max_cand_chars as f64 / 2.5).clamp(1.0, 3.5)
+        } else {
+            job.gamma_neural
+        };
         let scores = job
             .backend
             .score_candidates(&pool, job.req.prev_word.as_deref());
         Some(apply_rerank_scores(
             &first_pass_batch.items,
             &scores,
-            job.gamma_neural,
+            effective_gamma,
         ))
     };
 
@@ -1329,13 +1337,18 @@ pub fn run_rerank_job(job: RerankJob) -> RerankJobOutcome {
         };
     };
 
-    if elapsed_ms > job.latency_guard_ms {
+    let effective_guard_ms = if max_cand_chars >= 5 {
+        (job.latency_guard_ms * 1.9).max(95.0)
+    } else {
+        job.latency_guard_ms
+    };
+    if elapsed_ms > effective_guard_ms {
         return RerankJobOutcome {
             target,
             session_id,
             input_rev,
             elapsed_ms,
-            tripped_guard: true,
+            tripped_guard: max_cand_chars < 5,
             items: None,
             default_candidate_id: None,
             first_pass_batch,
@@ -1362,6 +1375,7 @@ pub fn run_rerank_job(job: RerankJob) -> RerankJobOutcome {
 /// Single-target Last-Wins async rerank scheduler with `> 50 ms` latency guard.
 pub struct RerankScheduler {
     backend: Option<Arc<dyn RerankBackend>>,
+    char_lm: Option<Arc<CharLmOnnxBackend>>,
     p35_runtime: Option<P35Runtime>,
     gamma_neural: f64,
     max_pool_size: usize,
@@ -1382,6 +1396,7 @@ impl RerankScheduler {
     pub fn new() -> Self {
         Self {
             backend: None,
+            char_lm: None,
             p35_runtime: None,
             gamma_neural: 1.0,
             max_pool_size: RERANK_POOL_TOP_K,
@@ -1391,6 +1406,15 @@ impl RerankScheduler {
             last_latency_ms: 0.0,
             pending_by_target: HashMap::new(),
         }
+    }
+
+    pub fn char_lm_backend(&self) -> Option<(Arc<CharLmOnnxBackend>, f64)> {
+        if self.paused_for_latency {
+            return None;
+        }
+        self.char_lm
+            .as_ref()
+            .map(|lm| (lm.clone(), self.latency_guard_ms))
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -1422,6 +1446,7 @@ impl RerankScheduler {
             .map(|t| t.tokenizer_type.as_str() == "char_level")
             .unwrap_or(false);
         let mut p35_runtime: Option<P35Runtime> = None;
+        let mut loaded_char_lm: Option<Arc<CharLmOnnxBackend>> = None;
         let backend: Arc<dyn RerankBackend> = if is_char_level {
             let tok = manifest
                 .tokenizer
@@ -1486,6 +1511,7 @@ impl RerankScheduler {
                 }
             }
             let char_lm = Arc::new(loaded_lm.ok_or(ImeCoreError::ShardLoadFailed)?);
+            loaded_char_lm = Some(char_lm.clone());
             if let Some(ref p35) = manifest.p35_unified_fusion {
                 if p35.feature_count != 0 && p35.feature_count != P35_FEATURE_COUNT {
                     return Err(ImeCoreError::ShardLoadFailed);
@@ -1562,6 +1588,7 @@ impl RerankScheduler {
             Arc::new(ManifestRerankBackend::from_manifest(&manifest))
         };
         self.backend = Some(backend);
+        self.char_lm = loaded_char_lm;
         self.p35_runtime = p35_runtime;
         self.gamma_neural = manifest.gamma_neural;
         self.max_pool_size = manifest.max_pool_size.clamp(1, RERANK_POOL_TOP_K);
@@ -1581,6 +1608,7 @@ impl RerankScheduler {
         latency_guard_ms: f64,
     ) {
         self.backend = Some(backend);
+        self.char_lm = None;
         self.p35_runtime = None;
         self.gamma_neural = gamma_neural;
         self.max_pool_size = RERANK_POOL_TOP_K;
@@ -1591,6 +1619,7 @@ impl RerankScheduler {
     }
 
     pub fn unload(&mut self) {
+        self.char_lm = None;
         self.p35_runtime = None;
         self.skip_iso_short = false;
         if let Some(b) = self.backend.take() {
@@ -1611,10 +1640,6 @@ impl RerankScheduler {
                 b.release_cache();
             }
         }
-    }
-
-    pub fn resume_from_latency_pause(&mut self) {
-        self.paused_for_latency = false;
     }
 
     /// Enqueues a rerank request using strict Last-Wins per `InputTarget`.
@@ -1691,10 +1716,30 @@ impl RerankScheduler {
             return None;
         }
 
+        let max_slots = outcome.first_pass_batch.active_display_path.len();
+        let active_display_path = if max_slots == 0 {
+            Vec::new()
+        } else {
+            outcome
+                .default_candidate_id
+                .and_then(|id| items.iter().find(|c| c.candidate_id == id))
+                .or_else(|| items.iter().find(|c| c.is_full_coverage && !c.is_en_whitelist))
+                .or_else(|| items.iter().find(|c| !c.is_en_whitelist))
+                .filter(|c| !c.syllable_path.is_empty() && c.syllable_path.len() <= max_slots)
+                .map(|c| {
+                    c.syllable_path
+                        .iter()
+                        .map(|s| crate::xiaohe_table::display_pinyin(s).unwrap_or(s.as_str()).to_string())
+                        .collect()
+                })
+                .unwrap_or_else(|| outcome.first_pass_batch.active_display_path.clone())
+        };
+
         let reranked = CandidateBatch {
             batch_id: next_batch_id,
             is_reranked: true,
             default_candidate_id: outcome.default_candidate_id,
+            active_display_path,
             items,
             ..outcome.first_pass_batch
         };
@@ -1715,7 +1760,7 @@ mod tests {
         CandidateItem {
             candidate_id: id,
             text: text.into(),
-            syllable_path: vec![],
+            syllable_path: vec!["aa".into()],
             alt_paths: vec![],
             consumed_keys: KeyRange { start: 0, end: 4 },
             word_segments: vec![],
@@ -1842,5 +1887,98 @@ mod tests {
             assert!(sched2.is_paused_for_latency());
             assert!(sched2.last_latency_ms() > guard_ms);
         }
+    }
+
+    struct StubSleepRerankBackend {
+        scores: HashMap<u64, f64>,
+        sleep_ms: u64,
+    }
+
+    impl RerankBackend for StubSleepRerankBackend {
+        fn score_candidates(
+            &self,
+            pool: &[CandidateItem],
+            _prev_word: Option<&str>,
+        ) -> HashMap<u64, f64> {
+            if self.sleep_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.sleep_ms));
+            }
+            pool.iter()
+                .filter_map(|c| self.scores.get(&c.candidate_id).map(|&s| (c.candidate_id, s)))
+                .collect()
+        }
+
+        fn release_cache(&self) {}
+    }
+
+    fn mk_job(items: Vec<CandidateItem>, gamma: f64, guard_ms: f64, sleep_ms: u64) -> RerankJob {
+        let mut scores = HashMap::new();
+        for c in &items {
+            scores.insert(c.candidate_id, -1.0);
+        }
+        RerankJob {
+            req: RerankRequest {
+                target: InputTarget::HostEditor,
+                session_id: 1,
+                input_rev: 1,
+                prev_word: None,
+                first_pass_batch: CandidateBatch {
+                    target: InputTarget::HostEditor,
+                    session_id: 1,
+                    input_rev: 1,
+                    batch_id: 1,
+                    is_reranked: false,
+                    default_candidate_id: items.first().map(|c| c.candidate_id),
+                    items,
+                    active_display_path: vec![],
+                    has_odd_tail_key: false,
+                    odd_tail_display: None,
+                },
+                first_pass_breakdowns: HashMap::new(),
+            },
+            backend: Arc::new(StubSleepRerankBackend { scores, sleep_ms }),
+            p35_runtime: None,
+            gamma_neural: gamma,
+            max_pool_size: 8,
+            latency_guard_ms: guard_ms,
+            skip_iso_short: false,
+        }
+    }
+
+    #[test]
+    fn run_rerank_job_scales_gamma_for_long_candidates() {
+        // Short (2 chars): effective_gamma = 1.0 * 0.5 = 0.5 -> score = 0.0 + 0.5 * (-1.0) = -0.5
+        let short_out = run_rerank_job(mk_job(vec![mk_cand(1, "你好", 0.0)], 0.5, 50.0, 0));
+        let short_score = short_out.items.unwrap()[0].score as f64;
+        assert!((short_score - (-0.5)).abs() < 1e-5, "got {short_score}");
+
+        // 5 chars: effective_gamma = 0.5 * (5.0 / 2.5) = 1.0 -> score = 0.0 + 1.0 * (-1.0) = -1.0
+        let long_out = run_rerank_job(mk_job(vec![mk_cand(1, "今天天气好", 0.0)], 0.5, 50.0, 0));
+        let long_score = long_out.items.unwrap()[0].score as f64;
+        assert!((long_score - (-1.0)).abs() < 1e-5, "got {long_score}");
+
+        // 10 chars: clamped to 3.5 -> effective_gamma = 0.5 * 3.5 = 1.75
+        let very_long_out = run_rerank_job(mk_job(
+            vec![mk_cand(1, "一二三四五六七八九十", 0.0)],
+            0.5,
+            50.0,
+            0,
+        ));
+        let very_long_score = very_long_out.items.unwrap()[0].score as f64;
+        assert!((very_long_score - (-1.75)).abs() < 1e-5, "got {very_long_score}");
+    }
+
+    #[test]
+    fn run_rerank_job_long_sentence_timeout_is_non_sticky() {
+        // Long sentence (>= 5 chars) exceeding effective_guard_ms (max(50*1.9, 95) = 95 ms):
+        // must drop single result without tripping global latency guard.
+        let long_timeout = run_rerank_job(mk_job(vec![mk_cand(1, "今天天气真好", 0.0)], 0.5, 50.0, 120));
+        assert!(long_timeout.items.is_none());
+        assert!(!long_timeout.tripped_guard, "long sentence timeout must NOT trip sticky guard");
+
+        // Short/4-char candidate exceeding latency_guard_ms (50 ms): MUST trip guard.
+        let short_timeout = run_rerank_job(mk_job(vec![mk_cand(1, "今天天气", 0.0)], 0.5, 50.0, 75));
+        assert!(short_timeout.items.is_none());
+        assert!(short_timeout.tripped_guard, "< 5 char timeout MUST trip sticky guard");
     }
 }

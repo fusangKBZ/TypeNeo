@@ -94,7 +94,8 @@ class Wave3HostWiringAndGoldenE2ETest {
         assertFalse(policy.allowRewrite)
         assertFalse(policy.allowAskAi)
         assertFalse(policy.allowLearn)
-        assertFalse(policy.allowClipHistoryWrite)
+        assertTrue(policy.allowClipAutoPresent)
+        assertTrue(policy.allowClipHistoryWrite)
         assertFalse(policy.allowSuffixSuggest)
     }
 

@@ -24,7 +24,7 @@ pub const TNENW1_ENTRY_RECORD_SIZE: usize = 20;
 pub const TNGM1_XXH3_SEED: u64 = 0x544E_474D_3030_3031_u64;
 pub const TNGM1_EMPTY_SENTINEL: u64 = 0xFFFF_FFFF_FFFF_FFFF_u64;
 pub const TNGM1_REMAPPED_KEY: u64 = 0xFFFF_FFFF_FFFF_FFFE_u64;
-pub const LN_10: f64 = 2.302_585_092_994_046_f64;
+pub const LN_10: f64 = std::f64::consts::LN_10;
 
 pub const MAGIC_TNDAT1: &str = "TNDAT1";
 pub const MAGIC_TNGM1: &str = "TNGM1";

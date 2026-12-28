@@ -16,6 +16,9 @@ use std::collections::BTreeMap;
 /// Number of independent commits required to promote a staged word into `unigrams`.
 pub const PROMOTION_COMMIT_THRESHOLD: usize = 2;
 
+/// Maximum number of records retained in `UserDict::staging` (oldest `last_ts_ms` evicted first).
+pub const MAX_STAGING_ENTRIES: usize = 512;
+
 /// Default exponential decay half-life (30 days in milliseconds).
 pub const DEFAULT_DECAY_HALF_LIFE_MS: u64 = 30 * 24 * 3600 * 1000;
 
@@ -226,7 +229,8 @@ impl UserDict {
             rec.commit_ids.push(commit_id);
         }
 
-        if rec.commit_ids.len() >= PROMOTION_COMMIT_THRESHOLD {
+        let should_promote = rec.commit_ids.len() >= PROMOTION_COMMIT_THRESHOLD;
+        if should_promote {
             let promoted = self.staging.remove(word).unwrap();
             let count = promoted.commit_ids.len() as u32;
             let promoted_code = promoted.code.clone();
@@ -244,6 +248,19 @@ impl UserDict {
             self.unigram_weights.insert(promoted_key.clone(), count as f64);
             self.index_word(&promoted_code, &promoted_key);
             return true;
+        }
+        while self.staging.len() > MAX_STAGING_ENTRIES {
+            let oldest_key = self
+                .staging
+                .iter()
+                .filter(|(k, _)| k.as_str() != word)
+                .min_by_key(|(_, v)| v.last_ts_ms)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                self.staging.remove(&k);
+            } else {
+                break;
+            }
         }
         false
     }
@@ -647,6 +664,57 @@ impl UserDict {
             .get(&key)
             .copied()
             .unwrap_or_else(|| self.bigrams.get(&key).map(|e| e.freq as f64).unwrap_or(0.0))
+    }
+
+    /// Returns `(next_word, weight)` pairs for all personal bigrams starting with `"{prev}→"`.
+    pub fn bigrams_after(&self, prev: &str) -> Vec<(String, f64)> {
+        if prev.is_empty() {
+            return Vec::new();
+        }
+        let prefix = format!("{prev}→");
+        let mut out = Vec::new();
+        for (k, e) in self.bigrams.range(prefix.clone()..) {
+            let Some(next) = k.strip_prefix(&prefix) else {
+                break;
+            };
+            if !next.is_empty() {
+                let w = self.bigram_weights.get(k).copied().unwrap_or(e.freq as f64);
+                if w > 0.0 {
+                    out.push((next.to_string(), w));
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `(word, source_flags, allowed_flows, unigram_weight)` for user unigrams starting with `prefix`
+    /// and strictly longer than `prefix` (bounded to `limit` items sorted by weight descending).
+    pub fn prefix_continuations(&self, prefix: &str, limit: usize) -> Vec<(String, u32, u32, f64)> {
+        if prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let prefix_chars = prefix.chars().count();
+        let mut out = Vec::new();
+        for (word, e) in self.unigrams.range(prefix.to_string()..) {
+            if !word.starts_with(prefix) {
+                break;
+            }
+            let total_chars = word.chars().count();
+            if total_chars > prefix_chars && total_chars <= 4 {
+                let w = self
+                    .unigram_weights
+                    .get(word)
+                    .copied()
+                    .unwrap_or(e.freq as f64);
+                if w > 0.0 {
+                    let suffix = word[prefix.len()..].to_string();
+                    out.push((suffix, e.source_flags, e.allowed_flows, w));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.3.total_cmp(&a.3));
+        out.truncate(limit);
+        out
     }
 }
 

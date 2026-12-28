@@ -821,7 +821,7 @@ fn make_batch(target: InputTarget, rev: u64, count: usize) -> CandidateBatch {
         .map(|i| CandidateItem {
             candidate_id: i,
             text: format!("候选{i}"),
-            syllable_path: vec![],
+            syllable_path: vec!["aa".into()],
             alt_paths: vec![],
             consumed_keys: KeyRange { start: 0, end: 4 },
             word_segments: vec![],

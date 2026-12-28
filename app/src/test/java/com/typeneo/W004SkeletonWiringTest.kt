@@ -103,8 +103,26 @@ class W004SkeletonWiringTest {
             hostSupportsComposing = true,
         )
 
+        val incognitoPolicy = synth.synthesize(
+            EditorInfo().apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            },
+            TypeNeoPrefs(),
+            hostSupportsComposing = true,
+        )
+
         val clip = InMemoryClipboardStore()
+        // Incognito still blocks clipboard history writes
+        clip.recordCopy("incognito-secret", isSensitive = true, policy = incognitoPolicy)
+        assertTrue(clip.listByBucket(ClipboardBucket.RECENT).isEmpty())
+
+        // Non-incognito password box allows local-only sensitive record
         clip.recordCopy("secret123", isSensitive = true, policy = passwordPolicy)
+        val pwdRec = clip.listByBucket(ClipboardBucket.RECENT).single()
+        assertEquals("secret123", pwdRec.text)
+        assertTrue(pwdRec.isSensitive)
+        clip.delete(pwdRec.id)
         assertTrue(clip.listByBucket(ClipboardBucket.RECENT).isEmpty())
 
         clip.recordCopy("hello world", isSensitive = false, policy = normalPolicy)

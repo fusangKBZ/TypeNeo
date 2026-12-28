@@ -761,19 +761,13 @@ class VoiceSessionAndOverlayTest {
             rightLang = "JA",
         )
         assertFalse(geom.layout.isCompactBar)
-        assertEquals(5, geom.layout.orbs.size)
+        assertEquals(3, geom.layout.orbs.size)
+        assertTrue(geom.layout.orbs.none { it.action == VoiceOrbAction.CANCEL })
 
         // Exact center of every orb selects that exact orb.
         for (orb in geom.layout.orbs) {
             assertEquals(orb.action, geom.hitTestAction(orb.cx, orb.cy))
         }
-
-        // Priority tolerance: midpoint between POLISH and CANCEL biases to CANCEL.
-        val polish = geom.layout.orbs.first { it.action == VoiceOrbAction.POLISH }
-        val cancel = geom.layout.orbs.first { it.action == VoiceOrbAction.CANCEL }
-        val midX = (polish.cx + cancel.cx) / 2f
-        val midY = (polish.cy + cancel.cy) / 2f
-        assertEquals(VoiceOrbAction.CANCEL, geom.hitTestAction(midX, midY))
 
         // Leaving active zone always selects CANCEL with leftZone = true.
         val outside = geom.hitTest(180f, 10f)
@@ -822,8 +816,9 @@ class VoiceSessionAndOverlayTest {
             rightLang = "JA",
         )
         assertTrue(geom.layout.isCompactBar)
-        assertEquals(5, geom.layout.orbs.size)
-        // All 5 compact orbs share the exact horizontal midline and remain hittable.
+        assertEquals(3, geom.layout.orbs.size)
+        assertTrue(geom.layout.orbs.none { it.action == VoiceOrbAction.CANCEL })
+        // All 3 compact orbs share the exact horizontal midline and remain hittable.
         for (orb in geom.layout.orbs) {
             assertEquals(100f, orb.cy, 0.01f)
             assertEquals(orb.action, geom.hitTestAction(orb.cx, orb.cy))
@@ -864,7 +859,7 @@ class VoiceSessionAndOverlayTest {
             fullMargin,
             0.01f,
         )
-        // At minimum expanded overlay height (340dp), bubble sits strictly above all 5 orbs.
+        // At minimum expanded overlay height (340dp), bubble sits strictly above all 3 orbs.
         val overlayHeightDp = 340f
         val bubbleBottomY = overlayHeightDp - fullMargin
         val geom = VoiceOrbGeometry.buildLayout(
@@ -875,7 +870,7 @@ class VoiceSessionAndOverlayTest {
         assertFalse(geom.layout.isCompactBar)
         assertTrue("expected >= 100dp headroom for bubble + hint above arc", bubbleBottomY >= 100f)
         for (orb in geom.layout.orbs) {
-            assertTrue("orb ${orb.action} top overlaps bubble region", orb.cy - 28f >= bubbleBottomY)
+            assertTrue("orb ${orb.action} top overlaps bubble region", orb.cy - 36f >= bubbleBottomY)
         }
         assertTrue(VoiceOrbGeometry.bubbleBottomMarginDp(isCompact = true) >= 64f)
     }
@@ -931,5 +926,63 @@ class VoiceSessionAndOverlayTest {
         assertEquals(txn2.voiceTxnId, observedCurrentTxnIds.last())
         assertEquals(1, stopCalls)
         assertEquals(1, hideCalls)
+    }
+
+    @Test
+    fun nonComposingCommit_survivesBenignEditVersionDrift_butInterruptsOnManualEdit() {
+        val dispatcher = FakeDispatcher(sessionId = 50L, editVersion = 1L, supportsComposing = false)
+        val router = FakeAsrRouter()
+        val observer = RecordingObserver()
+        val controller = VoiceSessionController(dispatcher, router, observer, FakeScheduler())
+
+        // Case 1: benign editVersion drift in same target & session still commits once.
+        val txn1 = controller.startVoiceSession()
+        controller.finishRecording(VoicePostAction.DIRECT_RAW)
+        dispatcher.editVersion += 2 // benign echo drift, no manual edit callback
+        router.lastListener!!.onFinal(txn1.voiceTxnId, txn1.captureId, "测试语音上屏", 100L)
+
+        val ev1 = observer.terminals.last()
+        assertEquals(VoiceTerminalState.COMMITTED, ev1.terminalState)
+        assertEquals("测试语音上屏", ev1.committedText)
+        assertEquals(listOf("测试语音上屏"), dispatcher.committedTexts)
+
+        // Case 2: real manual edit immediately interrupts and never commits.
+        val txn2 = controller.startVoiceSession()
+        controller.finishRecording(VoicePostAction.DIRECT_RAW)
+        controller.onExternalOrManualEdit(InputTarget.HOST_EDITOR, "manual_key")
+        router.lastListener!!.onFinal(txn2.voiceTxnId, txn2.captureId, "不应写入", 200L)
+
+        val ev2 = observer.terminals.last()
+        assertEquals(VoiceTerminalState.INTERRUPTED, ev2.terminalState)
+        assertNull(ev2.committedText)
+        assertEquals(listOf("测试语音上屏"), dispatcher.committedTexts)
+    }
+
+    @Test
+    fun voiceOrbGeometry_rendersArcAt260dp_andCompactBarAt200dp() {
+        val arcGeom = VoiceOrbGeometry.buildLayout(
+            widthPx = 360f,
+            heightPx = 260f,
+            density = 1f,
+            leftLang = "EN",
+            rightLang = "JA",
+        )
+        assertFalse("260dp overlay must render 3-orb arc", arcGeom.layout.isCompactBar)
+        assertEquals(3, arcGeom.layout.orbs.size)
+        assertTrue(arcGeom.layout.orbs.none { it.action == VoiceOrbAction.CANCEL })
+        for (orb in arcGeom.layout.orbs) {
+            assertEquals(orb.action, arcGeom.hitTestAction(orb.cx, orb.cy))
+        }
+
+        val compactGeom = VoiceOrbGeometry.buildLayout(
+            widthPx = 360f,
+            heightPx = 200f,
+            density = 1f,
+            leftLang = "EN",
+            rightLang = "JA",
+        )
+        assertTrue("200dp overlay must fall back to compact bar", compactGeom.layout.isCompactBar)
+        assertEquals(3, compactGeom.layout.orbs.size)
+        assertTrue(compactGeom.layout.orbs.none { it.action == VoiceOrbAction.CANCEL })
     }
 }

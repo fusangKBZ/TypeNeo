@@ -53,7 +53,7 @@ class ByokGatewayAndClientTest {
         val gateway = ByokGateway(vault = vault, legacyRevocationStore = revocationStore)
         val ids = gateway.listProviders().map { it.id }.toSet()
         assertEquals(
-            setOf("deepseek", "doubao", "zhipu", "minimax", "siliconflow", "dashscope", "doubao_asr"),
+            setOf("deepseek", "antdigital", "doubao", "zhipu", "minimax", "siliconflow", "dashscope", "doubao_asr"),
             ids,
         )
         assertTrue(gateway.listProviders().all { it.isBuiltinPreset })
@@ -395,7 +395,15 @@ class ByokGatewayAndClientTest {
         assertEquals("MiniMax-M2.5", mm.chatModelId)
         assertEquals("asr-1.0", mm.asrModelId)
         assertEquals(
-            listOf("MiniMax-M2.5", "MiniMax-M2.5-highspeed", "MiniMax-M3.1-Flash", "MiniMax-M4"),
+            listOf(
+                "MiniMax-M4-Highspeed",
+                "DeepSeek-Flash",
+                "MiniMax-M4",
+                "MiniMax-M3.1-Flash",
+                "MiniMax-M3",
+                "MiniMax-M2.5",
+                "MiniMax-M2.5-highspeed",
+            ),
             mm.presetModels,
         )
 
@@ -431,7 +439,15 @@ class ByokGatewayAndClientTest {
         assertEquals("asr-1.0", migrated.asrModelId)
         assertEquals("cred:minimax:keep-me", migrated.credRef)
         assertEquals(
-            listOf("MiniMax-M2.5", "MiniMax-M2.5-highspeed", "MiniMax-M3.1-Flash", "MiniMax-M4"),
+            listOf(
+                "MiniMax-M4-Highspeed",
+                "DeepSeek-Flash",
+                "MiniMax-M4",
+                "MiniMax-M3.1-Flash",
+                "MiniMax-M3",
+                "MiniMax-M2.5",
+                "MiniMax-M2.5-highspeed",
+            ),
             migrated.presetModels,
         )
         assertNotNull("Migration should persist updated state", savedState)
@@ -464,6 +480,51 @@ class ByokGatewayAndClientTest {
         assertEquals("custom-mm-model", customMm.chatModelId)
         assertEquals("custom-asr", customMm.asrModelId)
         assertEquals("cred:minimax:proxy", customMm.credRef)
+    }
+
+    @Test
+    fun workerDisabledGatesOfflineReadinessForBothOfflineOnlyAndAutoFallback() {
+        var workerEnabled = false
+        val packReady = true
+        val gateway = ByokGateway(
+            vault = vault,
+            prefsProvider = { TypeNeoPrefs(workerEnabled = workerEnabled, autoFallbackOn = true) },
+            offlinePackReadyProvider = { workerEnabled && packReady },
+            legacyRevocationStore = revocationStore,
+        )
+        gateway.saveProvider(
+            ProviderConfig(
+                id = "chat-only",
+                name = "ChatOnly",
+                isBuiltinPreset = false,
+                baseUrl = baseUrl(),
+                authorizedBaseUrl = baseUrl(),
+                credRef = null,
+                chatModelId = "m",
+                asrModelId = null,
+                presetModels = listOf("m"),
+            ),
+            rawApiKeyUpdate = "sk-chat-only-1234567890",
+        )
+
+        // 1. OfflineOnly reports unavailable when workerEnabled == false even if pack file is ready on disk (all 3 scenes)
+        for (scene in AiScene.entries) {
+            gateway.bindScene(scene, RouteBinding.OfflineOnly)
+            val offlineRoute = gateway.resolveEffectiveRoute(scene)
+            assertFalse("Expected $scene OfflineOnly unavailable when workerEnabled=false", offlineRoute.isAvailable)
+        }
+
+        // 2. Cloud provider without ASR + autoFallbackOn == true must NOT fall back to offline when workerEnabled == false
+        gateway.bindScene(AiScene.ONLINE_ASR, RouteBinding.Provider("chat-only"))
+        val cloudNoFallback = gateway.resolveEffectiveRoute(AiScene.ONLINE_ASR)
+        assertFalse(cloudNoFallback.isAvailable)
+        assertTrue(cloudNoFallback.actualScope != AsrScopeTag.OFFLINE_SENSEVOICE)
+
+        // 3. When workerEnabled turns true, fallback to offline SenseVoice becomes available again
+        workerEnabled = true
+        val cloudWithFallback = gateway.resolveEffectiveRoute(AiScene.ONLINE_ASR)
+        assertTrue(cloudWithFallback.isAvailable)
+        assertEquals(AsrScopeTag.OFFLINE_SENSEVOICE, cloudWithFallback.actualScope)
     }
 
     @Test

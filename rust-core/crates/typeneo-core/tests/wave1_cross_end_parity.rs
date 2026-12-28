@@ -227,8 +227,9 @@ fn real_core_assets_soft_key_op_jk_pins_ok_at_slot2_and_locked_zero_match_keeps_
 
     // 2. Item 3: Locking slot 0 to a valid syllable when slot 1 has zero valid syllables (or zero full-coverage matches)
     // MUST keep active_display_path non-empty with len == num_slots (tests both locked display and key-label fallback).
+    // (Note: QW+CV now legitimately maps q+v -> qu via v=ü, so use ER+M where em/rm have zero canonical syllables.)
     let s2 = core.open_session(InputTarget::HostEditor, 2, default_cfg()).unwrap();
-    for (i, key_id) in ["BN", "UI", "QW", "CV"].iter().enumerate() {
+    for (i, key_id) in ["BN", "UI", "ER", "M"].iter().enumerate() {
         s2.push_key(
             KeyInput::SoftKeyTouch {
                 key_id: (*key_id).to_string(),
@@ -242,12 +243,32 @@ fn real_core_assets_soft_key_op_jk_pins_ok_at_slot2_and_locked_zero_match_keeps_
         .unwrap();
     }
     let locked_zero = s2.lock_syllable(0, "ni".into(), None, None).unwrap();
-    assert_eq!(locked_zero.default_candidate_id, None, "no full-coverage match expected for ni + QWCV");
+    assert_eq!(locked_zero.default_candidate_id, None, "no full-coverage match expected for ni + ERM");
     assert_eq!(
         locked_zero.active_display_path.len(),
         2,
         "active_display_path must preserve all 2 slots even with 0 full-coverage matches"
     );
     assert_eq!(locked_zero.active_display_path[0], "ni");
-    assert_eq!(locked_zero.active_display_path[1], "QWCV");
+    assert_eq!(locked_zero.active_display_path[1], "ERM");
+
+    // 3. Round-2 Item 6: v = ü alias (`xv` -> `xu`, `jv` -> `ju`, `qv` -> `qu`, `yv` -> `yu`)
+    let s3 = core.open_session(InputTarget::HostEditor, 3, default_cfg()).unwrap();
+    s3.push_key(KeyInput::PhysicalKey { ch: "x".into(), monotonic_ts_ms: 0 }, None, None).unwrap();
+    let xv_batch = s3.push_key(KeyInput::PhysicalKey { ch: "v".into(), monotonic_ts_ms: 10 }, None, None).unwrap();
+    assert!(xv_batch.default_candidate_id.is_some(), "xv must decode canonical xu candidates");
+    assert!(
+        xv_batch.items.iter().any(|c| c.text == "许" || c.text == "需" || c.text == "续" || c.text == "序"),
+        "expected common 'xu' character for 'xv', got {:?}",
+        xv_batch.items.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+    );
+
+    // 4. Round-2 Item 4: Default fuzzy pinyin enables in (b) <-> ing (k)
+    let s4 = core.open_session(InputTarget::HostEditor, 4, default_cfg()).unwrap();
+    s4.push_key(KeyInput::PhysicalKey { ch: "l".into(), monotonic_ts_ms: 0 }, None, None).unwrap();
+    let lb_batch = s4.push_key(KeyInput::PhysicalKey { ch: "b".into(), monotonic_ts_ms: 10 }, None, None).unwrap();
+    assert!(
+        lb_batch.items.iter().any(|c| c.syllable_path.first().map(String::as_str) == Some("lk")),
+        "expected fuzzy 'lk' (ling) candidate when typing 'lb' (lin)"
+    );
 }

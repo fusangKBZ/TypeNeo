@@ -9,7 +9,6 @@ import com.typeneo.contracts.AsrSessionHandle
 import com.typeneo.contracts.AsrStreamListener
 import com.typeneo.contracts.AudioCaptureMode
 import com.typeneo.contracts.EffectiveRouteInfo
-import com.typeneo.contracts.InputCapabilityPolicy
 import com.typeneo.contracts.InputTarget
 import com.typeneo.contracts.PendingIntentKind
 import com.typeneo.contracts.ProbeErrorKind
@@ -20,7 +19,6 @@ import com.typeneo.contracts.TypeNeoPrefs
 import com.typeneo.contracts.Utf16Range
 import com.typeneo.contracts.VoicePostAction
 import com.typeneo.contracts.VoiceTerminalState
-import com.typeneo.contracts.WriteResult
 import com.typeneo.di.PolicySynthesizer
 import com.typeneo.ime.guard.EditorConnectionPort
 import com.typeneo.ime.guard.EditorGuard

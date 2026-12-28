@@ -3,6 +3,7 @@ package com.typeneo.worker
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -20,6 +21,22 @@ enum class ModelPackKind {
     OFFLINE_SLM,
 }
 
+data class ModelPackCompanionFile(
+    val fileName: String,
+    val downloadUrl: String,
+    val fallbackUrls: List<String> = emptyList(),
+    val expectedSha256Hex: String,
+    val expectedBytes: Long? = null,
+) {
+    val normalizedSha256: String get() = expectedSha256Hex.trim().lowercase()
+}
+
+data class ReadyCompanionFile(
+    val fileName: String,
+    val sha256Hex: String,
+    val sizeBytes: Long,
+)
+
 data class ModelPackSpec(
     val packId: String,
     val kind: ModelPackKind,
@@ -28,8 +45,62 @@ data class ModelPackSpec(
     val fileName: String,
     val expectedSha256Hex: String,
     val expectedBytes: Long? = null,
+    val fallbackUrls: List<String> = emptyList(),
+    val companionFiles: List<ModelPackCompanionFile> = emptyList(),
 ) {
     val normalizedSha256: String get() = expectedSha256Hex.trim().lowercase()
+}
+
+/**
+ * Verified catalog of optional downloadable offline model packs and default dual mirrors.
+ */
+object OfflineModelCatalog {
+    const val SENSEVOICE_PACK_ID = "sensevoice_small_int8_2024_07_17"
+    const val SENSEVOICE_VERSION = "2024-07-17"
+    const val SENSEVOICE_MODEL_FILE = "sensevoice_model.int8.onnx"
+    const val SENSEVOICE_MODEL_SHA256 = "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
+    const val SENSEVOICE_MODEL_BYTES = 239_233_841L
+    const val SENSEVOICE_TOKENS_FILE = "sensevoice_tokens.txt"
+    const val SENSEVOICE_TOKENS_SHA256 = "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
+    const val SENSEVOICE_TOKENS_BYTES = 315_894L
+
+    val DEFAULT_MIRROR_BASES: List<String> = listOf(
+        "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
+        "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
+    )
+
+    fun senseVoiceAsrSpec(customMirrorBaseUrl: String? = null): ModelPackSpec {
+        val custom = customMirrorBaseUrl
+            ?.trim()
+            ?.trimEnd('/')
+            ?.takeIf { it.isNotEmpty() }
+        val bases = buildList {
+            if (custom != null) add(custom)
+            for (base in DEFAULT_MIRROR_BASES) {
+                add(base.trimEnd('/'))
+            }
+        }.distinct()
+
+        return ModelPackSpec(
+            packId = SENSEVOICE_PACK_ID,
+            kind = ModelPackKind.OFFLINE_ASR,
+            version = SENSEVOICE_VERSION,
+            downloadUrl = "${bases[0]}/model.int8.onnx",
+            fallbackUrls = bases.drop(1).map { "$it/model.int8.onnx" },
+            fileName = SENSEVOICE_MODEL_FILE,
+            expectedSha256Hex = SENSEVOICE_MODEL_SHA256,
+            expectedBytes = SENSEVOICE_MODEL_BYTES,
+            companionFiles = listOf(
+                ModelPackCompanionFile(
+                    fileName = SENSEVOICE_TOKENS_FILE,
+                    downloadUrl = "${bases[0]}/tokens.txt",
+                    fallbackUrls = bases.drop(1).map { "$it/tokens.txt" },
+                    expectedSha256Hex = SENSEVOICE_TOKENS_SHA256,
+                    expectedBytes = SENSEVOICE_TOKENS_BYTES,
+                ),
+            ),
+        )
+    }
 }
 
 fun interface DownloadProgressListener {
@@ -83,7 +154,34 @@ class ModelPackRegistry(
                 obj.optString("fileName") == spec.fileName &&
                 obj.optString("sha256").lowercase() == spec.normalizedSha256 &&
                 obj.optLong("sizeBytes", -1L) == size
-            if (match) target else null
+            if (!match) return@runCatching null
+
+            if (spec.companionFiles.isNotEmpty()) {
+                val metaCompanions = obj.optJSONArray("companionFiles") ?: return@runCatching null
+                val recordedByName = HashMap<String, Pair<String, Long>>(metaCompanions.length())
+                for (i in 0 until metaCompanions.length()) {
+                    val item = metaCompanions.optJSONObject(i) ?: return@runCatching null
+                    val cName = item.optString("fileName", "")
+                    val cSha = item.optString("sha256", "").lowercase()
+                    val cBytes = item.optLong("sizeBytes", -1L)
+                    if (cName.isBlank() || cSha.isBlank() || cBytes <= 0L) return@runCatching null
+                    recordedByName[cName] = cSha to cBytes
+                }
+                for (companion in spec.companionFiles) {
+                    val cFile = File(modelsDir, companion.fileName)
+                    if (!cFile.isFile) return@runCatching null
+                    val cSize = cFile.length()
+                    if (cSize <= 0L) return@runCatching null
+                    if (companion.expectedBytes != null && companion.expectedBytes > 0L && cSize != companion.expectedBytes) {
+                        return@runCatching null
+                    }
+                    val recorded = recordedByName[companion.fileName] ?: return@runCatching null
+                    if (recorded.first != companion.normalizedSha256 || recorded.second != cSize) {
+                        return@runCatching null
+                    }
+                }
+            }
+            target
         }.getOrNull()
     }
 
@@ -97,14 +195,33 @@ class ModelPackRegistry(
                 if (obj.optString("kind") != kind.name) return@runCatching false
                 val fileName = obj.optString("fileName", "")
                 val expectedSize = obj.optLong("sizeBytes", -1L)
-                if (fileName.isBlank() || expectedSize <= 0L) return@runCatching false
+                if (!isSafeModelFileName(fileName) || expectedSize <= 0L) return@runCatching false
                 val file = File(modelsDir, fileName)
-                file.isFile && file.length() == expectedSize
+                if (!file.isFile || file.length() != expectedSize) return@runCatching false
+
+                val companions = obj.optJSONArray("companionFiles")
+                if (companions != null) {
+                    for (i in 0 until companions.length()) {
+                        val item = companions.optJSONObject(i) ?: return@runCatching false
+                        val cName = item.optString("fileName", "")
+                        val cSize = item.optLong("sizeBytes", -1L)
+                        if (!isSafeModelFileName(cName) || cSize <= 0L) return@runCatching false
+                        val cFile = File(modelsDir, cName)
+                        if (!cFile.isFile || cFile.length() != cSize) return@runCatching false
+                    }
+                }
+                true
             }.getOrDefault(false)
         }
     }
 
-    fun markPackReady(spec: ModelPackSpec, targetFile: File, sha256Hex: String, sizeBytes: Long) {
+    fun markPackReady(
+        spec: ModelPackSpec,
+        targetFile: File,
+        sha256Hex: String,
+        sizeBytes: Long,
+        companionFiles: List<ReadyCompanionFile> = emptyList(),
+    ) {
         modelsDir.mkdirs()
         val obj = JSONObject()
             .put("packId", spec.packId)
@@ -113,6 +230,18 @@ class ModelPackRegistry(
             .put("fileName", spec.fileName)
             .put("sha256", sha256Hex.lowercase())
             .put("sizeBytes", sizeBytes)
+        if (companionFiles.isNotEmpty()) {
+            val arr = JSONArray()
+            for (c in companionFiles) {
+                arr.put(
+                    JSONObject()
+                        .put("fileName", c.fileName)
+                        .put("sha256", c.sha256Hex.lowercase())
+                        .put("sizeBytes", c.sizeBytes),
+                )
+            }
+            obj.put("companionFiles", arr)
+        }
         val metaFile = metadataFileFor(spec)
         val tmpMeta = File(modelsDir, "${metaFile.name}.tmp")
         tmpMeta.writeText(obj.toString(), Charsets.UTF_8)
@@ -121,6 +250,12 @@ class ModelPackRegistry(
 
     fun deletePack(spec: ModelPackSpec): Boolean {
         var deleted = false
+        for (companion in spec.companionFiles) {
+            val cTmp = File(modelsDir, "${companion.fileName}.tmp")
+            if (cTmp.exists()) deleted = cTmp.delete() || deleted
+            val cTarget = File(modelsDir, companion.fileName)
+            if (cTarget.exists()) deleted = cTarget.delete() || deleted
+        }
         val tmp = tempFileFor(spec)
         if (tmp.exists()) deleted = tmp.delete() || deleted
         val meta = metadataFileFor(spec)
@@ -131,7 +266,7 @@ class ModelPackRegistry(
     }
 
     /**
-     * Deletes every ready pack metadata + payload + temp file matching [kind].
+     * Deletes every ready pack metadata + payload + companion + temp file matching [kind].
      * Returns the count of pack entries removed.
      */
     fun deletePacksByKind(kind: ModelPackKind): Int {
@@ -140,18 +275,29 @@ class ModelPackRegistry(
             ?: return 0
         var removed = 0
         for (meta in metaFiles) {
-            val matches = runCatching {
+            val fileNames: List<String> = runCatching {
                 val obj = JSONObject(meta.readText(Charsets.UTF_8))
                 if (obj.optString("kind") != kind.name) {
                     null
                 } else {
-                    obj.optString("fileName", "")
+                    buildList<String> {
+                        val primary = obj.optString("fileName", "")
+                        if (isSafeModelFileName(primary)) add(primary)
+                        val companions = obj.optJSONArray("companionFiles")
+                        if (companions != null) {
+                            for (i in 0 until companions.length()) {
+                                val item = companions.optJSONObject(i) ?: continue
+                                val cName = item.optString("fileName", "")
+                                if (isSafeModelFileName(cName)) add(cName)
+                            }
+                        }
+                    }
                 }
             }.getOrNull() ?: continue
 
-            if (matches.isNotBlank()) {
-                val payload = File(modelsDir, matches)
-                val tmp = File(modelsDir, "$matches.tmp")
+            for (name in fileNames) {
+                val payload = File(modelsDir, name)
+                val tmp = File(modelsDir, "$name.tmp")
                 if (tmp.exists()) tmp.delete()
                 if (payload.exists()) payload.delete()
             }
@@ -181,6 +327,20 @@ class ModelDownloader(
 
     private val activeDownloads = ConcurrentHashMap<String, ActiveDownload>()
 
+    private data class FileDownloadItem(
+        val fileName: String,
+        val candidateUrls: List<String>,
+        val expectedSha256: String,
+        val expectedBytes: Long?,
+        val isPrimary: Boolean,
+    )
+
+    private sealed interface FileFetchResult {
+        data class Ok(val sha256Hex: String, val sizeBytes: Long) : FileFetchResult
+        data object Cancelled : FileFetchResult
+        data class Failed(val reason: String, val cause: Throwable? = null) : FileFetchResult
+    }
+
     fun downloadPack(
         spec: ModelPackSpec,
         userInitiated: Boolean,
@@ -192,14 +352,47 @@ class ModelDownloader(
                 reason = "USER_INITIATION_REQUIRED: Silent background model downloads are forbidden",
             )
         }
-        if (spec.downloadUrl.isBlank()) {
-            return DownloadResult.Failed(spec.packId, "INVALID_URL")
+
+        val items = buildList {
+            for (companion in spec.companionFiles) {
+                add(
+                    FileDownloadItem(
+                        fileName = companion.fileName,
+                        candidateUrls = (listOf(companion.downloadUrl) + companion.fallbackUrls)
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct(),
+                        expectedSha256 = companion.normalizedSha256,
+                        expectedBytes = companion.expectedBytes,
+                        isPrimary = false,
+                    ),
+                )
+            }
+            add(
+                FileDownloadItem(
+                    fileName = spec.fileName,
+                    candidateUrls = (listOf(spec.downloadUrl) + spec.fallbackUrls)
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .distinct(),
+                    expectedSha256 = spec.normalizedSha256,
+                    expectedBytes = spec.expectedBytes,
+                    isPrimary = true,
+                ),
+            )
         }
-        if (!SHA256_HEX_REGEX.matches(spec.normalizedSha256)) {
-            return DownloadResult.Failed(spec.packId, "INVALID_EXPECTED_SHA256")
-        }
-        if (spec.fileName.isBlank() || spec.fileName.contains("..") || spec.fileName.contains('/') || spec.fileName.contains('\\')) {
-            return DownloadResult.Failed(spec.packId, "INVALID_FILE_NAME")
+
+        val seenFileNames = HashSet<String>(items.size)
+        for (item in items) {
+            if (item.candidateUrls.isEmpty()) {
+                return DownloadResult.Failed(spec.packId, "INVALID_URL")
+            }
+            if (!SHA256_HEX_REGEX.matches(item.expectedSha256)) {
+                return DownloadResult.Failed(spec.packId, "INVALID_EXPECTED_SHA256")
+            }
+            if (!isSafeModelFileName(item.fileName) || !seenFileNames.add(item.fileName)) {
+                return DownloadResult.Failed(spec.packId, "INVALID_FILE_NAME")
+            }
         }
 
         val state = ActiveDownload()
@@ -207,118 +400,99 @@ class ModelDownloader(
             return DownloadResult.Failed(spec.packId, "DOWNLOAD_ALREADY_IN_PROGRESS")
         }
 
-        val tmpFile = registry.tempFileFor(spec)
-        val targetFile = registry.targetFileFor(spec)
+        val allTmpFiles = items.map { File(registry.modelsDir, "${it.fileName}.tmp") }
+        val movedFinalFiles = ArrayList<File>(items.size)
+        var committed = false
+
         try {
             registry.modelsDir.mkdirs()
-            if (tmpFile.exists()) tmpFile.delete()
+            allTmpFiles.forEach(::safeDelete)
 
-            val request = Request.Builder()
-                .url(spec.downloadUrl)
-                .get()
-                .build()
-            val call = httpClient.newCall(request)
-            state.call = call
-            if (state.cancelled.get()) {
-                call.cancel()
-                return DownloadResult.Cancelled(spec.packId)
+            val allExpectedKnown = items.all { it.expectedBytes != null && it.expectedBytes > 0L }
+            val fixedTotalExpected = if (allExpectedKnown) {
+                items.sumOf { it.expectedBytes ?: 0L }
+            } else {
+                -1L
             }
 
-            call.execute().use { response ->
-                if (state.cancelled.get()) {
-                    safeDelete(tmpFile)
-                    return DownloadResult.Cancelled(spec.packId)
-                }
-                if (!response.isSuccessful) {
-                    safeDelete(tmpFile)
-                    return DownloadResult.Failed(
-                        spec.packId,
-                        "HTTP_${response.code}: ${response.message}",
-                    )
-                }
-                val body = response.body ?: run {
-                    safeDelete(tmpFile)
-                    return DownloadResult.Failed(spec.packId, "EMPTY_RESPONSE_BODY")
-                }
+            var cumulativeCompleted = 0L
+            val readyCompanions = ArrayList<ReadyCompanionFile>(spec.companionFiles.size)
+            var primaryResult: FileFetchResult.Ok? = null
 
-                val declaredTotal = body.contentLength()
-                val totalBytes = if (declaredTotal > 0L) declaredTotal else (spec.expectedBytes ?: -1L)
-                val digest = MessageDigest.getInstance("SHA-256")
-                var downloaded = 0L
-
-                var cancelledInLoop = false
-                body.byteStream().use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                        while (true) {
-                            if (state.cancelled.get()) {
-                                cancelledInLoop = true
-                                break
-                            }
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            if (read > 0) {
-                                output.write(buffer, 0, read)
-                                digest.update(buffer, 0, read)
-                                downloaded += read
-                                listener?.onProgress(spec.packId, downloaded, totalBytes)
-                            }
-                        }
-                        if (!cancelledInLoop) {
-                            output.flush()
-                            try {
-                                output.fd.sync()
-                            } catch (_: Throwable) {
-                            }
+            for (item in items) {
+                val tmpFile = File(registry.modelsDir, "${item.fileName}.tmp")
+                val fetchResult = downloadSingleFileWithMirrors(
+                    packId = spec.packId,
+                    item = item,
+                    tmpFile = tmpFile,
+                    state = state,
+                    cumulativeCompleted = cumulativeCompleted,
+                    fixedTotalExpected = fixedTotalExpected,
+                    listener = listener,
+                )
+                when (fetchResult) {
+                    is FileFetchResult.Cancelled -> {
+                        allTmpFiles.forEach(::safeDelete)
+                        return DownloadResult.Cancelled(spec.packId)
+                    }
+                    is FileFetchResult.Failed -> {
+                        allTmpFiles.forEach(::safeDelete)
+                        return DownloadResult.Failed(spec.packId, fetchResult.reason, fetchResult.cause)
+                    }
+                    is FileFetchResult.Ok -> {
+                        cumulativeCompleted += fetchResult.sizeBytes
+                        if (item.isPrimary) {
+                            primaryResult = fetchResult
+                        } else {
+                            readyCompanions.add(
+                                ReadyCompanionFile(
+                                    fileName = item.fileName,
+                                    sha256Hex = fetchResult.sha256Hex,
+                                    sizeBytes = fetchResult.sizeBytes,
+                                ),
+                            )
                         }
                     }
                 }
-
-                if (cancelledInLoop || state.cancelled.get()) {
-                    safeDelete(tmpFile)
-                    return DownloadResult.Cancelled(spec.packId)
-                }
-
-                if (spec.expectedBytes != null && spec.expectedBytes > 0L && downloaded != spec.expectedBytes) {
-                    safeDelete(tmpFile)
-                    return DownloadResult.Failed(
-                        spec.packId,
-                        "SIZE_MISMATCH: expected=${spec.expectedBytes} actual=$downloaded",
-                    )
-                }
-
-                val actualSha256 = digest.digest().toHexLower()
-                if (actualSha256 != spec.normalizedSha256) {
-                    safeDelete(tmpFile)
-                    return DownloadResult.Failed(
-                        spec.packId,
-                        "SHA256_MISMATCH: expected=${spec.normalizedSha256} actual=$actualSha256",
-                    )
-                }
-
-                moveAtomically(tmpFile, targetFile)
-                registry.markPackReady(
-                    spec = spec,
-                    targetFile = targetFile,
-                    sha256Hex = actualSha256,
-                    sizeBytes = downloaded,
-                )
-                return DownloadResult.Success(
-                    packId = spec.packId,
-                    targetFile = targetFile,
-                    sha256Hex = actualSha256,
-                    sizeBytes = downloaded,
-                )
             }
+
+            if (state.cancelled.get()) {
+                allTmpFiles.forEach(::safeDelete)
+                return DownloadResult.Cancelled(spec.packId)
+            }
+
+            val finalPrimary = primaryResult
+                ?: return DownloadResult.Failed(spec.packId, "PRIMARY_FILE_MISSING")
+
+            for (item in items) {
+                val tmpFile = File(registry.modelsDir, "${item.fileName}.tmp")
+                val targetFile = File(registry.modelsDir, item.fileName)
+                moveAtomically(tmpFile, targetFile)
+                movedFinalFiles.add(targetFile)
+            }
+
+            val primaryTarget = registry.targetFileFor(spec)
+            registry.markPackReady(
+                spec = spec,
+                targetFile = primaryTarget,
+                sha256Hex = finalPrimary.sha256Hex,
+                sizeBytes = finalPrimary.sizeBytes,
+                companionFiles = readyCompanions,
+            )
+            committed = true
+            return DownloadResult.Success(
+                packId = spec.packId,
+                targetFile = primaryTarget,
+                sha256Hex = finalPrimary.sha256Hex,
+                sizeBytes = finalPrimary.sizeBytes,
+            )
         } catch (e: IOException) {
-            safeDelete(tmpFile)
             return if (state.cancelled.get()) {
                 DownloadResult.Cancelled(spec.packId)
             } else {
                 DownloadResult.Failed(spec.packId, "IO_ERROR: ${e.message ?: e::class.java.simpleName}", e)
             }
         } catch (e: Throwable) {
-            safeDelete(tmpFile)
             return if (state.cancelled.get()) {
                 DownloadResult.Cancelled(spec.packId)
             } else {
@@ -326,8 +500,137 @@ class ModelDownloader(
             }
         } finally {
             state.call = null
+            if (!committed) {
+                allTmpFiles.forEach(::safeDelete)
+                movedFinalFiles.forEach(::safeDelete)
+            }
             activeDownloads.remove(spec.packId, state)
         }
+    }
+
+    private fun downloadSingleFileWithMirrors(
+        packId: String,
+        item: FileDownloadItem,
+        tmpFile: File,
+        state: ActiveDownload,
+        cumulativeCompleted: Long,
+        fixedTotalExpected: Long,
+        listener: DownloadProgressListener?,
+    ): FileFetchResult {
+        var lastReason = "DOWNLOAD_FAILED"
+        var lastCause: Throwable? = null
+
+        for (url in item.candidateUrls) {
+            if (state.cancelled.get()) return FileFetchResult.Cancelled
+            safeDelete(tmpFile)
+
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .get()
+                    .build()
+                val call = httpClient.newCall(request)
+                state.call = call
+                if (state.cancelled.get()) {
+                    call.cancel()
+                    return FileFetchResult.Cancelled
+                }
+
+                call.execute().use { response ->
+                    if (state.cancelled.get()) {
+                        safeDelete(tmpFile)
+                        return FileFetchResult.Cancelled
+                    }
+                    if (!response.isSuccessful) {
+                        safeDelete(tmpFile)
+                        lastReason = "HTTP_${response.code}: ${response.message}"
+                        lastCause = null
+                        return@use
+                    }
+                    val body = response.body ?: run {
+                        safeDelete(tmpFile)
+                        lastReason = "EMPTY_RESPONSE_BODY"
+                        lastCause = null
+                        return@use
+                    }
+
+                    val declaredTotal = body.contentLength()
+                    val reportedTotal = when {
+                        fixedTotalExpected > 0L -> fixedTotalExpected
+                        declaredTotal > 0L -> cumulativeCompleted + declaredTotal
+                        item.expectedBytes != null && item.expectedBytes > 0L -> cumulativeCompleted + item.expectedBytes
+                        else -> -1L
+                    }
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var downloaded = 0L
+
+                    var cancelledInLoop = false
+                    body.byteStream().use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                            while (true) {
+                                if (state.cancelled.get()) {
+                                    cancelledInLoop = true
+                                    break
+                                }
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                if (read > 0) {
+                                    output.write(buffer, 0, read)
+                                    digest.update(buffer, 0, read)
+                                    downloaded += read
+                                    listener?.onProgress(packId, cumulativeCompleted + downloaded, reportedTotal)
+                                }
+                            }
+                            if (!cancelledInLoop) {
+                                output.flush()
+                                try {
+                                    output.fd.sync()
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                    }
+
+                    if (cancelledInLoop || state.cancelled.get()) {
+                        safeDelete(tmpFile)
+                        return FileFetchResult.Cancelled
+                    }
+
+                    if (item.expectedBytes != null && item.expectedBytes > 0L && downloaded != item.expectedBytes) {
+                        safeDelete(tmpFile)
+                        lastReason = "SIZE_MISMATCH: expected=${item.expectedBytes} actual=$downloaded"
+                        lastCause = null
+                        return@use
+                    }
+
+                    val actualSha256 = digest.digest().toHexLower()
+                    if (actualSha256 != item.expectedSha256) {
+                        safeDelete(tmpFile)
+                        lastReason = "SHA256_MISMATCH: expected=${item.expectedSha256} actual=$actualSha256"
+                        lastCause = null
+                        return@use
+                    }
+
+                    return FileFetchResult.Ok(sha256Hex = actualSha256, sizeBytes = downloaded)
+                }
+            } catch (e: IllegalArgumentException) {
+                safeDelete(tmpFile)
+                lastReason = "INVALID_URL: ${e.message ?: url}"
+                lastCause = e
+            } catch (e: IOException) {
+                safeDelete(tmpFile)
+                if (state.cancelled.get()) {
+                    return FileFetchResult.Cancelled
+                }
+                lastReason = "IO_ERROR: ${e.message ?: e::class.java.simpleName}"
+                lastCause = e
+            } finally {
+                state.call = null
+            }
+        }
+
+        return FileFetchResult.Failed(lastReason, lastCause)
     }
 
     fun cancel(packId: String): Boolean {
@@ -351,9 +654,11 @@ class ModelDownloader(
         private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
 
         fun defaultDownloadHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.MINUTES)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .build()
 
         internal fun sha256Hex(bytes: ByteArray): String {
@@ -415,7 +720,16 @@ class ManifestCheckedAsrBackend(
     }
 
     private fun getOrCreateDelegate(): WorkerAsrBackend? {
-        val file = registry.getReadyPackFile(spec) ?: return null
+        val file = registry.getReadyPackFile(spec)
+        if (file == null) {
+            val stale = synchronized(lock) {
+                val current = delegate
+                delegate = null
+                current
+            }
+            stale?.release()
+            return null
+        }
         return synchronized(lock) {
             val existing = delegate
             if (existing != null) return@synchronized existing
@@ -425,6 +739,12 @@ class ManifestCheckedAsrBackend(
         }
     }
 }
+
+private fun isSafeModelFileName(fileName: String): Boolean =
+    fileName.isNotBlank() &&
+        !fileName.contains("..") &&
+        !fileName.contains('/') &&
+        !fileName.contains('\\')
 
 private fun ByteArray.toHexLower(): String {
     val chars = "0123456789abcdef"

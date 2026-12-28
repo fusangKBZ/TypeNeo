@@ -1,8 +1,10 @@
+pub mod association;
 pub mod backup_crypto;
 pub mod binary_format;
 pub mod decoder;
 pub mod dict_importer;
 pub mod engine;
+pub mod fuzzy_pinyin;
 pub mod neural_rerank;
 pub mod overlay_trie;
 pub mod persistence;
@@ -18,7 +20,12 @@ pub use backup_crypto::{
 };
 pub use decoder::{
     apply_fusion_rerank_scores, apply_rerank_scores, compute_path_score_breakdown, decode_beam,
-    DecodeOutput, PersonalLookup, ScoreBreakdown, ScoringWeights, BEAM_WIDTH, RERANK_POOL_TOP_K,
+    decode_beam_with_fuzzy, DecodeOutput, PersonalLookup, ScoreBreakdown, ScoringWeights,
+    BEAM_WIDTH, RERANK_POOL_TOP_K,
+};
+pub use fuzzy_pinyin::{
+    expand_fuzzy_syllables, fuzzy_config_path, load_fuzzy_config, FuzzyConfigCache,
+    FuzzyPinyinConfig, FUZZY_CONFIG_FILE, FUZZY_PENALTY_LN,
 };
 pub use dict_importer::{
     import_dict_to_tnshd, ImportCancellationToken, ImportLimits, DEFAULT_MAX_ENTRIES,
@@ -49,9 +56,10 @@ pub use user_dict::{
     PROMOTION_COMMIT_THRESHOLD,
 };
 pub use xiaohe_table::{
-    display_pinyin, encode_14key_seq, enumerate_valid_syllables_for_key_pair,
-    full_pinyin_to_code, is_valid_syllable, key_id_for_char, letters_for_key_id,
-    resolve_ascii_alias, xiaohe_table_sha256, LayoutId, XiaoheTable, XIAOHE_SYLLABLE_COUNT,
+    display_pinyin, encode_14key_seq, enumerate_syllable_candidates_for_key_pair,
+    enumerate_valid_syllables_for_key_pair, full_pinyin_to_code, is_valid_syllable,
+    key_id_for_char, letters_for_key_id, resolve_ascii_alias, xiaohe_table_sha256, LayoutId,
+    XiaoheTable, XIAOHE_SYLLABLE_COUNT,
 };
 
 pub fn version() -> &'static str {

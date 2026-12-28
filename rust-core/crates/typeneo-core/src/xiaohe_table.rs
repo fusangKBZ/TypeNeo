@@ -207,6 +207,34 @@ impl XiaoheTable {
         }
         out
     }
+
+    /// Enumerates `(canonical_xiaohe_code, raw_c1, raw_c2)` for a key pair.
+    /// Supports `v = ü` input alias on `j/q/x/y` (`jv→ju`, `qv→qu`, `xv→xu`, `yv→yu`)
+    /// while preserving `raw_c2 = 'v'` so `TouchModel` scores the actual pressed letter.
+    pub fn enumerate_syllable_candidates_for_key_pair(
+        &self,
+        layout: LayoutId,
+        key1: &str,
+        key2: &str,
+    ) -> Vec<(String, char, char)> {
+        let c1s = letters_for_key_id(layout, key1);
+        let c2s = letters_for_key_id(layout, key2);
+        let mut out = Vec::new();
+        for c1 in &c1s {
+            for c2 in &c2s {
+                let code = format!("{c1}{c2}");
+                if self.canonical_codes.contains(&code) {
+                    out.push((code, *c1, *c2));
+                } else if *c2 == 'v' && matches!(*c1, 'j' | 'q' | 'x' | 'y') {
+                    let alias = format!("{c1}u");
+                    if self.canonical_codes.contains(&alias) {
+                        out.push((alias, *c1, *c2));
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 pub fn is_valid_syllable(code: &str) -> bool {
@@ -296,6 +324,14 @@ pub fn enumerate_valid_syllables_for_key_pair(
     XiaoheTable::global().enumerate_valid_syllables_for_key_pair(layout, key1, key2)
 }
 
+pub fn enumerate_syllable_candidates_for_key_pair(
+    layout: LayoutId,
+    key1: &str,
+    key2: &str,
+) -> Vec<(String, char, char)> {
+    XiaoheTable::global().enumerate_syllable_candidates_for_key_pair(layout, key1, key2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +376,21 @@ mod tests {
 
         assert_eq!(encode_14key_seq(LayoutId::Standard14, "pdf"), Some(vec![4, 6, 6]));
         assert_eq!(encode_14key_seq(LayoutId::LowConflict14, "pdf"), Some(vec![4, 6, 7]));
+    }
+
+    #[test]
+    fn maps_v_to_umlaut_u_for_jqxy() {
+        let xv = enumerate_syllable_candidates_for_key_pair(LayoutId::Standard14, "x", "v");
+        assert_eq!(xv, vec![("xu".to_string(), 'x', 'v')]);
+        let jv = enumerate_syllable_candidates_for_key_pair(LayoutId::Standard14, "j", "v");
+        assert_eq!(jv, vec![("ju".to_string(), 'j', 'v')]);
+        let qv = enumerate_syllable_candidates_for_key_pair(LayoutId::Standard14, "q", "v");
+        assert_eq!(qv, vec![("qu".to_string(), 'q', 'v')]);
+        let yv = enumerate_syllable_candidates_for_key_pair(LayoutId::Standard14, "y", "v");
+        assert_eq!(yv, vec![("yu".to_string(), 'y', 'v')]);
+
+        // 14-key soft key ZX + CV must expose canonical "xu" with raw ('x', 'v')
+        let soft = enumerate_syllable_candidates_for_key_pair(LayoutId::Standard14, "ZX", "CV");
+        assert!(soft.iter().any(|(c, r1, r2)| c == "xu" && *r1 == 'x' && *r2 == 'v'));
     }
 }

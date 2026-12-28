@@ -203,6 +203,7 @@ interface EditorConnectionPort {
     fun finishComposingText(): Boolean
     fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean
     fun sendBackspaceKeyEvent(): Boolean
+    fun sendEnterKeyEvent(): Boolean = false
     fun sendMoveCursorKeyEvent(delta: Int, extendSelection: Boolean): Boolean
     fun sendVerticalCursorKeyEvent(down: Boolean, extendSelection: Boolean): Boolean = false
     fun sendBoundaryCursorKeyEvent(toEnd: Boolean, extendSelection: Boolean): Boolean = false
@@ -239,6 +240,12 @@ class AndroidInputConnectionPort(
     override fun sendBackspaceKeyEvent(): Boolean = withIc(false) { ic ->
         val down = ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
         val up = ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+        down && up
+    }
+
+    override fun sendEnterKeyEvent(): Boolean = withIc(false) { ic ->
+        val down = ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        val up = ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
         down && up
     }
 
@@ -294,6 +301,11 @@ class AndroidInputConnectionPort(
         withIc(false) { it.performEditorAction(editorAction) }
 }
 
+data class ClearedTextSnapshot(
+    val text: String,
+    val cursorOffset: Int,
+)
+
 data class PendingOptimisticCommit(
     val commitId: Long,
     val target: InputTarget,
@@ -338,6 +350,7 @@ class EditorGuard(
     private var hostConnection: EditorConnectionPort? = null
     private var hostSelection: Utf16Range? = null
     private var askBuffer: AskBufferPort? = null
+    private var selfComposingPending: Boolean = false
 
     private val pendingOptimisticCommits = ArrayDeque<PendingOptimisticCommit>()
 
@@ -354,6 +367,7 @@ class EditorGuard(
         hostPolicy = policy
         hostSelection = initialSelection ?: extractInitialSelection(editorInfo)
         hostEditVersion = 0L
+        selfComposingPending = false
         pendingOptimisticCommits.removeAll { it.target == InputTarget.HOST_EDITOR }
     }
 
@@ -373,6 +387,7 @@ class EditorGuard(
         hostConnection = null
         hostEditorInfo = null
         hostSelection = null
+        selfComposingPending = false
         pendingOptimisticCommits.removeAll { it.target == InputTarget.HOST_EDITOR }
     }
 
@@ -457,7 +472,12 @@ class EditorGuard(
 
         val hostQueue = pendingOptimisticCommits.filter { it.target == InputTarget.HOST_EDITOR && it.sessionId == hostSessionId }
         if (hostQueue.isEmpty()) {
+            if (selfComposingPending && candidatesStart >= 0 && candidatesEnd >= 0) {
+                selfComposingPending = false
+                return events
+            }
             if (oldSelStart != newSelStart || oldSelEnd != newSelEnd) {
+                selfComposingPending = false
                 hostEditVersion++
             }
             return events
@@ -560,6 +580,7 @@ class EditorGuard(
 
         val conn = hostConnection
             ?: return WriteOutcome(WriteResult.FAILED, null, RangeConfidence.UNKNOWN, now)
+        selfComposingPending = false
         val prevSel = hostSelection
         return try {
             val ok = conn.commitText(text, newCursorPosition)
@@ -598,6 +619,7 @@ class EditorGuard(
             ?: return WriteOutcome(WriteResult.FAILED, null, RangeConfidence.UNKNOWN, now)
         return try {
             if (conn.setComposingText(text, 1)) {
+                selfComposingPending = true
                 hostEditVersion++
                 WriteOutcome(WriteResult.COMMITTED, null, RangeConfidence.UNKNOWN, now)
             } else {
@@ -618,6 +640,7 @@ class EditorGuard(
         }
         val conn = hostConnection
             ?: return WriteOutcome(WriteResult.FAILED, null, RangeConfidence.UNKNOWN, now)
+        selfComposingPending = false
         return try {
             if (conn.finishComposingText()) {
                 WriteOutcome(WriteResult.COMMITTED, null, RangeConfidence.UNKNOWN, now)
@@ -872,6 +895,11 @@ class EditorGuard(
         return conn.performEditorAction(imeAction)
     }
 
+    fun sendEnterKeyEvent(target: InputTarget): Boolean {
+        if (target != InputTarget.HOST_EDITOR) return false
+        return hostConnection?.sendEnterKeyEvent() == true
+    }
+
     override fun commitCrossTargetToHost(expectedHostSessionId: Long, text: String): WriteOutcome {
         val now = clockMs()
         if (expectedHostSessionId != hostSessionId) {
@@ -928,16 +956,18 @@ class EditorGuard(
             buf.moveCursorByGraphemes(len, extendSelection = true)
             return true
         }
-        if (!hostPolicy.allowContextRead) return false
         val conn = hostConnection ?: return false
         onExternalOrManualEdit(target, "select_all")
         if (conn.performContextMenuAction(android.R.id.selectAll)) {
-            val scope = getDraftWithScope(target)
-            if (scope is ScopedRead.FullText) {
-                hostSelection = Utf16Range(0, scope.text.length)
+            if (hostPolicy.allowContextRead) {
+                val scope = getDraftWithScope(target)
+                if (scope is ScopedRead.FullText) {
+                    hostSelection = Utf16Range(0, scope.text.length)
+                }
             }
             return true
         }
+        if (!hostPolicy.allowContextRead) return false
         val scope = getDraftWithScope(target)
         if (scope is ScopedRead.FullText) {
             val ok = conn.setSelection(0, scope.text.length)
@@ -945,6 +975,20 @@ class EditorGuard(
             return ok
         }
         return false
+    }
+
+    fun performContextCopy(target: InputTarget): Boolean {
+        if (target == InputTarget.ASK_PANEL) return false
+        val conn = hostConnection ?: return false
+        onExternalOrManualEdit(target, "context_copy")
+        return conn.performContextMenuAction(android.R.id.copy)
+    }
+
+    fun performContextCut(target: InputTarget): Boolean {
+        if (target == InputTarget.ASK_PANEL) return false
+        val conn = hostConnection ?: return false
+        onExternalOrManualEdit(target, "context_cut")
+        return conn.performContextMenuAction(android.R.id.cut)
     }
 
     fun replaceFullText(target: InputTarget, text: String): WriteOutcome {
@@ -971,6 +1015,50 @@ class EditorGuard(
             setSelection(target, 0, 0)
         }
         return commitText(target, text, 1)
+    }
+
+    /**
+     * Clears all text in the active target and returns a [ClearedTextSnapshot] for undo when
+     * privacy policy permits reading text. Password/PIN, no-read, and incognito fields NEVER
+     * read or cache text and always return `null`.
+     */
+    fun clearAllTextWithSnapshot(target: InputTarget): ClearedTextSnapshot? {
+        if (target == InputTarget.ASK_PANEL) {
+            val buf = askBuffer ?: return null
+            val text = buf.currentText()
+            val cursor = buf.currentSelection().end.coerceIn(0, text.length)
+            buf.clear()
+            askEditVersion++
+            return if (text.isNotEmpty()) ClearedTextSnapshot(text, cursor) else null
+        }
+        val conn = hostConnection ?: return null
+        conn.finishComposingText()
+        // Hard privacy guard: NEVER read or cache text on password/PIN, no-read, or incognito boxes.
+        if (hostPolicy.isPasswordOrPin || !hostPolicy.allowContextRead || hostPolicy.isIncognito) {
+            conn.deleteSurroundingText(1000, 1000)
+            return null
+        }
+        val beforeRaw = conn.getTextBeforeCursor(100_000, 0)?.toString().orEmpty()
+        val selectedRaw = conn.getSelectedText(0)?.toString().orEmpty()
+        val afterRaw = conn.getTextAfterCursor(100_000, 0)?.toString().orEmpty()
+        val fullText = beforeRaw + selectedRaw + afterRaw
+        val cursorPos = beforeRaw.length + selectedRaw.length
+        onExternalOrManualEdit(target, "clear_all")
+        val cleared = if (conn.performContextMenuAction(android.R.id.selectAll)) {
+            conn.commitText("", 1)
+        } else {
+            false
+        }
+        if (!cleared) {
+            if (selectedRaw.isNotEmpty()) {
+                conn.commitText("", 1)
+            }
+            if (beforeRaw.isNotEmpty() || afterRaw.isNotEmpty()) {
+                conn.deleteSurroundingText(beforeRaw.length, afterRaw.length)
+            }
+        }
+        hostSelection = Utf16Range(0, 0)
+        return if (fullText.isNotEmpty()) ClearedTextSnapshot(fullText, cursorPos) else null
     }
 
     /**

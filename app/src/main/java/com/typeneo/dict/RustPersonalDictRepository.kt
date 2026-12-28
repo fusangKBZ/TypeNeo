@@ -234,6 +234,141 @@ class RustPersonalDictRepository(
         runCatching { rustCore.cancelDictImport(id) }
     }
 
+    /**
+     * Enables or disables a bundled opt-in domain dictionary pack.
+     * - First toggle ON compiles its `TNSHD1` shard into [shardsDir] and mounts it.
+     * - Subsequent toggles reuse the mounted shard via `rustCore.setShardEnabled()`.
+     */
+    fun setBuiltinPackEnabled(
+        context: android.content.Context,
+        pack: BuiltinDictPack,
+        enabled: Boolean,
+    ): DictImportExecutionResult {
+        val existing = runCatching { rustCore.listShards() }.getOrDefault(emptyList())
+            .firstOrNull { shard ->
+                BuiltinDictCatalog.packIdFromShard(shard.shardId) == pack.id ||
+                    BuiltinDictCatalog.packIdFromShard(shard.displayName) == pack.id
+            }
+        if (existing != null) {
+            return runCatching {
+                rustCore.setShardEnabled(existing.shardId, enabled)
+                DictImportExecutionResult.Success(
+                    fileName = pack.name,
+                    wordCount = existing.wordCount.toInt(),
+                    shardId = existing.shardId,
+                )
+            }.getOrElse { t ->
+                DictImportExecutionResult.Failed(pack.name, "切换词包失败：${t.message ?: t::class.java.simpleName}")
+            }
+        }
+        if (!enabled) {
+            return DictImportExecutionResult.Success(pack.name, 0, pack.shardFileName)
+        }
+        shardsDir.mkdirs()
+        val dstShard = File(shardsDir, pack.shardFileName)
+        val tmpTxt = File(context.cacheDir, "builtin_${pack.id}_${System.currentTimeMillis()}.txt")
+        val importId = "builtin_${pack.id}_${System.currentTimeMillis()}_${importSeq.getAndIncrement()}"
+        activeImportId.set(importId)
+        return try {
+            context.assets.open(pack.assetPath).use { input ->
+                tmpTxt.outputStream().use { out -> input.copyTo(out) }
+            }
+            val info = rustCore.importDict(
+                importId = importId,
+                srcPath = tmpTxt.absolutePath,
+                format = DictImportFormat.PLAIN_TXT,
+                dstShardPath = dstShard.absolutePath,
+                sourceFlags = LocalEcoConstants.SOURCE_EXT.toUInt(),
+                allowedFlows = (LocalEcoConstants.FLOW_LOCAL_DECODE or LocalEcoConstants.FLOW_OFFLINE_ASR_HOTWORD).toUInt(),
+                progressCb = null,
+            )
+            DictImportExecutionResult.Success(
+                fileName = pack.name,
+                wordCount = info.wordCount.toInt(),
+                shardId = info.shardId,
+            )
+        } catch (t: Throwable) {
+            DictImportExecutionResult.Failed(pack.name, "加载内置词包失败：${t.message ?: t::class.java.simpleName}")
+        } finally {
+            activeImportId.compareAndSet(importId, null)
+            runCatching { tmpTxt.delete() }
+        }
+    }
+
+    /**
+     * Atomically replaces the dedicated daily hot-words shard (`daily_hotwords.tnshd1`)
+     * from pre-encoded `<word>\t<xiaohe>\t<freq>` lines.
+     */
+    fun replaceDailyHotwordsShard(
+        context: android.content.Context,
+        lines: List<String>,
+        enabled: Boolean,
+    ): DictImportExecutionResult {
+        if (lines.isEmpty()) {
+            return DictImportExecutionResult.Failed(DailyHotwordsUpdater.SHARD_FILE_NAME, "热词列表为空")
+        }
+        shardsDir.mkdirs()
+        val dstShard = File(shardsDir, DailyHotwordsUpdater.SHARD_FILE_NAME)
+        val existing = runCatching { rustCore.listShards() }.getOrDefault(emptyList())
+            .filter { shard ->
+                DailyHotwordsUpdater.isDailyHotwordsShard(shard.shardId) ||
+                    DailyHotwordsUpdater.isDailyHotwordsShard(shard.displayName)
+            }
+        val tmpTxt = File(context.cacheDir, "daily_hotwords_${System.currentTimeMillis()}.txt")
+        val importId = "daily_hotwords_${System.currentTimeMillis()}_${importSeq.getAndIncrement()}"
+        activeImportId.set(importId)
+        return try {
+            tmpTxt.writeText(lines.joinToString("\n", postfix = "\n"), Charsets.UTF_8)
+            // Import atomically first so an import failure never destroys the previously mounted shard.
+            // Rust `import_dict_to_tnshd` uses temp+rename and `mount_shard` replaces matching shardId in place.
+            val info = rustCore.importDict(
+                importId = importId,
+                srcPath = tmpTxt.absolutePath,
+                format = DictImportFormat.PLAIN_TXT,
+                dstShardPath = dstShard.absolutePath,
+                sourceFlags = LocalEcoConstants.SOURCE_EXT.toUInt(),
+                allowedFlows = (LocalEcoConstants.FLOW_LOCAL_DECODE or LocalEcoConstants.FLOW_OFFLINE_ASR_HOTWORD).toUInt(),
+                progressCb = null,
+            )
+            if (!enabled) {
+                runCatching { rustCore.setShardEnabled(info.shardId, false) }
+            }
+            for (old in existing) {
+                if (old.shardId != info.shardId) {
+                    runCatching { rustCore.unmountShard(old.shardId, purgeFiles = true) }
+                }
+            }
+            DictImportExecutionResult.Success(
+                fileName = "每日热词热梗",
+                wordCount = info.wordCount.toInt(),
+                shardId = info.shardId,
+            )
+        } catch (t: Throwable) {
+            DictImportExecutionResult.Failed(
+                DailyHotwordsUpdater.SHARD_FILE_NAME,
+                "更新每日热词分片失败：${t.message ?: t::class.java.simpleName}",
+            )
+        } finally {
+            activeImportId.compareAndSet(importId, null)
+            runCatching { tmpTxt.delete() }
+        }
+    }
+
+    /**
+     * Toggles the mounted `daily_hotwords.tnshd1` shard without network access.
+     */
+    fun setDailyHotwordsShardEnabled(enabled: Boolean): Boolean {
+        val existing = runCatching { rustCore.listShards() }.getOrDefault(emptyList())
+            .firstOrNull { shard ->
+                DailyHotwordsUpdater.isDailyHotwordsShard(shard.shardId) ||
+                    DailyHotwordsUpdater.isDailyHotwordsShard(shard.displayName)
+            } ?: return false
+        return runCatching {
+            rustCore.setShardEnabled(existing.shardId, enabled)
+            true
+        }.getOrDefault(false)
+    }
+
     companion object {
         const val BIGRAM_DELIMITER: String = "\u2192"
 

@@ -10,6 +10,7 @@ import com.typeneo.contracts.worker.IAsrWorkerCallback
 import com.typeneo.contracts.worker.IOfflinePolishCallback
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.Collections
@@ -451,7 +452,22 @@ class AiWorkerEngine(
  */
 class AiWorkerService : Service() {
 
-    private val engine = AiWorkerEngine()
+    private lateinit var engine: AiWorkerEngine
+
+    override fun onCreate() {
+        super.onCreate()
+        val modelsDir = File(filesDir, "models")
+        val registry = ModelPackRegistry(modelsDir)
+        val spec = OfflineModelCatalog.senseVoiceAsrSpec()
+        val asrBackend = ManifestCheckedAsrBackend(registry, spec) { modelFile ->
+            SherpaSenseVoiceAsrBackend(
+                modelsDir = modelsDir,
+                modelFile = modelFile,
+                tokensFile = File(modelsDir, OfflineModelCatalog.SENSEVOICE_TOKENS_FILE),
+            )
+        }
+        engine = AiWorkerEngine(asrBackend = asrBackend)
+    }
 
     private val binder = object : IAiWorkerService.Stub() {
         override fun openAsrSession(
@@ -565,7 +581,9 @@ class AiWorkerService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
-        engine.shutdownNow()
+        if (::engine.isInitialized) {
+            engine.shutdownNow()
+        }
         super.onDestroy()
     }
 }

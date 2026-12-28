@@ -27,18 +27,18 @@
   "scoring_reference": {
     "log_base": "ln",
     "log10_to_ln_factor": 2.302585092994046,
-    "alpha_touch": 1.0,
+    "alpha_touch": 0.45,
     "beta_ngram": 1.0,
     "gamma_neural": 0.0,
-    "user_unigram_scale_a": 0.25,
-    "user_unigram_per_syl_cap_u_max": 0.7,
+    "user_unigram_scale_a": 1.6,
+    "user_unigram_per_syl_cap_u_max": 1.8,
     "user_long_word_bonus_ge3": 0.35,
     "user_long_word_bonus_requires_learned": true,
     "user_bigram_scale_b": 0.45,
     "user_bigram_sentence_cap_b_max": 2.5,
     "penalty_scale_c": 0.6,
     "penalty_cap_p_max": 3.0,
-    "ext_bonus_sentence_cap": 1.2,
+    "ext_bonus_sentence_cap": 2.0,
     "unseen_bonus_value": 0.0
   },
   "precision_contract": {
@@ -49,8 +49,8 @@
     "magic": "TNENW1",
     "format_version": 1,
     "file": "en_whitelist.tnenw1",
-    "sha256": "05795bd48039a54709ec03968b7a4689814f3827c637f0fc696221d383c28f73",
-    "entry_count": 4097,
+    "sha256": "9cba17d745fdada11f104589699e4e1dcd364ea8f51e8b5eb3826168dc9e8704",
+    "entry_count": 4492,
     "layout_indexes": [
       "Standard14",
       "LowConflict14"

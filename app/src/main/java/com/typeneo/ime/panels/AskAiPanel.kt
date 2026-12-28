@@ -796,7 +796,6 @@ class AskAiPanelView(
     private val sendIcon = AskDockIconDrawable(AskDockIconKind.SEND_UP, 0xFFFFFFFF.toInt(), density)
     private val dockBtn = ImageView(context)
     private val voiceBtn = ImageView(context)
-    private val newChatBtn: Button? = null
 
     init {
         val d = resources.displayMetrics.density
