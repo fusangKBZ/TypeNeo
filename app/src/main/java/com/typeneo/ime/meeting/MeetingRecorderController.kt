@@ -2,9 +2,12 @@ package com.typeneo.ime.meeting
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -35,8 +38,12 @@ import com.typeneo.contracts.ScopedRead
 import com.typeneo.ime.host.PermissionProxyActivity
 import com.typeneo.ime.voice.AdaptiveSpeechVad
 import com.typeneo.ime.voice.PcmAudioPreProcessor
+import com.typeneo.ime.voice.SpeechLift
 import com.typeneo.worker.ModelPackKind
 import com.typeneo.worker.ModelPackRegistry
+import com.typeneo.worker.SecondPassGuard
+import com.typeneo.worker.StreamingAsrProvider
+import com.typeneo.worker.StreamingAsrSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -104,6 +111,188 @@ sealed interface MeetingCaptureMode {
 }
 
 /**
+ * Tracks soft-pause quiet runs inside a continuous speech buffer and chooses the longest
+ * quiet midpoint (minimum [MIN_PAUSE_MS]) for graceful chunk splitting instead of slicing mid-word.
+ */
+internal class SoftPauseTracker(
+    private val sampleRateHz: Int = MeetingRecorderController.SAMPLE_RATE_HZ,
+    private val minPauseMs: Long = MIN_PAUSE_MS,
+) {
+    private data class PauseRun(var midByte: Int, var durationMs: Long)
+
+    private var inQuiet: Boolean = false
+    private var quietStartByte: Int = 0
+    private var quietDurationMs: Long = 0L
+    private var activeRun: PauseRun? = null
+    private val runs = ArrayList<PauseRun>()
+
+    fun onFrame(isQuiet: Boolean, frameStartByte: Int, frameLenBytes: Int, frameMs: Long) {
+        if (isQuiet) {
+            if (!inQuiet) {
+                inQuiet = true
+                quietStartByte = frameStartByte
+                quietDurationMs = 0L
+                activeRun = null
+            }
+            quietDurationMs += frameMs
+            if (quietDurationMs >= minPauseMs) {
+                val endByte = frameStartByte + frameLenBytes
+                val mid = ((quietStartByte + endByte) / 2) and 1.inv()
+                val cur = activeRun
+                if (cur == null) {
+                    val run = PauseRun(mid, quietDurationMs)
+                    activeRun = run
+                    runs.add(run)
+                } else {
+                    cur.midByte = mid
+                    cur.durationMs = quietDurationMs
+                }
+            }
+        } else {
+            inQuiet = false
+            quietDurationMs = 0L
+            activeRun = null
+        }
+    }
+
+    /**
+     * Returns the even-byte midpoint offset of the longest qualifying soft pause strictly inside
+     * `[minLeftBytes, totalBytes - 2]`, or `-1` if no qualifying soft pause falls in that window.
+     */
+    fun bestSplitByte(totalBytes: Int, minLeftBytes: Int): Int {
+        var bestMid = -1
+        var bestDur = -1L
+        val upper = totalBytes - 2
+        for (r in runs) {
+            if (r.durationMs >= minPauseMs && r.midByte >= minLeftBytes && r.midByte < upper && r.durationMs >= bestDur) {
+                bestDur = r.durationMs
+                bestMid = r.midByte
+            }
+        }
+        return if (bestMid >= 0) bestMid and 1.inv() else -1
+    }
+
+    fun reset() {
+        inQuiet = false
+        quietStartByte = 0
+        quietDurationMs = 0L
+        activeRun = null
+        runs.clear()
+    }
+
+    companion object {
+        const val MIN_PAUSE_MS: Long = 256L
+    }
+}
+
+/**
+ * Rolling non-VAD PCM16 buffer (up to [maxDurationMs]) that rescues quiet utterances
+ * missed by energy VAD whenever [SpeechLift.hasSpeechLift] detects >= 27 dB lift
+ * over the 10th-percentile floor.
+ */
+internal class QuietSpeechRescueBuffer(
+    private val sampleRateHz: Int = MeetingRecorderController.SAMPLE_RATE_HZ,
+    minDurationMs: Long = 1_500L,
+    maxDurationMs: Long = 2_500L,
+    private val liftThresholdDb: Float = SpeechLift.SPEECH_LIFT_DB,
+) {
+    private val minBytes: Int = (((sampleRateHz * 2L) * minDurationMs) / 1000L).toInt() and 1.inv()
+    private val maxBytes: Int = (((sampleRateHz * 2L) * maxDurationMs) / 1000L).toInt() and 1.inv()
+    private var buf = ByteArray(0)
+
+    val sizeBytes: Int
+        get() = buf.size
+
+    fun append(data: ByteArray, offset: Int = 0, length: Int = data.size - offset) {
+        val alignedLen = length.coerceAtLeast(0).coerceAtMost((data.size - offset).coerceAtLeast(0)) and 1.inv()
+        if (alignedLen <= 0 || maxBytes <= 0) return
+        if (alignedLen >= maxBytes) {
+            val start = offset + (alignedLen - maxBytes)
+            buf = data.copyOfRange(start, start + maxBytes)
+            return
+        }
+        val keepFromOld = (maxBytes - alignedLen).coerceAtMost(buf.size) and 1.inv()
+        val oldStart = buf.size - keepFromOld
+        val next = ByteArray(keepFromOld + alignedLen)
+        if (keepFromOld > 0) {
+            System.arraycopy(buf, oldStart, next, 0, keepFromOld)
+        }
+        System.arraycopy(data, offset, next, keepFromOld, alignedLen)
+        buf = next
+    }
+
+    fun maybeRescue(): ByteArray? {
+        if (buf.size < minBytes) return null
+        if (!SpeechLift.hasSpeechLift(buf, thresholdDb = liftThresholdDb)) return null
+        val peakWinRms = maxWindowRms(buf)
+        if (peakWinRms < MIN_AUDIBLE_PEAK_WINDOW_RMS) return null
+        // Before hitting maxBytes, wait until the trailing ~64ms drops back down so a soft
+        // utterance is rescued intact instead of being sliced after its first ~0.1s.
+        if (buf.size < maxBytes) {
+            val tailBytes = SpeechLift.FRAME_SAMPLES * 2 * 2 // 2 × 32ms = 64ms
+            val tailStart = (buf.size - tailBytes).coerceAtLeast(0) and 1.inv()
+            val tailRms = sliceRms(buf, tailStart, buf.size - tailStart)
+            if (tailRms > peakWinRms * TAIL_QUIET_RATIO) return null
+        }
+        val rescued = buf
+        buf = ByteArray(0)
+        return rescued
+    }
+
+    fun reset() {
+        buf = ByteArray(0)
+    }
+
+    private fun maxWindowRms(pcmBytes: ByteArray): Double {
+        val totalSamples = pcmBytes.size / 2
+        val frameCount = totalSamples / SpeechLift.FRAME_SAMPLES
+        if (frameCount <= 0) return 0.0
+        val frameMeanSq = DoubleArray(frameCount)
+        for (f in 0 until frameCount) {
+            val baseByte = f * SpeechLift.FRAME_SAMPLES * 2
+            var sumSq = 0.0
+            for (i in 0 until SpeechLift.FRAME_SAMPLES) {
+                val idx = baseByte + i * 2
+                val lo = pcmBytes[idx].toInt() and 0xFF
+                val hi = pcmBytes[idx + 1].toInt()
+                val s = ((hi shl 8) or lo).toShort().toInt() / 32768.0
+                sumSq += s * s
+            }
+            frameMeanSq[f] = sumSq / SpeechLift.FRAME_SAMPLES
+        }
+        val win = SpeechLift.WINDOW_FRAMES.coerceAtMost(frameCount)
+        var winSum = 0.0
+        for (i in 0 until win) winSum += frameMeanSq[i]
+        var maxMean = winSum / win
+        for (i in win until frameCount) {
+            winSum += frameMeanSq[i] - frameMeanSq[i - win]
+            val mean = winSum / win
+            if (mean > maxMean) maxMean = mean
+        }
+        return kotlin.math.sqrt(maxMean)
+    }
+
+    private fun sliceRms(pcmBytes: ByteArray, offset: Int, length: Int): Double {
+        val samples = length / 2
+        if (samples <= 0) return 0.0
+        var sumSq = 0.0
+        for (i in 0 until samples) {
+            val idx = offset + i * 2
+            val lo = pcmBytes[idx].toInt() and 0xFF
+            val hi = pcmBytes[idx + 1].toInt()
+            val s = ((hi shl 8) or lo).toShort().toInt() / 32768.0
+            sumSq += s * s
+        }
+        return kotlin.math.sqrt(sumSq / samples)
+    }
+
+    companion object {
+        private const val MIN_AUDIBLE_PEAK_WINDOW_RMS: Double = 0.0003
+        private const val TAIL_QUIET_RATIO: Double = 0.35
+    }
+}
+
+/**
  * Coordinates continuous live microphone capture, silence-based VAD chunking,
  * real-time local SenseVoice `:ai_worker` transcription, single-flight live partial preview,
  * parallel sequence-ordered cloud ASR (`transcribeWavWithSpeakers`), consistent cross-chunk
@@ -124,6 +313,10 @@ class MeetingRecorderController(
     private val speakerEmbeddingProvider: SpeakerEmbeddingProvider? = null,
     private val whisperModeProvider: () -> Boolean = { false },
     private val onToggleWhisperMode: ((Boolean) -> Unit)? = null,
+    private val knownVoicesStore: KnownVoicesStore? = null,
+    private val allowMeetingWhileScreenOffProvider: () -> Boolean = { false },
+    private val onExternalPauseOrStop: () -> Unit = {},
+    private val streamingAsrProvider: StreamingAsrProvider? = null,
 ) {
     private data class ChunkCommitPayload(
         val pcmBytes: ByteArray,
@@ -155,7 +348,17 @@ class MeetingRecorderController(
         embeddingProvider = speakerEmbeddingProvider,
     )
     private val committer = OrderedChunkCommitter<ChunkCommitPayload>()
+    private val stablePartial = StableText()
     private val clusterLock = Any()
+    private val screenOffReceiverRegistered = AtomicBoolean(false)
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_OFF) return
+            if (recordingFlag.get() && !pausedFlag.get() && !allowMeetingWhileScreenOffProvider()) {
+                pauseWithStatus("已息屏自动暂停录音", userInitiated = true)
+            }
+        }
+    }
 
     private val segmentIdGen = AtomicLong(1L)
     private val sessionGen = AtomicLong(1L)
@@ -394,16 +597,26 @@ class MeetingRecorderController(
         if (_state.value.segments.isEmpty()) {
             synchronized(clusterLock) {
                 clusterer.reset()
+                knownVoicesStore?.loadAllWithPrints()?.let { known ->
+                    if (known.isNotEmpty()) {
+                        clusterer.seedKnownVoices(known.map { it.name to it.embedding })
+                    }
+                }
                 committer.reset()
+                stablePartial.reset()
             }
             elapsedBeforePauseMs = 0L
         } else {
-            synchronized(clusterLock) { committer.reset() }
+            synchronized(clusterLock) {
+                committer.reset()
+                stablePartial.reset()
+            }
         }
         sessionStartMs = System.currentTimeMillis()
         recordingFlag.set(true)
         pausedFlag.set(false)
         activeCaptureMode = resolvedMode
+        registerScreenOffReceiver()
         MeetingForegroundService.start(appCtx)
         onRecordingStateChanged(true)
 
@@ -430,25 +643,48 @@ class MeetingRecorderController(
         launchCaptureForMode(resolvedMode, mySessionGen, myCaptureGen, prevThread)
     }
 
+    fun isActivelyListening(): Boolean = recordingFlag.get() && !pausedFlag.get()
+
     fun pause() {
+        pauseWithStatus("已暂停", userInitiated = true)
+    }
+
+    fun pauseForDictation() {
+        pauseWithStatus("键盘语音中 · 会议已暂挂", userInitiated = false)
+    }
+
+    fun resumeFromDictation() {
+        if (!recordingFlag.get() || !pausedFlag.get()) return
+        startOrResume()
+    }
+
+    private fun pauseWithStatus(statusText: String, userInitiated: Boolean) {
         if (!recordingFlag.get() || pausedFlag.get()) return
+        if (userInitiated) {
+            onExternalPauseOrStop()
+        }
         elapsedBeforePauseMs += (System.currentTimeMillis() - sessionStartMs)
         pausedFlag.set(true)
         utteranceGen.incrementAndGet()
+        synchronized(clusterLock) { stablePartial.reset() }
+        unregisterScreenOffReceiver()
         // Release AudioRecord / mic and system recognizer immediately while paused.
         pausedCaptureThread = stopActiveCaptureOnly()
-        updateState { it.copy(isPaused = true, audioLevel = 0f, livePartialText = "", statusText = "已暂停") }
+        updateState { it.copy(isPaused = true, audioLevel = 0f, livePartialText = "", statusText = statusText) }
         onRecordingStateChanged(false)
     }
 
     fun stop() {
         if (!recordingFlag.get()) return
+        onExternalPauseOrStop()
+        unregisterScreenOffReceiver()
         if (!pausedFlag.get()) {
             elapsedBeforePauseMs += (System.currentTimeMillis() - sessionStartMs)
         }
         recordingFlag.set(false)
         pausedFlag.set(false)
         utteranceGen.incrementAndGet()
+        synchronized(clusterLock) { stablePartial.reset() }
         mainHandler.removeCallbacks(timerRunnable)
         pausedCaptureThread = null
         stopActiveCaptureOnly()
@@ -472,8 +708,46 @@ class MeetingRecorderController(
     fun renameSpeaker(speakerId: String, newName: String) {
         val clean = newName.trim()
         if (clean.isEmpty()) return
+        val centroid = synchronized(clusterLock) {
+            clusterer.lockSpeakerName(speakerId)
+            clusterer.getEmbeddingCentroid(speakerId)
+        }
+        if (centroid != null) {
+            val store = knownVoicesStore
+            if (store != null) {
+                scope.launch(Dispatchers.IO) {
+                    store.save(clean, centroid)
+                }
+            }
+        }
         updateState { st ->
             st.copy(speakerNames = st.speakerNames + (speakerId to clean))
+        }
+    }
+
+    fun clearKnownVoices() {
+        knownVoicesStore?.clearAll()
+    }
+
+    private fun registerScreenOffReceiver() {
+        if (!screenOffReceiverRegistered.compareAndSet(false, true)) return
+        runCatching {
+            val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+            ContextCompat.registerReceiver(
+                appCtx,
+                screenOffReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.onFailure {
+            screenOffReceiverRegistered.set(false)
+        }
+    }
+
+    private fun unregisterScreenOffReceiver() {
+        if (!screenOffReceiverRegistered.compareAndSet(true, false)) return
+        runCatching {
+            appCtx.unregisterReceiver(screenOffReceiver)
         }
     }
 
@@ -539,13 +813,30 @@ class MeetingRecorderController(
         return result
     }
 
+    fun copySummaryToClipboard(): Boolean {
+        val summary = _state.value.summaryMarkdown?.trim().orEmpty()
+        if (summary.isEmpty()) return false
+        return runCatching {
+            val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return@runCatching false
+            cm.setPrimaryClip(ClipData.newPlainText("TypeNeo AI 会议纪要", summary))
+            true
+        }.getOrDefault(false)
+    }
+
     fun generateSummary() {
+        generateAiSummary()
+    }
+
+    fun generateAiSummary() {
         val st = _state.value
+        if (st.isSummarizing) return
         if (st.segments.isEmpty()) {
             mainHandler.post { Toast.makeText(appCtx, "暂无可总结的会议记录", Toast.LENGTH_SHORT).show() }
             return
         }
         if (byokGateway.getBinding(AiScene.THINK_REWRITE_ASK) == RouteBinding.Unconfigured) {
+            updateState { it.copy(errorMessage = "请先在设置中配置对话大模型（BYOK）") }
             mainHandler.post { Toast.makeText(appCtx, "请先在设置中配置对话大模型（BYOK）", Toast.LENGTH_SHORT).show() }
             return
         }
@@ -559,51 +850,44 @@ class MeetingRecorderController(
             "${st.displayNameFor(seg.speakerId)}: ${seg.text}"
         }
         updateState { it.copy(isSummarizing = true, summaryMarkdown = "", errorMessage = null) }
-        val buf = StringBuilder()
-        val rawPrompt = "请把以下会议记录总结为精炼的 Markdown 摘要，包含：核心议题、关键结论、待办事项（含负责人）。\n\n$transcript"
-        val sanitizer = PrivacySanitizer()
-        val sanitized = sanitizer.sanitize(rawPrompt, emptySet())
-        val txnId = System.nanoTime()
-        activeSummaryTxnId = txnId
-        val txn = AiActionTxn(
-            aiTxnId = txnId,
-            target = InputTarget.ASK_PANEL,
-            sessionId = 0L,
-            conversationId = 0L,
-            editVersion = 0L,
-            policyRev = 0L,
-            readScope = ScopedRead.Unreadable("meeting_summary"),
-            sanitizedRequest = sanitized,
-        )
-        scope.launch {
-            aiTextClient.streamAsk(
-                txn = txn,
-                historyPairs = emptyList(),
-                onDelta = { _, delta ->
-                    if (sessionGen.get() != mySessionGen || summaryGen.get() != mySumGen) return@streamAsk
-                    val snapshot = synchronized(buf) {
-                        buf.append(delta)
-                        buf.toString()
-                    }
-                    updateState { it.copy(summaryMarkdown = sanitizer.restore(snapshot, sanitized.redactions)) }
-                },
-                onComplete = { _, finalText ->
-                    if (sessionGen.get() != mySessionGen || summaryGen.get() != mySumGen) return@streamAsk
+        val generator = MeetingSummaryGenerator(aiTextClient)
+        scope.launch(Dispatchers.IO) {
+            when (
+                val res = generator.generate(
+                    rawTranscript = transcript,
+                    onPartialDelta = { partial ->
+                        if (sessionGen.get() != mySessionGen || summaryGen.get() != mySumGen) return@generate
+                        updateState { it.copy(summaryMarkdown = partial) }
+                    },
+                    onActiveTxnChanged = { id ->
+                        if (sessionGen.get() == mySessionGen && summaryGen.get() == mySumGen) {
+                            activeSummaryTxnId = id
+                        }
+                    },
+                )
+            ) {
+                is MeetingSummaryGenerator.SummaryResult.Success -> {
+                    if (sessionGen.get() != mySessionGen || summaryGen.get() != mySumGen) return@launch
                     activeSummaryTxnId = -1L
-                    val merged = synchronized(buf) { finalText.ifBlank { buf.toString() } }
                     updateState {
                         it.copy(
                             isSummarizing = false,
-                            summaryMarkdown = sanitizer.restore(merged, sanitized.redactions),
+                            summaryMarkdown = res.markdown,
+                            errorMessage = null,
                         )
                     }
-                },
-                onError = { _, _, message ->
-                    if (sessionGen.get() != mySessionGen || summaryGen.get() != mySumGen) return@streamAsk
+                }
+                is MeetingSummaryGenerator.SummaryResult.Error -> {
+                    if (sessionGen.get() != mySessionGen || summaryGen.get() != mySumGen) return@launch
                     activeSummaryTxnId = -1L
-                    updateState { it.copy(isSummarizing = false, errorMessage = "摘要失败：$message") }
-                },
-            )
+                    updateState {
+                        it.copy(
+                            isSummarizing = false,
+                            errorMessage = "AI 纪要失败：${res.message}",
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -883,6 +1167,14 @@ class MeetingRecorderController(
             var silenceMs = 0L
             var speechMs = 0L
             var lastPartialTriggerMs = 0L
+            val softPauseTracker = SoftPauseTracker(SAMPLE_RATE_HZ)
+            val quietRescueBuffer = QuietSpeechRescueBuffer(SAMPLE_RATE_HZ)
+            val streamingBridge = MeetingStreamingCaptionBridge(
+                provider = streamingAsrProvider,
+                stableText = stablePartial,
+                stableLock = clusterLock,
+                onPreviewUpdate = { preview -> updateState { it.copy(livePartialText = preview) } },
+            )
 
             try {
                 recorder.startRecording()
@@ -894,13 +1186,17 @@ class MeetingRecorderController(
                     val read = recorder.read(readBuf, 0, readBuf.size)
                     if (pausedFlag.get()) {
                         if (speaking) {
+                            streamingBridge.discard()
                             chunkOut.reset()
                             vad.reset()
+                            softPauseTracker.reset()
+                            synchronized(clusterLock) { stablePartial.reset() }
                             speaking = false
                             silenceMs = 0L
                             speechMs = 0L
                             lastPartialTriggerMs = 0L
                         }
+                        quietRescueBuffer.reset()
                         Thread.sleep(30L)
                         continue
                     }
@@ -918,6 +1214,7 @@ class MeetingRecorderController(
                     if (isVoice) {
                         if (!speaking) {
                             speaking = true
+                            quietRescueBuffer.reset()
                             val preRollBytes = vad.drainPreRoll()
                             val preRollMsActual = if (preRollBytes.isNotEmpty()) {
                                 (preRollBytes.size / 2) * 1000L / SAMPLE_RATE_HZ
@@ -930,23 +1227,48 @@ class MeetingRecorderController(
                                 chunkOut.write(preRollBytes)
                                 speechMs += preRollMsActual
                             }
+                            streamingBridge.onUtteranceStart(preRollBytes)
+                            softPauseTracker.reset()
                             lastPartialTriggerMs = 0L
                         }
+                        val frameStartByte = chunkOut.size()
                         chunkOut.write(readBuf, 0, read)
+                        softPauseTracker.onFrame(isQuiet = false, frameStartByte, read, frameMs)
                         speechMs += frameMs
                         silenceMs = 0L
                     } else if (speaking) {
+                        val frameStartByte = chunkOut.size()
                         chunkOut.write(readBuf, 0, read)
+                        softPauseTracker.onFrame(isQuiet = true, frameStartByte, read, frameMs)
                         silenceMs += frameMs
                         speechMs += frameMs
+                    } else {
+                        quietRescueBuffer.append(readBuf, 0, read)
+                        val rescued = quietRescueBuffer.maybeRescue()
+                        if (rescued != null && rescued.size >= MIN_UTTERANCE_BYTES) {
+                            val rescuedMs = (rescued.size / 2) * 1000L / SAMPLE_RATE_HZ
+                            val endOff = (elapsedBeforePauseMs + (System.currentTimeMillis() - sessionStartMs))
+                                .coerceAtLeast(0L)
+                            val startOff = (endOff - rescuedMs).coerceAtLeast(0L)
+                            val flushedUttGen = utteranceGen.incrementAndGet()
+                            dispatchFinalChunk(mode, rescued, startOff, endOff, mySessionGen, myCaptureGen, flushedUttGen)
+                        }
                     }
 
-                    // Single-flight rolling live partial preview via local SenseVoice
+                    // Plan A: true ~100 ms word-by-word streaming via Zipformer-14M INT8
+                    val streamingActive = speaking && streamingBridge.hasActiveSession
+                    if (streamingActive) {
+                        streamingBridge.onFrame(readBuf, 0, read)
+                    }
+
+                    // Plan B: single-flight 600 ms rolling preview via local SenseVoice when streaming pack is absent
                     val nowMs = System.currentTimeMillis()
-                    val canRunPartial = (mode is MeetingCaptureMode.OfflineSenseVoice) ||
-                        (mode is MeetingCaptureMode.CloudAsr &&
-                            isOfflineSenseVoiceReady() &&
-                            prefStore?.prefs?.value?.workerEnabled == true)
+                    val canRunPartial = !streamingActive && (
+                        (mode is MeetingCaptureMode.OfflineSenseVoice) ||
+                            (mode is MeetingCaptureMode.CloudAsr &&
+                                isOfflineSenseVoiceReady() &&
+                                prefStore?.prefs?.value?.workerEnabled == true)
+                        )
                     if (speaking &&
                         canRunPartial &&
                         speechMs >= PARTIAL_MIN_SPEECH_MS &&
@@ -956,8 +1278,10 @@ class MeetingRecorderController(
                         partialInFlight.compareAndSet(false, true)
                     ) {
                         lastPartialTriggerMs = nowMs
+                        val rawChunk = chunkOut.toByteArray()
+                        val partialRaw = capPartialPreviewPcm(rawChunk)
                         val partialPcm = PcmAudioPreProcessor.normalizePcm16Le(
-                            pcmBytes = chunkOut.toByteArray(),
+                            pcmBytes = partialRaw,
                             sampleRateHz = SAMPLE_RATE_HZ,
                             whisperMode = whisperModeProvider(),
                         )
@@ -986,7 +1310,10 @@ class MeetingRecorderController(
                                     partialRes.onSuccess { text ->
                                         val clean = text.trim()
                                         if (clean.isNotEmpty()) {
-                                            updateState { it.copy(livePartialText = clean) }
+                                            val stable = synchronized(clusterLock) {
+                                                stablePartial.update(clean).ifEmpty { clean }
+                                            }
+                                            updateState { it.copy(livePartialText = stable) }
                                         }
                                     }
                                 }
@@ -998,20 +1325,72 @@ class MeetingRecorderController(
 
                     val shouldFlush = speaking && (silenceMs >= VAD_SILENCE_FLUSH_MS || speechMs >= maxChunkMs)
                     if (shouldFlush) {
-                        val pcm = chunkOut.toByteArray()
+                        val allPcm = chunkOut.toByteArray()
                         val startOff = chunkStartOffsetMs
-                        val endOff = startOff + speechMs
-                        val flushedUttGen = utteranceGen.incrementAndGet()
-                        chunkOut.reset()
-                        vad.reset()
-                        speaking = false
-                        silenceMs = 0L
-                        speechMs = 0L
-                        lastPartialTriggerMs = 0L
-                        if (pcm.size >= MIN_UTTERANCE_BYTES) {
-                            dispatchFinalChunk(mode, pcm, startOff, endOff, mySessionGen, myCaptureGen, flushedUttGen)
+                        val hitMaxChunk = speechMs >= maxChunkMs && silenceMs < VAD_SILENCE_FLUSH_MS
+                        val splitByte = if (hitMaxChunk) {
+                            val tailWindowMin = (allPcm.size / 2).coerceAtLeast(MIN_UTTERANCE_BYTES)
+                            softPauseTracker.bestSplitByte(allPcm.size, tailWindowMin)
                         } else {
+                            -1
+                        }
+                        if (splitByte > 0) {
+                            val leftPcm = allPcm.copyOfRange(0, splitByte)
+                            val rightPcm = allPcm.copyOfRange(splitByte, allPcm.size)
+                            val leftMs = (leftPcm.size / 2) * 1000L / SAMPLE_RATE_HZ
+                            val rightMs = (rightPcm.size / 2) * 1000L / SAMPLE_RATE_HZ
+                            val splitOff = startOff + leftMs
+                            val flushedUttGen = utteranceGen.incrementAndGet()
+                            // Close combined streaming session without passing it to SecondPassGuard
+                            // for leftPcm alone: the session spanned leftPcm + rightPcm and would
+                            // falsely trigger truncation fallback and duplicate rightPcm text.
+                            streamingBridge.finishAndClose()
+                            chunkOut.reset()
+                            chunkOut.write(rightPcm)
+                            synchronized(clusterLock) { stablePartial.reset() }
                             updateState { it.copy(livePartialText = "") }
+                            streamingBridge.onUtteranceStart(rightPcm)
+                            softPauseTracker.reset()
+                            chunkStartOffsetMs = splitOff
+                            speechMs = rightMs
+                            silenceMs = silenceMs.coerceAtMost(rightMs)
+                            lastPartialTriggerMs = 0L
+                            dispatchFinalChunk(
+                                mode = mode,
+                                pcmBytes = leftPcm,
+                                startOffsetMs = startOff,
+                                endOffsetMs = splitOff,
+                                mySessionGen = mySessionGen,
+                                myCaptureGen = myCaptureGen,
+                                flushedUttGen = flushedUttGen,
+                                streamingPreviewText = "",
+                            )
+                        } else {
+                            val endOff = startOff + speechMs
+                            val flushedUttGen = utteranceGen.incrementAndGet()
+                            val streamPreview = streamingBridge.finishAndClose()
+                            chunkOut.reset()
+                            vad.reset()
+                            softPauseTracker.reset()
+                            synchronized(clusterLock) { stablePartial.reset() }
+                            speaking = false
+                            silenceMs = 0L
+                            speechMs = 0L
+                            lastPartialTriggerMs = 0L
+                            if (allPcm.size >= MIN_UTTERANCE_BYTES) {
+                                dispatchFinalChunk(
+                                    mode = mode,
+                                    pcmBytes = allPcm,
+                                    startOffsetMs = startOff,
+                                    endOffsetMs = endOff,
+                                    mySessionGen = mySessionGen,
+                                    myCaptureGen = myCaptureGen,
+                                    flushedUttGen = flushedUttGen,
+                                    streamingPreviewText = streamPreview,
+                                )
+                            } else {
+                                updateState { it.copy(livePartialText = "") }
+                            }
                         }
                     }
                 }
@@ -1025,7 +1404,17 @@ class MeetingRecorderController(
                     val startOff = chunkStartOffsetMs
                     val endOff = startOff + speechMs
                     val flushedUttGen = utteranceGen.incrementAndGet()
-                    dispatchFinalChunk(mode, pcm, startOff, endOff, mySessionGen, myCaptureGen, flushedUttGen)
+                    val streamPreview = streamingBridge.finishAndClose()
+                    dispatchFinalChunk(
+                        mode = mode,
+                        pcmBytes = pcm,
+                        startOffsetMs = startOff,
+                        endOffsetMs = endOff,
+                        mySessionGen = mySessionGen,
+                        myCaptureGen = myCaptureGen,
+                        flushedUttGen = flushedUttGen,
+                        streamingPreviewText = streamPreview,
+                    )
                 }
             } catch (_: InterruptedException) {
                 // Clean exit
@@ -1034,6 +1423,7 @@ class MeetingRecorderController(
                     updateState { it.copy(errorMessage = "录音异常：${e.message}") }
                 }
             } finally {
+                streamingBridge.discard()
                 if (activeAudioRecord === recorder) {
                     activeAudioRecord = null
                 }
@@ -1053,6 +1443,7 @@ class MeetingRecorderController(
         mySessionGen: Long,
         myCaptureGen: Long,
         flushedUttGen: Long,
+        streamingPreviewText: String = "",
     ) {
         if (sessionGen.get() != mySessionGen || captureGen.get() != myCaptureGen) return
         val normalizedPcm = PcmAudioPreProcessor.normalizePcm16Le(
@@ -1076,7 +1467,7 @@ class MeetingRecorderController(
                             return@execute
                         }
                         res.onSuccess { text ->
-                            val clean = text.trim()
+                            val clean = SecondPassGuard.chooseFinal(streamingPreviewText, text.trim())
                             val payload = if (clean.isNotEmpty()) {
                                 ChunkCommitPayload(
                                     pcmBytes = normalizedPcm,
@@ -1218,6 +1609,8 @@ class MeetingRecorderController(
                                 ByteArray(0)
                             }
                             val (speaker, _) = clusterer.assignSpeakerWithGender(if (subPcm.isNotEmpty()) subPcm else item.pcmBytes)
+                            val merges = clusterer.drainPendingMerges()
+                            if (merges.isNotEmpty()) applyClusterMerges(merges)
                             appendSegment(
                                 speakerId = speaker,
                                 startOffsetMs = item.startOffsetMs + seg.startMs,
@@ -1233,6 +1626,8 @@ class MeetingRecorderController(
                     if (text.isNotEmpty()) {
                         emittedAny = true
                         val (speaker, _) = clusterer.assignSpeakerWithGender(item.pcmBytes)
+                        val merges = clusterer.drainPendingMerges()
+                        if (merges.isNotEmpty()) applyClusterMerges(merges)
                         appendSegment(
                             speakerId = speaker,
                             startOffsetMs = item.startOffsetMs,
@@ -1272,7 +1667,10 @@ class MeetingRecorderController(
                         ) {
                             return
                         }
-                        updateState { it.copy(livePartialText = text) }
+                        val stable = synchronized(clusterLock) {
+                            stablePartial.update(text).ifEmpty { text.trim() }
+                        }
+                        updateState { it.copy(livePartialText = stable) }
                     }
 
                     override fun onFinal(text: String) {
@@ -1280,8 +1678,8 @@ class MeetingRecorderController(
                             runCatching { rec.destroy() }
                             return
                         }
+                        val clean = synchronized(clusterLock) { stablePartial.final(text) }
                         updateState { it.copy(livePartialText = "") }
-                        val clean = text.trim()
                         if (clean.isNotEmpty()) {
                             val nowOff = elapsedBeforePauseMs + (System.currentTimeMillis() - sessionStartMs)
                             appendSegment("发言人 A", segStart, nowOff, clean, clearPartial = true)
@@ -1312,6 +1710,43 @@ class MeetingRecorderController(
                         }
                     }
                 },
+            )
+        }
+    }
+
+    private fun applyClusterMerges(merges: Map<String, String>) {
+        if (merges.isEmpty()) return
+        fun resolve(label: String): String {
+            var cur = label
+            val seen = HashSet<String>()
+            while (merges.containsKey(cur) && seen.add(cur)) {
+                cur = merges.getValue(cur)
+            }
+            return cur
+        }
+        updateState { st ->
+            val remappedSegs = st.segments.map { seg ->
+                val target = resolve(seg.speakerId)
+                if (target != seg.speakerId) seg.copy(speakerId = target) else seg
+            }
+            val remappedNames = LinkedHashMap<String, String>()
+            for ((k, v) in st.speakerNames) {
+                val target = resolve(k)
+                if (target == k || !remappedNames.containsKey(target)) {
+                    remappedNames[target] = v
+                }
+            }
+            val remappedGenders = LinkedHashMap<String, SpeakerGender>()
+            for ((k, v) in st.speakerGenders) {
+                val target = resolve(k)
+                if (target == k || remappedGenders[target] == null || remappedGenders[target] == SpeakerGender.UNKNOWN) {
+                    remappedGenders[target] = v
+                }
+            }
+            st.copy(
+                segments = remappedSegs,
+                speakerNames = remappedNames,
+                speakerGenders = remappedGenders,
             )
         }
     }
@@ -1364,6 +1799,7 @@ class MeetingRecorderController(
 
     fun destroy() {
         stop()
+        unregisterScreenOffReceiver()
         synchronized(clusterLock) {
             clusterer.releaseResources()
         }
@@ -1379,14 +1815,96 @@ class MeetingRecorderController(
         private const val VAD_SILENCE_FLUSH_MS = 380L
         private const val VAD_MAX_CHUNK_MS_OFFLINE = 3_000L
         private const val VAD_MAX_CHUNK_MS_CLOUD = 3_200L
-        private const val PARTIAL_INTERVAL_OFFLINE_MS = 1_500L
-        private const val PARTIAL_INTERVAL_CLOUD_MS = 1_500L
-        private const val PARTIAL_MIN_SPEECH_MS = 900L
-        private const val OFFLINE_PARTIAL_MAX_SPEECH_MS = 2_400L
+        internal const val PARTIAL_INTERVAL_OFFLINE_MS = 600L
+        internal const val PARTIAL_INTERVAL_CLOUD_MS = 600L
+        internal const val PARTIAL_MIN_SPEECH_MS = 450L
+        internal const val OFFLINE_PARTIAL_MAX_SPEECH_MS = 15_000L
+        internal const val OFFLINE_PARTIAL_SNAPSHOT_MAX_BYTES = 12 * SAMPLE_RATE_HZ * 2
         private const val CLOUD_ASR_CALL_TIMEOUT_MS = 9_000L
         private const val COLD_DECODE_TIMEOUT_MS = 20_000L
         private const val WARM_DECODE_TIMEOUT_MS = 6_000L
         private const val MIN_UTTERANCE_BYTES = SAMPLE_RATE_HZ * 2 / 2 // 0.5s
+
+        internal fun capPartialPreviewPcm(
+            pcmBytes: ByteArray,
+            maxBytes: Int = OFFLINE_PARTIAL_SNAPSHOT_MAX_BYTES,
+        ): ByteArray {
+            if (pcmBytes.size <= maxBytes) return pcmBytes
+            val start = (pcmBytes.size - maxBytes) and 1.inv()
+            return pcmBytes.copyOfRange(start, pcmBytes.size)
+        }
+
+        internal class MeetingStreamingCaptionBridge(
+            private val provider: StreamingAsrProvider?,
+            private val stableText: StableText,
+            private val stableLock: Any = Any(),
+            private val onPreviewUpdate: (String) -> Unit,
+        ) {
+            private var session: StreamingAsrSession? = null
+            private var lastRaw: String = ""
+            private var lastEmitted: String = ""
+
+            val hasActiveSession: Boolean
+                get() = session != null
+
+            fun onUtteranceStart(preRollBytes: ByteArray = ByteArray(0)): Boolean {
+                discard()
+                val activeProvider = provider ?: return false
+                if (!activeProvider.isAvailable) return false
+                val created = runCatching { activeProvider.createSession() }.getOrNull() ?: return false
+                session = created
+                if (preRollBytes.isNotEmpty()) {
+                    onFrame(preRollBytes, 0, preRollBytes.size)
+                }
+                return true
+            }
+
+            fun onFrame(pcmBytes: ByteArray, offset: Int = 0, length: Int = pcmBytes.size - offset): String? {
+                val active = session ?: return null
+                if (length <= 0) return null
+                val raw = runCatching { active.acceptPcm16Le(pcmBytes, offset, length) }.getOrNull()?.trim().orEmpty()
+                if (raw.isEmpty()) return null
+                lastRaw = raw
+                // Always feed raw (including repeated readings) into StableText so its two-reading
+                // consensus can confirm and reveal newly spoken trailing characters immediately.
+                val stable = synchronized(stableLock) {
+                    stableText.update(raw).ifEmpty { raw }
+                }
+                if (stable.isNotEmpty() && stable != lastEmitted) {
+                    lastEmitted = stable
+                    onPreviewUpdate(stable)
+                    return stable
+                }
+                return null
+            }
+
+            fun finishAndClose(): String {
+                val active = session
+                session = null
+                val text = if (active != null) {
+                    try {
+                        runCatching { active.finish() }.getOrDefault("").trim().ifEmpty { lastRaw }
+                    } finally {
+                        runCatching { active.close() }
+                    }
+                } else {
+                    lastRaw
+                }
+                lastRaw = ""
+                lastEmitted = ""
+                return text
+            }
+
+            fun discard() {
+                val active = session
+                session = null
+                lastRaw = ""
+                lastEmitted = ""
+                if (active != null) {
+                    runCatching { active.close() }
+                }
+            }
+        }
 
         internal fun effectiveEngineBinding(byokGateway: ByokGateway): RouteBinding =
             when (val binding = byokGateway.getBinding(AiScene.ONLINE_ASR)) {

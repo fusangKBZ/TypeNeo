@@ -1242,4 +1242,353 @@ class AndroidAsrTransportTest {
         override fun onFinal(voiceTxnId: Long, captureId: Long, finalText: String, readyMonotonicMs: Long) = Unit
         override fun onIncompleteOrFailed(voiceTxnId: Long, captureId: Long, lastPartial: String?, reason: String) = Unit
     }
+
+    @Test
+    fun cloudSessionBlocksPureSilentFloorWithSpeechLiftGateButAllowsQuietLiftAndWhisperMode() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val baseUrl = server.url("/v1").toString().trimEnd('/')
+            val gateway = ByokGateway(vault = InMemoryCredentialVault()).apply {
+                saveProvider(
+                    ProviderConfig(
+                        id = "openai_test",
+                        name = "OpenAI Test",
+                        isBuiltinPreset = false,
+                        baseUrl = baseUrl,
+                        authorizedBaseUrl = baseUrl,
+                        credRef = null,
+                        chatModelId = "gpt-4o-mini",
+                        asrModelId = "whisper-1",
+                        presetModels = emptyList(),
+                    ),
+                    rawApiKeyUpdate = "sk-test",
+                )
+                authorizeEndpointChange("openai_test", baseUrl)
+                bindScene(AiScene.ONLINE_ASR, RouteBinding.Provider("openai_test"))
+            }
+
+            // 1. Pure near-silent floor (0.5s, amplitude = 10 -> rms ~ 0.0002 < 0.002, lift = 0 dB)
+            val silentFloor = ByteArray(16_000)
+            for (i in 0 until 8_000) {
+                val s = (if (i % 2 == 0) 6 else -6).toShort()
+                silentFloor[i * 2] = (s.toInt() and 0xFF).toByte()
+                silentFloor[i * 2 + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
+            }
+            var whisper = false
+            val transport = AndroidAsrSessionTransport(
+                gateway = gateway,
+                pipeStreamOpener = { ByteArrayInputStream(silentFloor) },
+                pipeCloser = {},
+                whisperModeProvider = { whisper },
+            )
+
+            val failLatch = CountDownLatch(1)
+            val failReason = AtomicReference<String>()
+            transport.openCloudSession(
+                providerId = "openai_test",
+                voiceTxnId = 901L,
+                captureId = 1L,
+                readPipeFd = allocateDummyPfd(),
+                hotwords = emptyList(),
+                listener = object : AsrStreamListener {
+                    override fun onPartial(voiceTxnId: Long, captureId: Long, text: String) = Unit
+                    override fun onFinal(voiceTxnId: Long, captureId: Long, finalText: String, readyMonotonicMs: Long) = Unit
+                    override fun onIncompleteOrFailed(voiceTxnId: Long, captureId: Long, lastPartial: String?, reason: String) {
+                        failReason.set(reason)
+                        failLatch.countDown()
+                    }
+                },
+            )
+            assertTrue(failLatch.await(3, TimeUnit.SECONDS))
+            assertEquals("EMPTY_AUDIO", failReason.get())
+            assertEquals("Silent floor must NOT hit cloud HTTP endpoint", 0, server.requestCount)
+
+            // 2. Quiet speech with rms < 0.002 BUT >= 27 dB speech lift (floor = 2, 0.3s burst = 80)
+            val quietLiftPcm = ByteArray(16_000)
+            for (i in 0 until 8_000) {
+                val amp = if (i in 2_000 until 6_800) 80 else 2
+                val s = (if (i % 2 == 0) amp else -amp).toShort()
+                quietLiftPcm[i * 2] = (s.toInt() and 0xFF).toByte()
+                quietLiftPcm[i * 2 + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
+            }
+            assertTrue(com.typeneo.ime.voice.PcmAudioPreProcessor.computeNormalizedRms(quietLiftPcm) < 0.0025f)
+            assertTrue(com.typeneo.ime.voice.SpeechLift.hasSpeechLift(quietLiftPcm))
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"text":"quiet lift ok"}"""))
+            val liftTransport = AndroidAsrSessionTransport(
+                gateway = gateway,
+                pipeStreamOpener = { ByteArrayInputStream(quietLiftPcm) },
+                pipeCloser = {},
+                whisperModeProvider = { false },
+            )
+            val liftLatch = CountDownLatch(1)
+            val liftText = AtomicReference<String>()
+            liftTransport.openCloudSession(
+                providerId = "openai_test",
+                voiceTxnId = 902L,
+                captureId = 2L,
+                readPipeFd = allocateDummyPfd(),
+                hotwords = emptyList(),
+                listener = object : AsrStreamListener {
+                    override fun onPartial(voiceTxnId: Long, captureId: Long, text: String) = Unit
+                    override fun onFinal(voiceTxnId: Long, captureId: Long, finalText: String, readyMonotonicMs: Long) {
+                        liftText.set(finalText)
+                        liftLatch.countDown()
+                    }
+                    override fun onIncompleteOrFailed(voiceTxnId: Long, captureId: Long, lastPartial: String?, reason: String) {
+                        liftLatch.countDown()
+                    }
+                },
+            )
+            assertTrue(liftLatch.await(3, TimeUnit.SECONDS))
+            assertEquals("quiet lift ok", liftText.get())
+            assertEquals(1, server.requestCount)
+
+            // 3. Whisper mode ALWAYS bypasses the silence gate
+            whisper = true
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"text":"whisper ok"}"""))
+            val whisperLatch = CountDownLatch(1)
+            val whisperText = AtomicReference<String>()
+            transport.openCloudSession(
+                providerId = "openai_test",
+                voiceTxnId = 903L,
+                captureId = 3L,
+                readPipeFd = allocateDummyPfd(),
+                hotwords = emptyList(),
+                listener = object : AsrStreamListener {
+                    override fun onPartial(voiceTxnId: Long, captureId: Long, text: String) = Unit
+                    override fun onFinal(voiceTxnId: Long, captureId: Long, finalText: String, readyMonotonicMs: Long) {
+                        whisperText.set(finalText)
+                        whisperLatch.countDown()
+                    }
+                    override fun onIncompleteOrFailed(voiceTxnId: Long, captureId: Long, lastPartial: String?, reason: String) {
+                        whisperLatch.countDown()
+                    }
+                },
+            )
+            assertTrue(whisperLatch.await(3, TimeUnit.SECONDS))
+            assertEquals("whisper ok", whisperText.get())
+            assertEquals(2, server.requestCount)
+
+            // 4. Digital zeros + ±1 LSB quantization blip (inaudible, rms < 0.0003 even if lift > 27 dB) -> blocked
+            whisper = false
+            val lsbBlipPcm = ByteArray(16_000)
+            for (i in 2_000 until 6_800) {
+                val s = (if (i % 2 == 0) 1 else -1).toShort()
+                lsbBlipPcm[i * 2] = (s.toInt() and 0xFF).toByte()
+                lsbBlipPcm[i * 2 + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
+            }
+            val lsbTransport = AndroidAsrSessionTransport(
+                gateway = gateway,
+                pipeStreamOpener = { ByteArrayInputStream(lsbBlipPcm) },
+                pipeCloser = {},
+                whisperModeProvider = { false },
+            )
+            val lsbLatch = CountDownLatch(1)
+            val lsbReason = AtomicReference<String>()
+            lsbTransport.openCloudSession(
+                providerId = "openai_test",
+                voiceTxnId = 904L,
+                captureId = 4L,
+                readPipeFd = allocateDummyPfd(),
+                hotwords = emptyList(),
+                listener = object : AsrStreamListener {
+                    override fun onPartial(voiceTxnId: Long, captureId: Long, text: String) = Unit
+                    override fun onFinal(voiceTxnId: Long, captureId: Long, finalText: String, readyMonotonicMs: Long) = Unit
+                    override fun onIncompleteOrFailed(voiceTxnId: Long, captureId: Long, lastPartial: String?, reason: String) {
+                        lsbReason.set(reason)
+                        lsbLatch.countDown()
+                    }
+                },
+            )
+            assertTrue(lsbLatch.await(3, TimeUnit.SECONDS))
+            assertEquals("EMPTY_AUDIO", lsbReason.get())
+            assertEquals("Inaudible ±1 LSB blip must NOT hit cloud HTTP endpoint", 2, server.requestCount)
+
+            transport.shutdown()
+            liftTransport.shutdown()
+            lsbTransport.shutdown()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun cloudSessionSidecarStreamingEmitsPartialsIncrementallyAndClosesBeforeFinal() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val closedBeforeUpload = AtomicBoolean(false)
+            val streamClosed = AtomicBoolean(false)
+            val partialTexts = mutableListOf<String>()
+            val finalRef = AtomicReference<String>()
+            val doneLatch = CountDownLatch(1)
+
+            val sidecar = object : com.typeneo.worker.StreamingAsrProvider {
+                override val isAvailable: Boolean = true
+                override fun createSession(): com.typeneo.worker.StreamingAsrSession =
+                    object : com.typeneo.worker.StreamingAsrSession {
+                        private var step = 0
+                        private val outputs = listOf("你好", "你好", "你好世界")
+                        override fun acceptPcm16Le(pcmBytes: ByteArray, offset: Int, length: Int): String {
+                            return outputs.getOrElse(step++) { outputs.last() }
+                        }
+
+                        override fun finish(): String = outputs.last()
+                        override fun reset() = Unit
+                        override fun close() {
+                            streamClosed.set(true)
+                        }
+                    }
+
+                override fun release() = Unit
+            }
+
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"text":"你好，世界！"}"""),
+            )
+
+            val gateway = ByokGateway(vault = InMemoryCredentialVault())
+            val baseUrl = server.url("/v1").toString().trimEnd('/')
+            gateway.saveProvider(
+                ProviderConfig(
+                    id = "cloud_sidecar",
+                    name = "CloudSidecar",
+                    isBuiltinPreset = false,
+                    baseUrl = baseUrl,
+                    authorizedBaseUrl = baseUrl,
+                    credRef = null,
+                    chatModelId = "chat-m",
+                    asrModelId = "whisper-1",
+                    presetModels = emptyList(),
+                ),
+                rawApiKeyUpdate = "sk-test",
+            )
+
+            // 3 chunks of 4096 bytes each (> 12 KB voiced PCM so silence gate lets it upload)
+            val pcm = ByteArray(12_288)
+            for (i in 0 until pcm.size / 2) {
+                val s = ((if (i % 16 < 8) 3000 else -3000)).toShort()
+                pcm[i * 2] = (s.toInt() and 0xFF).toByte()
+                pcm[i * 2 + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
+            }
+
+            val transport = AndroidAsrSessionTransport(
+                gateway = gateway,
+                pipeStreamOpener = { ByteArrayInputStream(pcm) },
+                pipeCloser = {},
+                streamingPreviewProvider = sidecar,
+            )
+
+            transport.openCloudSession(
+                providerId = "cloud_sidecar",
+                voiceTxnId = 701L,
+                captureId = 1L,
+                readPipeFd = allocateDummyPfd(),
+                hotwords = emptyList(),
+                listener = object : AsrStreamListener {
+                    override fun onPartial(voiceTxnId: Long, captureId: Long, text: String) {
+                        partialTexts.add(text)
+                    }
+
+                    override fun onFinal(voiceTxnId: Long, captureId: Long, finalText: String, readyMonotonicMs: Long) {
+                        closedBeforeUpload.set(streamClosed.get())
+                        finalRef.set(finalText)
+                        doneLatch.countDown()
+                    }
+
+                    override fun onIncompleteOrFailed(voiceTxnId: Long, captureId: Long, lastPartial: String?, reason: String) {
+                        doneLatch.countDown()
+                    }
+                },
+            )
+
+            assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(listOf("你好", "你好世界"), partialTexts)
+            assertTrue("Streaming sidecar session must be closed before final callback", closedBeforeUpload.get())
+            assertEquals("你好，世界！", finalRef.get())
+            transport.shutdown()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun cloudSessionSidecarStreamingDoesNotRetryCreateSessionAfterFailure() {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val createAttempts = AtomicInteger(0)
+            val failingSidecar = object : com.typeneo.worker.StreamingAsrProvider {
+                override val isAvailable: Boolean = true
+                override fun createSession(): com.typeneo.worker.StreamingAsrSession? {
+                    createAttempts.incrementAndGet()
+                    return null
+                }
+
+                override fun release() = Unit
+            }
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"text":"cloud ok"}"""),
+            )
+            val gateway = ByokGateway(vault = InMemoryCredentialVault())
+            val baseUrl = server.url("/v1").toString().trimEnd('/')
+            gateway.saveProvider(
+                ProviderConfig(
+                    id = "cloud_sidecar_fail",
+                    name = "CloudSidecarFail",
+                    isBuiltinPreset = false,
+                    baseUrl = baseUrl,
+                    authorizedBaseUrl = baseUrl,
+                    credRef = null,
+                    chatModelId = "chat-m",
+                    asrModelId = "whisper-1",
+                    presetModels = emptyList(),
+                ),
+                rawApiKeyUpdate = "sk-test",
+            )
+            val pcm = ByteArray(16_384)
+            for (i in 0 until pcm.size / 2) {
+                val s = ((if (i % 16 < 8) 3000 else -3000)).toShort()
+                pcm[i * 2] = (s.toInt() and 0xFF).toByte()
+                pcm[i * 2 + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
+            }
+            val doneLatch = CountDownLatch(1)
+            val finalRef = AtomicReference<String>()
+            val transport = AndroidAsrSessionTransport(
+                gateway = gateway,
+                pipeStreamOpener = { ByteArrayInputStream(pcm) },
+                pipeCloser = {},
+                streamingPreviewProvider = failingSidecar,
+            )
+            transport.openCloudSession(
+                providerId = "cloud_sidecar_fail",
+                voiceTxnId = 702L,
+                captureId = 1L,
+                readPipeFd = allocateDummyPfd(),
+                hotwords = emptyList(),
+                listener = object : AsrStreamListener {
+                    override fun onPartial(voiceTxnId: Long, captureId: Long, text: String) = Unit
+                    override fun onFinal(voiceTxnId: Long, captureId: Long, finalText: String, readyMonotonicMs: Long) {
+                        finalRef.set(finalText)
+                        doneLatch.countDown()
+                    }
+
+                    override fun onIncompleteOrFailed(voiceTxnId: Long, captureId: Long, lastPartial: String?, reason: String) {
+                        doneLatch.countDown()
+                    }
+                },
+            )
+            assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+            assertEquals("cloud ok", finalRef.get())
+            assertEquals("createSession must only be tried once per cloud session", 1, createAttempts.get())
+            transport.shutdown()
+        } finally {
+            server.shutdown()
+        }
+    }
 }

@@ -268,8 +268,8 @@ class SettingsAndAuditTest {
         server.start()
         try {
             val defaults = OverviewUiState.defaultOfflinePacks()
-            assertEquals(3, defaults.size)
-            assertEquals(listOf("asr", "speaker", "slm"), defaults.map { it.id })
+            assertEquals(4, defaults.size)
+            assertEquals(listOf("asr", "streaming_asr", "speaker", "slm"), defaults.map { it.id })
             for (pack in defaults) {
                 assertTrue("${pack.id} missing roleSummary", pack.roleSummary.isNotBlank())
                 assertTrue("${pack.id} missing pros", pack.pros.isNotBlank())
@@ -958,6 +958,145 @@ class SettingsAndAuditTest {
             assertTrue(ctrl.state.value.statusMessage.orEmpty().contains("已自动开启独立离线进程"))
         } finally {
             server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun overviewControllerListsAndMapsStreamingAsrPackAndTriggersReleaseOnRemove() {
+        val tempDir = Files.createTempDirectory("typeneo_streaming_pack_ctrl").toFile()
+        try {
+            val prefs = InMemoryPrefStore()
+            val gateway = ByokGateway(
+                vault = InMemoryCredentialVault(),
+                prefsProvider = { prefs.prefs.value },
+            )
+            val registry = ModelPackRegistry(tempDir)
+            var releaseCalled = 0
+            val ctrl = OverviewSettingsController(
+                prefStore = prefs,
+                byokGateway = gateway,
+                dictRepository = InMemoryPersonalDictRepository(),
+                modelPackRegistry = registry,
+                onStreamingAsrPackRemoved = { releaseCalled++ },
+            )
+
+            val pack = ctrl.state.value.offlinePacks.firstOrNull { it.id == "streaming_asr" }
+            assertNotNull("streaming_asr pack must be listed", pack)
+            assertEquals("实时逐字流式包（Zipformer-14M INT8 · 24 MB）", pack!!.name)
+            assertFalse(pack.downloaded)
+
+            val modelFile = File(tempDir, "streaming_zipformer_encoder.int8.onnx").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            registry.markPackReady(
+                spec = ModelPackSpec(
+                    packId = "zipformer_zh_14m_int8_2023_02_23",
+                    kind = ModelPackKind.OFFLINE_STREAMING_ASR,
+                    version = "2023-02-23",
+                    downloadUrl = "https://example.invalid/enc.onnx",
+                    fileName = modelFile.name,
+                    expectedSha256Hex = "0".repeat(64),
+                ),
+                targetFile = modelFile,
+                sha256Hex = "0".repeat(64),
+                sizeBytes = modelFile.length(),
+            )
+            ctrl.refresh()
+            assertTrue(ctrl.state.value.offlinePacks.first { it.id == "streaming_asr" }.downloaded)
+
+            ctrl.removeOfflinePack("streaming_asr")
+            assertFalse(ctrl.state.value.offlinePacks.first { it.id == "streaming_asr" }.downloaded)
+            assertEquals(1, releaseCalled)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun voiceSolutionPresetDetectionMissingAndApplyCoverAllFourModes() {
+        val tempDir = Files.createTempDirectory("typeneo_voice_solutions").toFile()
+        try {
+            val prefs = InMemoryPrefStore()
+            val gateway = ByokGateway(
+                vault = InMemoryCredentialVault(),
+                prefsProvider = { prefs.prefs.value },
+            )
+            gateway.saveProvider(
+                ProviderConfig(
+                    id = "cloud_asr_test",
+                    name = "TestCloudASR",
+                    isBuiltinPreset = false,
+                    baseUrl = "https://example.invalid/v1",
+                    authorizedBaseUrl = "https://example.invalid/v1",
+                    credRef = null,
+                    chatModelId = "chat-model",
+                    asrModelId = "asr-model",
+                    presetModels = emptyList(),
+                ),
+                rawApiKeyUpdate = "sk-test-key",
+            )
+            val registry = ModelPackRegistry(tempDir)
+            val ctrl = OverviewSettingsController(
+                prefStore = prefs,
+                byokGateway = gateway,
+                dictRepository = InMemoryPersonalDictRepository(),
+                modelPackRegistry = registry,
+            )
+
+            // 1. Default -> SYSTEM_BUILTIN
+            assertEquals(VoiceSolutionPreset.SYSTEM_BUILTIN, ctrl.state.value.activeVoiceSolution)
+            assertEquals(
+                listOf("streaming_asr", "speaker"),
+                OverviewSettingsController.requiredPackIdsFor(VoiceSolutionPreset.HYBRID_FLAGSHIP),
+            )
+            assertEquals(
+                listOf("streaming_asr", "asr", "speaker"),
+                OverviewSettingsController.requiredPackIdsFor(VoiceSolutionPreset.LOCAL_ALL_IN_ONE),
+            )
+            assertEquals(
+                listOf("streaming_asr", "speaker"),
+                OverviewSettingsController.missingPackIdsFor(VoiceSolutionPreset.HYBRID_FLAGSHIP, ctrl.state.value.offlinePacks),
+            )
+
+            // 2. Apply HYBRID_FLAGSHIP with no packs yet -> binds cloud ASR + enables worker;
+            //    without streaming pack yet, detected mode is CLOUD_LIGHTWEIGHT until pack downloaded.
+            ctrl.applyVoiceSolutionPreset(VoiceSolutionPreset.HYBRID_FLAGSHIP)
+            assertTrue(prefs.prefs.value.workerEnabled)
+            assertEquals(RouteBinding.Provider("cloud_asr_test"), gateway.getBinding(AiScene.ONLINE_ASR))
+            assertEquals(VoiceSolutionPreset.CLOUD_LIGHTWEIGHT, ctrl.state.value.activeVoiceSolution)
+
+            // Mark streaming_asr ready -> detected mode flips automatically to HYBRID_FLAGSHIP
+            val enc = File(tempDir, "streaming_zipformer_encoder.int8.onnx").apply { writeBytes(byteArrayOf(1, 2)) }
+            registry.markPackReady(
+                spec = ModelPackSpec(
+                    packId = "zipformer_zh_14m_int8_2023_02_23",
+                    kind = ModelPackKind.OFFLINE_STREAMING_ASR,
+                    version = "2023-02-23",
+                    downloadUrl = "https://example.invalid/enc.onnx",
+                    fileName = enc.name,
+                    expectedSha256Hex = "0".repeat(64),
+                ),
+                targetFile = enc,
+                sha256Hex = "0".repeat(64),
+                sizeBytes = enc.length(),
+            )
+            ctrl.refresh()
+            assertEquals(VoiceSolutionPreset.HYBRID_FLAGSHIP, ctrl.state.value.activeVoiceSolution)
+            assertEquals(
+                listOf("speaker"),
+                OverviewSettingsController.missingPackIdsFor(VoiceSolutionPreset.HYBRID_FLAGSHIP, ctrl.state.value.offlinePacks),
+            )
+
+            // 3. Apply LOCAL_ALL_IN_ONE -> binds OfflineOnly + workerEnabled
+            ctrl.applyVoiceSolutionPreset(VoiceSolutionPreset.LOCAL_ALL_IN_ONE)
+            assertTrue(prefs.prefs.value.workerEnabled)
+            assertEquals(RouteBinding.OfflineOnly, gateway.getBinding(AiScene.ONLINE_ASR))
+            assertEquals(VoiceSolutionPreset.LOCAL_ALL_IN_ONE, ctrl.state.value.activeVoiceSolution)
+
+            // 4. Apply SYSTEM_BUILTIN -> binds SystemAsr
+            ctrl.applyVoiceSolutionPreset(VoiceSolutionPreset.SYSTEM_BUILTIN)
+            assertEquals(RouteBinding.SystemNativeAsr, gateway.getBinding(AiScene.ONLINE_ASR))
+            assertEquals(VoiceSolutionPreset.SYSTEM_BUILTIN, ctrl.state.value.activeVoiceSolution)
+        } finally {
             tempDir.deleteRecursively()
         }
     }

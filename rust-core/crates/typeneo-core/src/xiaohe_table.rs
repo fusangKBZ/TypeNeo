@@ -35,6 +35,7 @@ struct ForbiddenErrata {
 
 pub struct XiaoheTable {
     canonical_codes: BTreeSet<String>,
+    canonical_by_initial: [Vec<String>; 26],
     code_to_display: HashMap<String, String>,
     full_to_code: HashMap<String, String>,
     ascii_aliases: HashMap<String, String>,
@@ -135,12 +136,21 @@ impl XiaoheTable {
             }
         }
 
+        let mut canonical_by_initial: [Vec<String>; 26] = std::array::from_fn(|_| Vec::new());
+        for code in &canonical_codes {
+            let b0 = code.as_bytes()[0];
+            if b0.is_ascii_lowercase() {
+                canonical_by_initial[(b0 - b'a') as usize].push(code.clone());
+            }
+        }
+
         let mut hasher = Sha256::new();
         hasher.update(json.as_bytes());
         let sha256: [u8; 32] = hasher.finalize().into();
 
         Ok(Self {
             canonical_codes,
+            canonical_by_initial,
             code_to_display: raw.code_to_display_pinyin,
             full_to_code: raw.full_pinyin_to_code,
             ascii_aliases: raw.ascii_pinyin_aliases,
@@ -158,6 +168,14 @@ impl XiaoheTable {
 
     pub fn canonical_codes(&self) -> &BTreeSet<String> {
         &self.canonical_codes
+    }
+
+    pub fn canonical_codes_for_initial(&self, initial: char) -> &[String] {
+        let lower = initial.to_ascii_lowercase();
+        if !lower.is_ascii_lowercase() {
+            return &[];
+        }
+        &self.canonical_by_initial[(lower as u8 - b'a') as usize]
     }
 
     pub fn sha256(&self) -> [u8; 32] {
@@ -247,6 +265,10 @@ pub fn display_pinyin(code: &str) -> Option<&'static str> {
 
 pub fn full_pinyin_to_code(pinyin: &str) -> Option<&'static str> {
     XiaoheTable::global().full_pinyin_to_code(pinyin)
+}
+
+pub fn canonical_codes_for_initial(initial: char) -> &'static [String] {
+    XiaoheTable::global().canonical_codes_for_initial(initial)
 }
 
 pub fn resolve_ascii_alias(alias: &str) -> Option<&'static str> {

@@ -2,8 +2,8 @@
 
 use crate::association::{
     blend_neural_association_score, extract_hanzi_context_tail, finalize_association_items,
-    recall_association_pool, richer_neural_context, select_neural_pool, AssociationIndex,
-    MAX_CONTEXT_TAIL_CHARS, MAX_NEURAL_POOL,
+    is_cjk_ideograph, recall_association_pool, richer_neural_context, select_neural_pool,
+    AssociationIndex, MAX_CONTEXT_TAIL_CHARS, MAX_NEURAL_POOL,
 };
 use crate::backup_crypto::{
     atomic_write_file, open_tnbak, restore_mode_label, seal_tnbak, staging_file_path, KdfParams,
@@ -23,7 +23,8 @@ use crate::neural_rerank::{run_rerank_job, RerankBackend, RerankRequest, RerankS
 use crate::overlay_trie::{CoreDict, OverlayShard, OverlayTrie};
 use crate::persistence::{
     load_shards_registry, load_touch_calib, load_user_dict, read_active_restore_pointer,
-    save_shards_registry, save_touch_calib, save_user_dict, CORE_SHARD_ID,
+    save_shards_registry, save_touch_calib, save_user_dict, touch_calib_path, user_dict_path,
+    CORE_SHARD_ID,
 };
 use crate::personal_stats::{PendingCompound, RollbackQueue};
 use crate::tngm_lm::TngmLm;
@@ -35,7 +36,7 @@ use crate::xiaohe_table::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use thiserror::Error;
@@ -685,13 +686,6 @@ impl CoreState {
         self.shards_dirty = false;
         Ok(())
     }
-
-    fn persist_all_if_dirty(&mut self) -> Result<(), ImeCoreError> {
-        let r1 = self.persist_personal_if_dirty();
-        let r2 = self.persist_touch_if_dirty();
-        let r3 = self.persist_shards_if_dirty();
-        r1.and(r2).and(r3)
-    }
 }
 
 pub struct ExportSnapshotHandle {
@@ -922,9 +916,227 @@ impl AsyncRerankDispatcher {
     }
 }
 
+const PERSIST_DEBOUNCE_MS: u64 = 1500;
+
+struct AsyncPersistQueue {
+    deadline: Option<std::time::Instant>,
+    flush_now: bool,
+    shutdown: bool,
+}
+
+struct AsyncPersistWorker {
+    core_state: Weak<Mutex<CoreState>>,
+    queue: Arc<(Mutex<AsyncPersistQueue>, Condvar)>,
+    /// Serializes snapshot-take + disk write across background worker and sync callers.
+    /// Lock ordering: ALWAYS acquire `io_lock` BEFORE `core_state` (never inside `core_state`).
+    io_lock: Arc<Mutex<()>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AsyncPersistWorker {
+    fn new(core_state: Weak<Mutex<CoreState>>) -> Self {
+        Self {
+            core_state,
+            queue: Arc::new((
+                Mutex::new(AsyncPersistQueue {
+                    deadline: None,
+                    flush_now: false,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            io_lock: Arc::new(Mutex::new(())),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn ensure_worker_started(&self) {
+        let mut guard = self.worker.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        let queue_arc = Arc::clone(&self.queue);
+        let weak_core = self.core_state.clone();
+        let io_lock = Arc::clone(&self.io_lock);
+        let handle = std::thread::Builder::new()
+            .name("typeneo-persist".into())
+            .spawn(move || {
+                let (lock, cvar) = &*queue_arc;
+                loop {
+                    let should_flush = {
+                        let mut q = lock.lock().unwrap();
+                        loop {
+                            if q.shutdown {
+                                return;
+                            }
+                            if q.flush_now {
+                                q.flush_now = false;
+                                q.deadline = None;
+                                break true;
+                            }
+                            if let Some(dl) = q.deadline {
+                                let now = std::time::Instant::now();
+                                if dl <= now {
+                                    q.deadline = None;
+                                    break true;
+                                }
+                                let wait_dur = dl.saturating_duration_since(now);
+                                let (next_q, _) = cvar.wait_timeout(q, wait_dur).unwrap();
+                                q = next_q;
+                            } else {
+                                q = cvar.wait(q).unwrap();
+                            }
+                        }
+                    };
+                    if should_flush {
+                        let Some(core_arc) = weak_core.upgrade() else {
+                            break;
+                        };
+                        let _ = Self::flush_dirty_with_io_lock(&core_arc, &io_lock);
+                    }
+                }
+            })
+            .ok();
+        *guard = handle;
+    }
+
+    fn flush_dirty_with_io_lock(
+        core_arc: &Arc<Mutex<CoreState>>,
+        io_lock: &Mutex<()>,
+    ) -> Result<(), ImeCoreError> {
+        let _io_guard = io_lock.lock().unwrap();
+        let (personal_snap, touch_snap, shards_snap) = {
+            let mut st = match core_arc.lock() {
+                Ok(g) => g,
+                Err(_) => return Err(ImeCoreError::IoError),
+            };
+            let p_snap = if st.personal_dirty {
+                st.personal_dirty = false;
+                user_dict_path(&st.data_dir).map(|path| {
+                    let json = st.learning.to_snapshot_json().map_err(|_| ImeCoreError::IoError);
+                    (path, json)
+                })
+            } else {
+                None
+            };
+            let t_snap = if st.touch_dirty {
+                st.touch_dirty = false;
+                touch_calib_path(&st.data_dir).map(|path| {
+                    let json = st
+                        .touch_model
+                        .to_calibration_json()
+                        .map_err(|_| ImeCoreError::IoError);
+                    (path, json)
+                })
+            } else {
+                None
+            };
+            let s_snap = if st.shards_dirty {
+                st.shards_dirty = false;
+                if st.data_dir.trim().is_empty() {
+                    None
+                } else {
+                    Some((st.data_dir.clone(), st.shards.clone()))
+                }
+            } else {
+                None
+            };
+            (p_snap, t_snap, s_snap)
+        };
+
+        // Perform all disk I/O and fsync strictly outside `core_state` lock.
+        let mut r1 = Ok(());
+        if let Some((path, json_res)) = personal_snap {
+            r1 = json_res.and_then(|json| atomic_write_file(&path, json.as_bytes()));
+            if r1.is_err() {
+                if let Ok(mut st) = core_arc.lock() {
+                    st.personal_dirty = true;
+                }
+            }
+        }
+        let mut r2 = Ok(());
+        if let Some((path, json_res)) = touch_snap {
+            r2 = json_res.and_then(|json| atomic_write_file(&path, json.as_bytes()));
+            if r2.is_err() {
+                if let Ok(mut st) = core_arc.lock() {
+                    st.touch_dirty = true;
+                }
+            }
+        }
+        let mut r3 = Ok(());
+        if let Some((data_dir, shards)) = shards_snap {
+            r3 = save_shards_registry(&data_dir, &shards);
+            if r3.is_err() {
+                if let Ok(mut st) = core_arc.lock() {
+                    st.shards_dirty = true;
+                }
+            }
+        }
+        r1.and(r2).and(r3)
+    }
+
+    /// Coalesces dirty persistence writes with ~1500 ms debounce without blocking caller.
+    fn schedule(&self) {
+        self.ensure_worker_started();
+        let (lock, cvar) = &*self.queue;
+        let mut notify = false;
+        {
+            let mut q = lock.lock().unwrap();
+            if q.shutdown {
+                return;
+            }
+            if q.deadline.is_none() && !q.flush_now {
+                q.deadline = Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_millis(PERSIST_DEBOUNCE_MS),
+                );
+                notify = true;
+            }
+        }
+        if notify {
+            cvar.notify_one();
+        }
+    }
+
+    /// Non-blocking prompt wake for `end_session` / `flush_matured_learning` / session drop.
+    fn wake_now(&self) {
+        self.ensure_worker_started();
+        let (lock, cvar) = &*self.queue;
+        {
+            let mut q = lock.lock().unwrap();
+            if q.shutdown {
+                return;
+            }
+            q.flush_now = true;
+            q.deadline = None;
+        }
+        cvar.notify_one();
+    }
+
+    fn flush_sync(&self, core_arc: &Arc<Mutex<CoreState>>) -> Result<(), ImeCoreError> {
+        Self::flush_dirty_with_io_lock(core_arc, &self.io_lock)
+    }
+
+    fn shutdown_and_flush(&self, core_arc: &Arc<Mutex<CoreState>>) {
+        let (lock, cvar) = &*self.queue;
+        {
+            let mut q = lock.lock().unwrap();
+            q.shutdown = true;
+            q.deadline = None;
+            q.flush_now = false;
+        }
+        cvar.notify_all();
+        if let Some(handle) = self.worker.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        let _ = Self::flush_dirty_with_io_lock(core_arc, &self.io_lock);
+    }
+}
+
 pub struct TypeNeoCore {
     state: Arc<Mutex<CoreState>>,
     async_rerank: Arc<AsyncRerankDispatcher>,
+    async_persist: Arc<AsyncPersistWorker>,
 }
 
 impl TypeNeoCore {
@@ -1172,9 +1384,11 @@ impl TypeNeoCore {
             shards_dirty: false,
         }));
         let async_rerank = Arc::new(AsyncRerankDispatcher::new(Arc::downgrade(&state)));
+        let async_persist = Arc::new(AsyncPersistWorker::new(Arc::downgrade(&state)));
         Ok(Self {
             state,
             async_rerank,
+            async_persist,
         })
     }
 
@@ -1196,6 +1410,7 @@ impl TypeNeoCore {
 
     /// Directly seeds a user bigram frequency for deterministic scoring tests.
     pub fn add_manual_user_bigram(&self, prev: String, curr: String, freq: u32) {
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         st.learning.seed_bigram(&prev, &curr, freq);
         st.personal_dirty = true;
@@ -1204,7 +1419,7 @@ impl TypeNeoCore {
 
     /// Rust-only helper to flush all dirty personal/touch/shard persistence files atomically.
     pub fn flush_persistence(&self) -> Result<(), ImeCoreError> {
-        self.state.lock().unwrap().persist_all_if_dirty()
+        self.async_persist.flush_sync(&self.state)
     }
 
     /// Overrides Argon2id parameters (primarily for fast unit tests; default is spec 65536/3/1).
@@ -1242,6 +1457,7 @@ impl TypeNeoCore {
 
     /// Applies exponential frequency decay to user unigrams and bigrams.
     pub fn apply_learning_decay(&self, now_ts_ms: u64, half_life_ms: u64) {
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         st.learning.apply_exponential_decay(now_ts_ms, half_life_ms);
         st.personal_dirty = true;
@@ -1258,14 +1474,26 @@ impl TypeNeoCore {
         Ok(Arc::new(EngineSession {
             core_state: Arc::clone(&self.state),
             async_rerank: Arc::clone(&self.async_rerank),
+            async_persist: Arc::clone(&self.async_persist),
             inner: Arc::new(Mutex::new(SessionInner::new(target, session_id, config))),
         }))
     }
 
     pub fn load_rerank_model(&self, rerank_manifest_path: String) -> Result<(), ImeCoreError> {
-        let mut st = self.state.lock().unwrap();
-        st.rerank_scheduler
-            .load_from_manifest_path(Path::new(&rerank_manifest_path))
+        let warm_lm = {
+            let mut st = self.state.lock().unwrap();
+            st.rerank_scheduler
+                .load_from_manifest_path(Path::new(&rerank_manifest_path))?;
+            st.rerank_scheduler.char_lm_backend().map(|(lm, _)| lm)
+        };
+        if let Some(lm) = warm_lm {
+            let _ = std::thread::Builder::new()
+                .name("typeneo-rerank-warm".into())
+                .spawn(move || {
+                    let _ = crate::neural_rerank::warm_up_char_lm(&lm);
+                });
+        }
+        Ok(())
     }
 
     pub fn unload_rerank_model(&self) {
@@ -1322,6 +1550,7 @@ impl TypeNeoCore {
             word_count,
             enabled: true,
         };
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         if let Some(shard) = loaded_shard {
             st.overlay.mount_shard(shard);
@@ -1333,6 +1562,7 @@ impl TypeNeoCore {
     }
 
     pub fn set_shard_enabled(&self, shard_id: String, enabled: bool) -> Result<(), ImeCoreError> {
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         let shard = st
             .shards
@@ -1350,6 +1580,7 @@ impl TypeNeoCore {
         shard_id: String,
         purge_files: bool,
     ) -> Result<(), ImeCoreError> {
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         if st.shards.remove(&shard_id).is_none() {
             return Err(ImeCoreError::ShardLoadFailed);
@@ -1446,6 +1677,7 @@ impl TypeNeoCore {
     }
 
     pub fn add_manual_user_word(&self, word: String, code: Option<String>) -> bool {
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         let added = st.learning.add_manual_word(word, code);
         if added {
@@ -1456,6 +1688,7 @@ impl TypeNeoCore {
     }
 
     pub fn delete_user_unigram(&self, word: String) {
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         st.learning.delete_unigram(&word);
         st.personal_dirty = true;
@@ -1463,6 +1696,7 @@ impl TypeNeoCore {
     }
 
     pub fn delete_user_bigram(&self, bigram_key: String) {
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         st.learning.delete_bigram(&bigram_key);
         st.personal_dirty = true;
@@ -1470,6 +1704,7 @@ impl TypeNeoCore {
     }
 
     pub fn delete_staging_word(&self, word: String) {
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         st.learning.delete_staging(&word);
         st.personal_dirty = true;
@@ -1477,6 +1712,7 @@ impl TypeNeoCore {
     }
 
     pub fn clear_staging_pool(&self) {
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         st.learning.clear_staging();
         st.personal_dirty = true;
@@ -1484,6 +1720,7 @@ impl TypeNeoCore {
     }
 
     pub fn reset_all_learning(&self) {
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         st.learning.clear_all();
         st.touch_model.clear_calibration();
@@ -1619,6 +1856,7 @@ impl TypeNeoCore {
         restore_id: String,
         rust_gen: u64,
     ) -> Result<(), ImeCoreError> {
+        let _io_guard = self.async_persist.io_lock.lock().unwrap();
         let mut st = self.state.lock().unwrap();
         // Case A: in-memory staged restore (preserve wrong-gen rejection)
         let stage_path = if let Some((staged_gen, path)) = st.staged_restores.remove(&restore_id) {
@@ -1700,9 +1938,7 @@ impl TypeNeoCore {
 impl Drop for TypeNeoCore {
     fn drop(&mut self) {
         self.async_rerank.shutdown();
-        if let Ok(mut st) = self.state.lock() {
-            let _ = st.persist_all_if_dirty();
-        }
+        self.async_persist.shutdown_and_flush(&self.state);
     }
 }
 
@@ -1761,9 +1997,159 @@ fn synthesize_compound_masks(pieces: &[ChainPiece]) -> (u32, u32) {
     (sf, af)
 }
 
+const TOPIC_CACHE_CAPACITY: usize = 16;
+const TOPIC_BONUS_COMMITTED_FRESH: f64 = 1.10;
+const TOPIC_BONUS_COMMITTED_MID: f64 = 0.85;
+const TOPIC_BONUS_COMMITTED_OLD: f64 = 0.60;
+const TOPIC_BONUS_CONTEXT_SEED: f64 = 0.80;
+
+fn is_topic_stopword(w: &str) -> bool {
+    let char_count = w.chars().count();
+    if !(2..=6).contains(&char_count) || !w.chars().all(is_cjk_ideograph) {
+        return true;
+    }
+    matches!(
+        w,
+        "我们" | "你们" | "他们" | "她们" | "它们"
+            | "这个" | "那个" | "这些" | "那些"
+            | "一个" | "一些" | "一下"
+            | "可以" | "没有" | "不是" | "就是"
+            | "已经" | "因为" | "所以" | "如果" | "但是"
+            | "还是" | "或者" | "而且"
+            | "什么" | "怎么" | "为什么"
+            | "今天" | "明天" | "昨天" | "现在" | "时候"
+            | "自己" | "大家" | "知道" | "觉得"
+            | "应该" | "需要" | "可能" | "非常" | "比较"
+            | "真的" | "这样" | "那样" | "这里" | "那里"
+            | "然后" | "其实" | "不过" | "虽然"
+    )
+}
+
+#[derive(Debug, Default)]
+struct SessionTopicCache {
+    /// `(word, from_commit)` with most recent entry at front.
+    entries: VecDeque<(String, bool)>,
+    /// Words explicitly backspaced/rolled back in this session.
+    suppressed: HashSet<String>,
+    last_seeded_context: String,
+}
+
+impl SessionTopicCache {
+    fn record_committed(&mut self, word: &str) {
+        if is_topic_stopword(word) {
+            return;
+        }
+        self.suppressed.remove(word);
+        self.entries.retain(|(w, _)| w != word);
+        self.entries.push_front((word.to_string(), true));
+        while self.entries.len() > TOPIC_CACHE_CAPACITY {
+            self.entries.pop_back();
+        }
+    }
+
+    fn seed_from_context(&mut self, ctx: &str, overlay: &OverlayTrie) -> bool {
+        if ctx == self.last_seeded_context {
+            return false;
+        }
+        self.last_seeded_context = ctx.to_string();
+        let trimmed = ctx.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let chars: Vec<char> = trimmed.chars().collect();
+        let start = chars.len().saturating_sub(48);
+        let tail = &chars[start..];
+
+        // Scan pure-Hanzi runs allowing overlapping positions (advancing by 1) so an incidental
+        // overlapping core word never swallows a real topic word; keep the rightmost matches first.
+        let mut found: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < tail.len() {
+            if !is_cjk_ideograph(tail[i]) {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < tail.len() && is_cjk_ideograph(tail[i]) {
+                i += 1;
+            }
+            let run = &tail[run_start..i];
+            for pos in 0..run.len() {
+                for len in [4usize, 3usize, 2usize] {
+                    if pos + len > run.len() {
+                        continue;
+                    }
+                    let word: String = run[pos..pos + len].iter().collect();
+                    if overlay.core().word_id_for_text(&word).is_some()
+                        && !is_topic_stopword(&word)
+                        && !self.suppressed.contains(&word)
+                    {
+                        found.push(word);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut added = false;
+        for word in found.into_iter().rev() {
+            if self.entries.iter().any(|(w, _)| w == &word) {
+                continue;
+            }
+            self.entries.push_back((word, false));
+            added = true;
+            if self.entries.len() >= TOPIC_CACHE_CAPACITY {
+                break;
+            }
+        }
+        while self.entries.len() > TOPIC_CACHE_CAPACITY {
+            self.entries.pop_back();
+        }
+        added
+    }
+
+    fn evict_and_suppress(&mut self, word: &str) {
+        if word.chars().count() < 2 {
+            return;
+        }
+        self.entries.retain(|(w, _)| w != word);
+        self.suppressed.insert(word.to_string());
+    }
+
+    fn bonus_ln(&self, word: &str, base_user_freq: f64) -> f64 {
+        if base_user_freq >= 2.0 || self.suppressed.contains(word) {
+            return 0.0;
+        }
+        let Some((idx, (_, from_commit))) = self
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, (w, _))| w == word)
+        else {
+            return 0.0;
+        };
+        let raw = if *from_commit {
+            if idx < 6 {
+                TOPIC_BONUS_COMMITTED_FRESH
+            } else if idx < 12 {
+                TOPIC_BONUS_COMMITTED_MID
+            } else {
+                TOPIC_BONUS_COMMITTED_OLD
+            }
+        } else {
+            TOPIC_BONUS_CONTEXT_SEED
+        };
+        if base_user_freq > 0.0 {
+            raw * 0.5
+        } else {
+            raw
+        }
+    }
+}
+
 struct SessionPersonalLookup<'a> {
     base: &'a UserDict,
     volatile: &'a [(String, String, u32, u32)], // (text, code, source_flags, allowed_flows)
+    topic: Option<&'a SessionTopicCache>,
 }
 
 impl<'a> PersonalLookup for SessionPersonalLookup<'a> {
@@ -1801,6 +2187,13 @@ impl<'a> PersonalLookup for SessionPersonalLookup<'a> {
         self.base.has_user_prefix(prefix)
             || self.volatile.iter().any(|(_, c, _, _)| c.starts_with(prefix))
     }
+
+    fn topic_bonus_ln(&self, word: &str) -> f64 {
+        match self.topic {
+            Some(cache) => cache.bonus_ln(word, self.unigram_freq(word)),
+            None => 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1830,6 +2223,10 @@ struct SessionInner {
     rollback: RollbackQueue,
     active_partial_chain: Vec<ChainPiece>,
     recent_single_char_burst: Vec<ChainPiece>,
+    last_even_decode_keys_len: usize,
+    last_even_decode_batch: Option<CandidateBatch>,
+    last_even_decode_breakdowns: Option<HashMap<u64, ScoreBreakdown>>,
+    topic_cache: SessionTopicCache,
 }
 
 impl SessionInner {
@@ -1854,7 +2251,17 @@ impl SessionInner {
             rollback: RollbackQueue::new(),
             active_partial_chain: Vec::new(),
             recent_single_char_burst: Vec::new(),
+            last_even_decode_keys_len: 0,
+            last_even_decode_batch: None,
+            last_even_decode_breakdowns: None,
+            topic_cache: SessionTopicCache::default(),
         }
+    }
+
+    fn invalidate_even_decode_cache(&mut self) {
+        self.last_even_decode_keys_len = 0;
+        self.last_even_decode_batch = None;
+        self.last_even_decode_breakdowns = None;
     }
 
     fn touch_scene(&self) -> TouchSceneKey {
@@ -1874,10 +2281,10 @@ impl SessionInner {
 
     fn sync_prev_word(&mut self, prev_word: Option<String>) {
         if let Some(pw) = prev_word {
-            if pw.is_empty() {
-                self.prev_word = None;
-            } else {
-                self.prev_word = Some(pw);
+            let next = if pw.is_empty() { None } else { Some(pw) };
+            if self.prev_word != next {
+                self.prev_word = next;
+                self.invalidate_even_decode_cache();
             }
         }
     }
@@ -1894,11 +2301,107 @@ impl SessionInner {
         self.input_rev += 1;
         let batch_id = self.next_batch_id;
         self.next_batch_id += 1;
-        let fuzzy_cfg = st.fuzzy_cache.current();
-        let volatile_compounds = if self.config.allow_personal_rank
-            && self.config.allow_learn
-            && (self.config.readable_source_mask & SOURCE_USER) != 0
+
+        // Odd-tail fast path: appending 1 unpaired key (>= 3 keys total) cannot change the
+        // completed Chinese syllable lattice (keys[0..len-1]). Reuse the cached even batch
+        // and only refresh the lightweight TNENW1 English whitelist branch (< 0.1 ms!).
+        if self.keys.len() >= 3
+            && self.keys.len() % 2 == 1
+            && self.last_even_decode_keys_len == self.keys.len() - 1
+            && crate::decoder::detect_repeated_h_keys(self.config.layout_id, &self.keys).is_none()
         {
+            if let (Some(prev_batch), Some(prev_breakdowns)) = (
+                self.last_even_decode_batch.as_ref(),
+                self.last_even_decode_breakdowns.as_ref(),
+            ) {
+                let mut items: Vec<CandidateItem> = prev_batch
+                    .items
+                    .iter()
+                    .filter(|c| !c.is_en_whitelist)
+                    .cloned()
+                    .collect();
+                let mut next_cand_id = items
+                    .iter()
+                    .map(|c| c.candidate_id)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                crate::decoder::apply_en_whitelist_items(
+                    &self.config,
+                    &self.keys,
+                    &st.overlay,
+                    &mut items,
+                    &mut next_cand_id,
+                );
+                let mut breakdowns = prev_breakdowns.clone();
+                let mut active_display_path = prev_batch.active_display_path.clone();
+                let mut default_candidate_id = prev_batch.default_candidate_id;
+                let allow_topic = self.config.allow_personal_rank
+                    && self.config.allow_learn
+                    && (self.config.readable_source_mask & SOURCE_USER) != 0;
+                let volatile_compounds = if allow_topic {
+                    self.rollback.active_direct_compounds()
+                } else {
+                    Vec::new()
+                };
+                let personal_view = SessionPersonalLookup {
+                    base: &st.learning,
+                    volatile: &volatile_compounds,
+                    topic: if allow_topic { Some(&self.topic_cache) } else { None },
+                };
+                let num_slots = self.keys.len() / 2;
+                let max_cap = if !self.locked_syllables.is_empty() {
+                    crate::decoder::MAX_LOCKED_CANDIDATES
+                } else if num_slots == 2 {
+                    crate::decoder::MAX_TWO_SYLLABLE_CANDIDATES
+                } else {
+                    crate::decoder::MAX_CANDIDATES
+                };
+                crate::decoder::apply_odd_tail_initial_lookahead(
+                    &self.keys,
+                    &self.config,
+                    &self.locked_syllables,
+                    &self.pinned_chars,
+                    self.prev_word.as_deref(),
+                    &st.overlay,
+                    &st.lm,
+                    &st.touch_model,
+                    &personal_view,
+                    &st.scoring_weights,
+                    &mut items,
+                    &mut breakdowns,
+                    &mut next_cand_id,
+                    &mut active_display_path,
+                    &mut default_candidate_id,
+                    max_cap,
+                );
+                let batch = CandidateBatch {
+                    target: self.target,
+                    session_id: self.session_id,
+                    input_rev: self.input_rev,
+                    batch_id,
+                    is_reranked: false,
+                    default_candidate_id,
+                    items,
+                    active_display_path,
+                    has_odd_tail_key: true,
+                    odd_tail_display: self.keys.last().map(|k| self.key_label(k)),
+                };
+                self.recent_breakdowns.insert(batch_id, breakdowns);
+                self.recent_batches.push(batch.clone());
+                while self.recent_batches.len() > 2 {
+                    let evicted = self.recent_batches.remove(0);
+                    self.recent_breakdowns.remove(&evicted.batch_id);
+                }
+                return batch;
+            }
+        }
+
+        let fuzzy_cfg = st.fuzzy_cache.current();
+        let allow_topic = self.config.allow_personal_rank
+            && self.config.allow_learn
+            && (self.config.readable_source_mask & SOURCE_USER) != 0;
+        let volatile_compounds = if allow_topic {
             self.rollback.active_direct_compounds()
         } else {
             Vec::new()
@@ -1906,6 +2409,7 @@ impl SessionInner {
         let personal_view = SessionPersonalLookup {
             base: &st.learning,
             volatile: &volatile_compounds,
+            topic: if allow_topic { Some(&self.topic_cache) } else { None },
         };
 
         let out = decode_beam_with_fuzzy(
@@ -1935,6 +2439,14 @@ impl SessionInner {
             odd_tail_display: out.odd_tail_display,
         };
 
+        if self.keys.len() >= 2 && self.keys.len() % 2 == 0 {
+            self.last_even_decode_keys_len = self.keys.len();
+            self.last_even_decode_batch = Some(batch.clone());
+            self.last_even_decode_breakdowns = Some(out.breakdowns.clone());
+        } else {
+            self.invalidate_even_decode_cache();
+        }
+
         self.recent_breakdowns.insert(batch_id, out.breakdowns);
         self.recent_batches.push(batch.clone());
         while self.recent_batches.len() > 2 {
@@ -1945,6 +2457,7 @@ impl SessionInner {
     }
 
     fn shift_constraints_after_consume(&mut self, consumed_keys: usize) {
+        self.invalidate_even_decode_cache();
         self.keys.drain(0..consumed_keys.min(self.keys.len()));
         if consumed_keys % 2 != 0 {
             // Consuming an odd number of keys shifts syllable boundaries by half a slot.
@@ -2028,6 +2541,7 @@ fn monotonic_ts_ms_of(key: &KeyInput) -> u64 {
 pub struct EngineSession {
     core_state: Arc<Mutex<CoreState>>,
     async_rerank: Arc<AsyncRerankDispatcher>,
+    async_persist: Arc<AsyncPersistWorker>,
     inner: Arc<Mutex<SessionInner>>,
 }
 
@@ -2051,6 +2565,7 @@ impl EngineSession {
             || mask_tightened
             || layout_changed;
         s.config = config;
+        s.invalidate_even_decode_cache();
         if tightened {
             s.recent_batches.clear();
             s.recent_breakdowns.clear();
@@ -2082,23 +2597,37 @@ impl EngineSession {
         context_before: Option<String>,
         prev_word: Option<String>,
     ) -> Result<CandidateBatch, ImeCoreError> {
-        let (batch, notify_target) = {
+        let (batch, notify_target, schedule_persist) = {
             let mut st = self.core_state.lock().unwrap();
             let mut s = self.inner.lock().unwrap();
+            let mut dirty = false;
             if monotonic_ts_ms_of(&key) > 0 {
                 let ts = monotonic_ts_ms_of(&key);
                 if s.flush_matured_locked(&mut st.learning, ts, false) {
                     st.personal_dirty = true;
-                    let _ = st.persist_personal_if_dirty();
+                    dirty = true;
                 }
             }
             s.update_last_context_before(context_before.as_deref());
+            if s.config.allow_personal_rank
+                && s.config.allow_learn
+                && (s.config.readable_source_mask & SOURCE_USER) != 0
+            {
+                if let Some(ctx) = context_before.as_deref() {
+                    if s.topic_cache.seed_from_context(ctx, &st.overlay) {
+                        s.invalidate_even_decode_cache();
+                    }
+                }
+            }
             s.sync_prev_word(prev_word);
             s.keys.push(key);
             let batch = s.decode(&mut st);
             let notify_target = s.maybe_enqueue_rerank(&mut st, &batch);
-            (batch, notify_target)
+            (batch, notify_target, dirty)
         };
+        if schedule_persist {
+            self.async_persist.schedule();
+        }
         if let Some(target) = notify_target {
             self.async_rerank
                 .notify(target, Arc::downgrade(&self.inner));
@@ -2118,6 +2647,7 @@ impl EngineSession {
             let mut s = self.inner.lock().unwrap();
             s.sync_prev_word(prev_word);
             s.keys.pop();
+            s.invalidate_even_decode_cache();
             if s.keys.is_empty() {
                 s.active_partial_chain.clear();
                 s.recent_single_char_burst.clear();
@@ -2166,6 +2696,16 @@ impl EngineSession {
                 let mut st = self.core_state.lock().unwrap();
                 let mut s = self.inner.lock().unwrap();
                 s.update_last_context_before(context_before.as_deref());
+                if s.config.allow_personal_rank
+                    && s.config.allow_learn
+                    && (s.config.readable_source_mask & SOURCE_USER) != 0
+                {
+                    if let Some(ctx) = context_before.as_deref() {
+                        if s.topic_cache.seed_from_context(ctx, &st.overlay) {
+                            s.invalidate_even_decode_cache();
+                        }
+                    }
+                }
                 s.sync_prev_word(prev_word);
 
                 if !s.keys.is_empty() {
@@ -2449,6 +2989,7 @@ impl EngineSession {
         s.keys.clear();
         s.locked_syllables.clear();
         s.pinned_chars.clear();
+        s.invalidate_even_decode_cache();
         s.recent_batches.clear();
         s.recent_breakdowns.clear();
         s.active_partial_chain.clear();
@@ -2473,6 +3014,7 @@ impl EngineSession {
         s.keys = snap.keys;
         s.locked_syllables = snap.locked_syllables;
         s.pinned_chars = snap.pinned_chars;
+        s.invalidate_even_decode_cache();
         Ok(s.decode(&mut st))
     }
 
@@ -2594,11 +3136,12 @@ impl EngineSession {
         // Constrain `slot = lower` FIRST, then probe-decode jointly so all unlocked preceding
         // slots freeze to the optimal prefix reading consistent with the user's explicit lock.
         s.locked_syllables.insert(slot, lower);
+        s.invalidate_even_decode_cache();
         if slot > 0 && (0..slot).any(|ps| !s.locked_syllables.contains_key(&ps)) {
-            let volatile_compounds = if s.config.allow_personal_rank
+            let allow_topic = s.config.allow_personal_rank
                 && s.config.allow_learn
-                && (s.config.readable_source_mask & SOURCE_USER) != 0
-            {
+                && (s.config.readable_source_mask & SOURCE_USER) != 0;
+            let volatile_compounds = if allow_topic {
                 s.rollback.active_direct_compounds()
             } else {
                 Vec::new()
@@ -2606,6 +3149,7 @@ impl EngineSession {
             let personal_view = SessionPersonalLookup {
                 base: &st.learning,
                 volatile: &volatile_compounds,
+                topic: if allow_topic { Some(&s.topic_cache) } else { None },
             };
             let probe = decode_beam_with_fuzzy(
                 &s.keys,
@@ -2698,6 +3242,7 @@ impl EngineSession {
         }
         s.sync_prev_word(prev_word);
         s.pinned_chars.insert(slot, ch);
+        s.invalidate_even_decode_cache();
         Ok(s.decode(&mut st))
     }
 
@@ -2711,6 +3256,7 @@ impl EngineSession {
         s.sync_prev_word(prev_word);
         s.locked_syllables.clear();
         s.pinned_chars.clear();
+        s.invalidate_even_decode_cache();
         Ok(s.decode(&mut st))
     }
 
@@ -2725,6 +3271,7 @@ impl EngineSession {
         s.sync_prev_word(prev_word);
         s.locked_syllables.retain(|&k, _| k < slot);
         s.pinned_chars.retain(|&k, _| k < slot);
+        s.invalidate_even_decode_cache();
         Ok(s.decode(&mut st))
     }
 
@@ -2786,19 +3333,20 @@ impl EngineSession {
         range_confidence: RangeConfidence,
         monotonic_ts_ms: u64,
     ) -> Result<(), ImeCoreError> {
-        let mut st = self.core_state.lock().unwrap();
-        let mut s = self.inner.lock().unwrap();
-        let scene = s.touch_scene();
-        let allow_touch_stage = s.config.allow_learn && s.config.allow_touch_calib;
-        let keys_snapshot = s.keys.clone();
-        let rec = s
-            .rollback
-            .get_mut(commit_id)
-            .ok_or(ImeCoreError::BatchNotFound)?;
-        // Idempotent: once finalized, ignore duplicate/late calls.
-        if rec.final_result.is_some() {
-            return Ok(());
-        }
+        let schedule_persist = {
+            let mut st = self.core_state.lock().unwrap();
+            let mut s = self.inner.lock().unwrap();
+            let scene = s.touch_scene();
+            let allow_touch_stage = s.config.allow_learn && s.config.allow_touch_calib;
+            let keys_snapshot = s.keys.clone();
+            let rec = s
+                .rollback
+                .get_mut(commit_id)
+                .ok_or(ImeCoreError::BatchNotFound)?;
+            // Idempotent: once finalized, ignore duplicate/late calls.
+            if rec.final_result.is_some() {
+                return Ok(());
+            }
         rec.final_result = Some(result);
         rec.written_range = written_range;
         rec.range_confidence = range_confidence;
@@ -2878,8 +3426,19 @@ impl EngineSession {
                 st.touch_model
                     .stage_commit_touches(commit_id, scene, monotonic_ts_ms, staged_samples);
             }
+            let topic_seg_texts: Vec<String> = rec.segments.iter().map(|cs| cs.seg.text.clone()).collect();
+            let topic_full_text = committed_text.clone();
             let prev_before = s.prev_word.clone();
             s.rollback.push_committed(commit_id);
+            if s.config.allow_personal_rank
+                && s.config.allow_learn
+                && (s.config.readable_source_mask & SOURCE_USER) != 0
+            {
+                for stxt in &topic_seg_texts {
+                    s.topic_cache.record_committed(stxt);
+                }
+                s.topic_cache.record_committed(&topic_full_text);
+            }
             s.prev_word = Some(committed_text);
             s.shift_constraints_after_consume(consumed);
             s.recent_batches.clear();
@@ -3007,20 +3566,28 @@ impl EngineSession {
             }
             // Automatically promote any matured (>=3s) prior commits into UserDict so repeated
             // words dynamically climb to the top during active typing without waiting for end_session.
+            let mut need_persist = false;
             if s.config.allow_learn && monotonic_ts_ms > 0 {
                 let wrote_personal = s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
                 if wrote_personal {
                     st.personal_dirty = true;
-                    let _ = st.persist_personal_if_dirty();
+                    need_persist = true;
                 }
                 if allow_touch_stage {
                     let folded = st.touch_model.flush_matured(monotonic_ts_ms, true);
                     if folded > 0 {
                         st.touch_dirty = true;
-                        let _ = st.persist_touch_if_dirty();
+                        need_persist = true;
                     }
                 }
             }
+            need_persist
+        } else {
+            false
+        }
+        };
+        if schedule_persist {
+            self.async_persist.schedule();
         }
         Ok(())
     }
@@ -3058,26 +3625,40 @@ impl EngineSession {
         is_contiguous_suffix_from_tail: bool,
         monotonic_ts_ms: u64,
     ) -> BackspaceOutcome {
-        let mut st = self.core_state.lock().unwrap();
-        let st_ref = &mut *st;
-        let mut s = self.inner.lock().unwrap();
-        let allow_learn = s.config.allow_learn;
-        let (outcome, restored_prev) = s.rollback.on_backspace_progress_with_policy(
-            deleted_range,
-            is_contiguous_suffix_from_tail,
-            monotonic_ts_ms,
-            &mut st_ref.learning,
-            &mut st_ref.touch_model,
-            allow_learn,
-        );
-        if allow_learn && (outcome.penalized_any || outcome.rolled_back_words > 0) {
-            st_ref.personal_dirty = true;
+        let (outcome, schedule_persist) = {
+            let mut st = self.core_state.lock().unwrap();
+            let st_ref = &mut *st;
+            let mut s = self.inner.lock().unwrap();
+            let allow_learn = s.config.allow_learn;
+            let rolled_texts = s.rollback.texts_overlapping_range(deleted_range);
+            let (outcome, restored_prev) = s.rollback.on_backspace_progress_with_policy(
+                deleted_range,
+                is_contiguous_suffix_from_tail,
+                monotonic_ts_ms,
+                &mut st_ref.learning,
+                &mut st_ref.touch_model,
+                allow_learn,
+            );
+            if outcome.rolled_back_words > 0 || outcome.penalized_any {
+                for txt in rolled_texts {
+                    s.topic_cache.evict_and_suppress(&txt);
+                }
+                s.invalidate_even_decode_cache();
+            }
+            let dirty = allow_learn && (outcome.penalized_any || outcome.rolled_back_words > 0);
+            if dirty {
+                st_ref.personal_dirty = true;
+            }
+            if let Some(pw) = restored_prev {
+                s.prev_word = pw;
+            }
+            s.active_partial_chain.clear();
+            s.recent_single_char_burst.clear();
+            (outcome, dirty)
+        };
+        if schedule_persist {
+            self.async_persist.schedule();
         }
-        if let Some(pw) = restored_prev {
-            s.prev_word = pw;
-        }
-        s.active_partial_chain.clear();
-        s.recent_single_char_burst.clear();
         outcome
     }
 
@@ -3099,57 +3680,71 @@ impl EngineSession {
     }
 
     pub fn flush_matured_learning(&self, monotonic_ts_ms: u64) {
-        let mut st = self.core_state.lock().unwrap();
-        let mut s = self.inner.lock().unwrap();
-        let allow_learn = s.config.allow_learn;
-        let allow_touch = allow_learn && s.config.allow_touch_calib;
-        let wrote_personal = s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
-        if allow_learn {
-            let folded_touch = if allow_touch {
-                st.touch_model.flush_matured(monotonic_ts_ms, true)
+        let should_wake = {
+            let mut st = self.core_state.lock().unwrap();
+            let mut s = self.inner.lock().unwrap();
+            let allow_learn = s.config.allow_learn;
+            let allow_touch = allow_learn && s.config.allow_touch_calib;
+            let wrote_personal = s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
+            if allow_learn {
+                let folded_touch = if allow_touch {
+                    st.touch_model.flush_matured(monotonic_ts_ms, true)
+                } else {
+                    0
+                };
+                if wrote_personal {
+                    st.personal_dirty = true;
+                }
+                if folded_touch > 0 {
+                    st.touch_dirty = true;
+                }
+                st.personal_dirty || st.touch_dirty
             } else {
-                0
-            };
-            if wrote_personal {
-                st.personal_dirty = true;
+                false
             }
-            if folded_touch > 0 {
-                st.touch_dirty = true;
-            }
-            let _ = st.persist_personal_if_dirty();
-            let _ = st.persist_touch_if_dirty();
+        };
+        if should_wake {
+            self.async_persist.wake_now();
         }
     }
 
     pub fn end_session(&self, monotonic_ts_ms: u64) {
-        let mut st = self.core_state.lock().unwrap();
-        let mut s = self.inner.lock().unwrap();
-        let allow_learn = s.config.allow_learn;
-        let allow_touch = allow_learn && s.config.allow_touch_calib;
-        let wrote_personal = s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
-        if allow_learn {
-            let folded_touch = if allow_touch {
-                st.touch_model.flush_matured(monotonic_ts_ms, true)
+        let should_wake = {
+            let mut st = self.core_state.lock().unwrap();
+            let mut s = self.inner.lock().unwrap();
+            let allow_learn = s.config.allow_learn;
+            let allow_touch = allow_learn && s.config.allow_touch_calib;
+            let wrote_personal = s.flush_matured_locked(&mut st.learning, monotonic_ts_ms, false);
+            let wake = if allow_learn {
+                let folded_touch = if allow_touch {
+                    st.touch_model.flush_matured(monotonic_ts_ms, true)
+                } else {
+                    0
+                };
+                if wrote_personal {
+                    st.personal_dirty = true;
+                }
+                if folded_touch > 0 {
+                    st.touch_dirty = true;
+                }
+                st.personal_dirty || st.touch_dirty
             } else {
-                0
+                false
             };
-            if wrote_personal {
-                st.personal_dirty = true;
-            }
-            if folded_touch > 0 {
-                st.touch_dirty = true;
-            }
-            let _ = st.persist_personal_if_dirty();
-            let _ = st.persist_touch_if_dirty();
+            st.rerank_scheduler.cancel_target(s.target);
+            s.keys.clear();
+            s.locked_syllables.clear();
+            s.pinned_chars.clear();
+            s.invalidate_even_decode_cache();
+            s.recent_batches.clear();
+            s.recent_breakdowns.clear();
+            s.active_partial_chain.clear();
+            s.recent_single_char_burst.clear();
+            wake
+        };
+        if should_wake {
+            self.async_persist.wake_now();
         }
-        st.rerank_scheduler.cancel_target(s.target);
-        s.keys.clear();
-        s.locked_syllables.clear();
-        s.pinned_chars.clear();
-        s.recent_batches.clear();
-        s.recent_breakdowns.clear();
-        s.active_partial_chain.clear();
-        s.recent_single_char_burst.clear();
     }
 
     pub fn current_prev_word(&self) -> Option<String> {
@@ -3180,14 +3775,18 @@ impl EngineSession {
 
 impl Drop for EngineSession {
     fn drop(&mut self) {
-        if let Ok(mut st) = self.core_state.lock() {
+        let should_wake = if let Ok(mut st) = self.core_state.lock() {
             st.active_sessions = st.active_sessions.saturating_sub(1);
             if let Ok(s) = self.inner.lock() {
-                if s.config.allow_learn {
-                    let _ = st.persist_personal_if_dirty();
-                    let _ = st.persist_touch_if_dirty();
-                }
+                s.config.allow_learn && (st.personal_dirty || st.touch_dirty)
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if should_wake {
+            self.async_persist.wake_now();
         }
     }
 }
@@ -3335,11 +3934,13 @@ mod tests {
         let core = make_core();
         let s = core.open_session(InputTarget::HostEditor, 1, SessionConfig::default()).unwrap();
 
-        // IX-03: ZX BN GH odd-tail
+        // IX-03: ZX BN GH odd-tail initial lookahead (Scheme B: high-confidence lookahead Top-1)
         s.push_key(soft("ZX", 0.5, 1), None, None).unwrap();
         s.push_key(soft("BN", 0.5, 2), None, None).unwrap();
         let b = s.push_key(soft("GH", 0.5, 3), None, None).unwrap();
-        assert_eq!(b.items[0].text, "小");
+        assert_eq!(b.items[0].text, "小河");
+        assert_eq!(b.items[0].consumed_keys, KeyRange { start: 0, end: 3 });
+        assert!(b.items.iter().any(|c| c.text == "小" && c.consumed_keys == KeyRange { start: 0, end: 2 }));
         assert!(b.has_odd_tail_key);
         assert_eq!(b.odd_tail_display.as_deref(), Some("GH"));
 
@@ -5021,5 +5622,435 @@ mod tests {
 
         // No trailing stale callbacks should arrive.
         assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+    }
+
+    #[test]
+    fn real_prod_v2_lm20m_and_rerank_v5_ctx24_e2e_stats_and_delete_cascade() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .expect("typeneo repo root");
+        let core_manifest = repo_root.join("app/src/main/assets/core_assets/asset_manifest.json");
+        let rerank_src = repo_root.join("assets-prebuilt/rerank_v5_ctx24");
+        if !core_manifest.is_file() || !rerank_src.join("rerank_manifest.json").is_file() {
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "typeneo_full_e2e_v5_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let rerank_dir = tmp.join("rerank_v5_ctx24");
+        std::fs::create_dir_all(&rerank_dir).unwrap();
+        for f in [
+            "rerank_fp16.onnx",
+            "char_vocab.json",
+            "rerank_manifest.json",
+            "fusion_head_unified_pmi_mlp.onnx",
+            "fusion_head_unified_pmi_linear.json",
+        ] {
+            std::fs::copy(rerank_src.join(f), rerank_dir.join(f)).unwrap();
+        }
+
+        let core = TypeNeoCore::new(
+            data_dir.to_string_lossy().into_owned(),
+            core_manifest.to_string_lossy().into_owned(),
+            None,
+        )
+        .expect("load real prod_v2_lm20m core assets");
+
+        // Load real rerank_v5_ctx24 into core scheduler (isolated copy so repo assets stay untouched)
+        core.load_rerank_model(
+            rerank_dir
+                .join("rerank_manifest.json")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("load real rerank_v5_ctx24");
+        assert!(core.is_rerank_loaded());
+        {
+            let mut st = core.state.lock().unwrap();
+            assert_eq!(st.rerank_scheduler.max_prev_ctx_chars(), 24);
+            if cfg!(debug_assertions) {
+                st.rerank_scheduler.set_latency_guard_override_ms(Some(5000.0));
+            }
+        }
+
+        let before_stats = core.state.lock().unwrap().rerank_scheduler.stats_snapshot();
+        let cfg = SessionConfig {
+            allow_neural_rerank: true,
+            allow_learn: true,
+            ..SessionConfig::default()
+        };
+        let session = core.open_session(InputTarget::HostEditor, 1, cfg).unwrap();
+
+        // Real 24-char context decode + P3.5 rerank via scheduler
+        let ctx_24 = "今天天气确实不错我们吃完午饭准备一起去公园";
+        let mut last_batch = None;
+        for (i, ch) in "sjbu".chars().enumerate() {
+            let b = session
+                .push_key(phys(ch, i as u64), Some(ctx_24.into()), None)
+                .expect("push_key with 24-char context");
+            last_batch = Some(b);
+        }
+        let batch = last_batch.expect("candidate batch");
+        assert!(!batch.items.is_empty(), "expected real candidates for sjbu");
+
+        // Run pending rerank synchronously and verify stats increment
+        let outcome = {
+            let mut st = core.state.lock().unwrap();
+            let job = st
+                .rerank_scheduler
+                .take_next_job(InputTarget::HostEditor)
+                .expect("rerank job must be queued for 24-char context decode");
+            let out = crate::neural_rerank::run_rerank_job(job);
+            st.rerank_scheduler.record_job_outcome(&out);
+            out
+        };
+        assert!(outcome.items.is_some(), "P3.5 rerank must return scored candidates (tripped_guard={}, elapsed_ms={:.1})", outcome.tripped_guard, outcome.elapsed_ms);
+        let after_stats = core.state.lock().unwrap().rerank_scheduler.stats_snapshot();
+        assert!(
+            after_stats.calls > before_stats.calls,
+            "RerankStats.calls must increment (before={}, after={})",
+            before_stats.calls,
+            after_stats.calls
+        );
+
+        // Verify delete_user_unigram cascades associated user bigrams
+        {
+            let mut st = core.state.lock().unwrap();
+            st.learning.record_unigram("测词甲", "cecj", SOURCE_USER, FLOW_ALL);
+            st.learning.record_unigram("测词乙", "cecy", SOURCE_USER, FLOW_ALL);
+            st.learning.record_bigram("测词甲", "测词乙", SOURCE_USER, FLOW_ALL);
+            st.learning.record_bigram("测词乙", "测词甲", SOURCE_USER, FLOW_ALL);
+            st.learning.record_bigram("其他甲", "其他乙", SOURCE_USER, FLOW_ALL);
+        }
+        assert!(core.list_user_bigrams(0, 20).total_count >= 3);
+        core.delete_user_unigram("测词甲".into());
+        let remaining_bigrams = core.list_user_bigrams(0, 20);
+        assert!(
+            remaining_bigrams.items.iter().all(|e| !e.key.contains("测词甲")),
+            "delete_user_unigram must cascade deleting bigrams containing 测词甲, got {:?}",
+            remaining_bigrams.items.iter().map(|e| &e.key).collect::<Vec<_>>()
+        );
+        assert!(
+            remaining_bigrams.items.iter().any(|e| e.key.contains("其他甲")),
+            "unrelated bigram must remain after deleting 测词甲"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn odd_tail_fast_path_matches_full_decode_and_repeated_h() {
+        let core = make_core();
+        let s = core
+            .open_session(InputTarget::HostEditor, 1, SessionConfig::default())
+            .unwrap();
+        // Build 4 even keys ("nihc") -> caches even batch
+        let _ = s.push_key(phys('n', 1), None, None).unwrap();
+        let _ = s.push_key(phys('i', 2), None, None).unwrap();
+        let _ = s.push_key(phys('h', 3), None, None).unwrap();
+        let b4 = s.push_key(phys('c', 4), None, None).unwrap();
+        assert!(!b4.has_odd_tail_key);
+        // Push 5th (odd) key -> triggers odd-tail fast path
+        let b5_fast = s.push_key(phys('w', 5), None, None).unwrap();
+        assert!(b5_fast.has_odd_tail_key);
+        assert_eq!(b5_fast.odd_tail_display.as_deref(), Some("w"));
+        assert_eq!(b5_fast.default_candidate_id, b4.default_candidate_id);
+        assert_eq!(b5_fast.active_display_path, b4.active_display_path);
+        // Compare against fresh full decode with invalidated cache
+        {
+            let mut st = core.state.lock().unwrap();
+            let mut inner = s.inner.lock().unwrap();
+            inner.invalidate_even_decode_cache();
+            let b5_full = inner.decode(&mut st);
+            let fast_zh: Vec<&str> = b5_fast.items.iter().filter(|c| !c.is_en_whitelist).map(|c| c.text.as_str()).collect();
+            let full_zh: Vec<&str> = b5_full.items.iter().filter(|c| !c.is_en_whitelist).map(|c| c.text.as_str()).collect();
+            assert_eq!(fast_zh, full_zh);
+            assert_eq!(b5_fast.active_display_path, b5_full.active_display_path);
+        }
+        // Verify repeated 'h' bypasses fast path and produces exact-length "哈哈哈"
+        let s_h = core
+            .open_session(InputTarget::HostEditor, 2, SessionConfig::default())
+            .unwrap();
+        let _ = s_h.push_key(phys('h', 10), None, None).unwrap();
+        let _ = s_h.push_key(phys('h', 11), None, None).unwrap();
+        let b3_h = s_h.push_key(phys('h', 12), None, None).unwrap();
+        assert_eq!(b3_h.items[0].text, "哈哈哈");
+    }
+
+    #[test]
+    fn real_core_odd_tail_initial_lookahead_scheme_b() {
+        let manifest_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/src/main/assets/core_assets/asset_manifest.json");
+        if !manifest_path.is_file() {
+            return;
+        }
+        let core = TypeNeoCore::new(
+            "".into(),
+            manifest_path.to_string_lossy().into_owned(),
+            None,
+        )
+        .expect("load real core_assets");
+
+        // 1. Physical `ulp` -> "双拼" promoted via Scheme B, consumes [0, 3), display_path len == 1
+        let s1 = core
+            .open_session(InputTarget::HostEditor, 10, SessionConfig::default())
+            .unwrap();
+        let _ = s1.push_key(phys('u', 1), None, None).unwrap();
+        let _ = s1.push_key(phys('l', 2), None, None).unwrap();
+        let b_ulp = s1.push_key(phys('p', 3), None, None).unwrap();
+        assert!(b_ulp.has_odd_tail_key);
+        assert_eq!(b_ulp.active_display_path.len(), 1);
+        assert_eq!(b_ulp.items[0].consumed_keys, KeyRange { start: 0, end: 3 });
+        assert!(
+            b_ulp.items.iter().take(4).any(|c| c.text == "双拼" && c.consumed_keys == KeyRange { start: 0, end: 3 }),
+            "expected 双拼 in top-4 for ulp, got: {:?}",
+            b_ulp.items.iter().take(6).map(|c| (&c.text, c.consumed_keys)).collect::<Vec<_>>()
+        );
+        // Commit top candidate consumes all 3 keys cleanly
+        let top_cid = b_ulp.default_candidate_id.unwrap();
+        let plan = s1.prepare_commit(b_ulp.input_rev, b_ulp.batch_id, top_cid).unwrap();
+        assert_eq!(plan.consumed_keys, KeyRange { start: 0, end: 3 });
+        assert_eq!(plan.word_segments[0].code.len(), 4);
+
+        // 2. 14-key `UI L OP` (`ulp`) -> "双拼" surfaced in top-4
+        let s1_soft = core
+            .open_session(InputTarget::HostEditor, 11, SessionConfig::default())
+            .unwrap();
+        let _ = s1_soft.push_key(soft("UI", 0.5, 1), None, None).unwrap();
+        let _ = s1_soft.push_key(soft("L", 0.5, 2), None, None).unwrap();
+        let b_soft = s1_soft.push_key(soft("OP", 0.5, 3), None, None).unwrap();
+        assert!(b_soft.has_odd_tail_key);
+        assert_eq!(b_soft.active_display_path.len(), 1);
+        assert!(
+            b_soft.items.iter().take(4).any(|c| c.text == "双拼" && c.consumed_keys == KeyRange { start: 0, end: 3 }),
+            "expected 双拼 in top-4 for UI L OP, got: {:?}",
+            b_soft.items.iter().take(6).map(|c| (&c.text, c.consumed_keys)).collect::<Vec<_>>()
+        );
+
+        // 3. Physical `hzhvyzq` -> "后会有期" at Top-1 with consumed_keys 0..7
+        let s2 = core
+            .open_session(InputTarget::HostEditor, 12, SessionConfig::default())
+            .unwrap();
+        let mut last_b = None;
+        for (i, ch) in "hzhvyzq".chars().enumerate() {
+            last_b = Some(s2.push_key(phys(ch, 10 + i as u64), None, None).unwrap());
+        }
+        let b_hz = last_b.unwrap();
+        assert!(b_hz.has_odd_tail_key);
+        assert_eq!(b_hz.active_display_path.len(), 3);
+        assert!(
+            b_hz.items.iter().take(4).any(|c| c.text == "后会有期" && c.consumed_keys == KeyRange { start: 0, end: 7 }),
+            "expected 后会有期 in top-4 for hzhvyzq, got: {:?}",
+            b_hz.items.iter().take(6).map(|c| (&c.text, c.consumed_keys)).collect::<Vec<_>>()
+        );
+
+        // 4. `OP DF DF` (pdf EN whitelist) keeps Slot-1 even ZH + Slot-2 "PDF"
+        let s3 = core
+            .open_session(InputTarget::HostEditor, 13, SessionConfig::default())
+            .unwrap();
+        let _ = s3.push_key(soft("OP", 0.5, 1), None, None).unwrap();
+        let _ = s3.push_key(soft("DF", 0.5, 2), None, None).unwrap();
+        let b_pdf = s3.push_key(soft("DF", 0.5, 3), None, None).unwrap();
+        assert!(b_pdf.items[1].text.eq_ignore_ascii_case("pdf"), "got {}", b_pdf.items[1].text);
+        assert!(b_pdf.items[1].is_en_whitelist);
+        assert_eq!(b_pdf.items[0].consumed_keys, KeyRange { start: 0, end: 2 });
+        println!(
+            "ODD_TAIL real: ulp={:?} | UI_L_OP={:?} | hzhvyzq={:?} | OP_DF_DF={:?}",
+            b_ulp.items.iter().take(4).map(|c| &c.text).collect::<Vec<_>>(),
+            b_soft.items.iter().take(4).map(|c| &c.text).collect::<Vec<_>>(),
+            b_hz.items.iter().take(4).map(|c| &c.text).collect::<Vec<_>>(),
+            b_pdf.items.iter().take(4).map(|c| &c.text).collect::<Vec<_>>(),
+        );
+
+        // 5. `hhh` repeated-h stays "哈哈哈"
+        let s4 = core
+            .open_session(InputTarget::HostEditor, 14, SessionConfig::default())
+            .unwrap();
+        let _ = s4.push_key(phys('h', 1), None, None).unwrap();
+        let _ = s4.push_key(phys('h', 2), None, None).unwrap();
+        let b_hhh = s4.push_key(phys('h', 3), None, None).unwrap();
+        assert_eq!(b_hhh.items[0].text, "哈哈哈");
+    }
+
+    #[test]
+    fn real_core_l1_diversity_prevents_homogeneous_top8() {
+        let manifest_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/src/main/assets/core_assets/asset_manifest.json");
+        if !manifest_path.is_file() {
+            return;
+        }
+        let core = TypeNeoCore::new(
+            "".into(),
+            manifest_path.to_string_lossy().into_owned(),
+            None,
+        )
+        .expect("load real core_assets");
+
+        let s = core
+            .open_session(InputTarget::HostEditor, 20, SessionConfig::default())
+            .unwrap();
+        let keys_14 = ["UI", "UI", "DF", "AS", "GH", "DF", "JK", "UI"];
+        let mut last = None;
+        for (i, k) in keys_14.iter().enumerate() {
+            last = Some(s.push_key(soft(k, 0.5, 10 + i as u64), None, None).unwrap());
+        }
+        let batch = last.unwrap();
+        let top8_zh: Vec<&CandidateItem> = batch
+            .items
+            .iter()
+            .filter(|c| c.is_full_coverage && !c.is_en_whitelist)
+            .take(8)
+            .collect();
+        let top8_texts: Vec<&str> = top8_zh.iter().map(|c| c.text.as_str()).collect();
+        println!("L1_DIV uifagdju soft top8={top8_texts:?}");
+        assert_eq!(top8_zh[0].text, "市发改局");
+        let mut tail_counts: HashMap<String, usize> = HashMap::new();
+        let mut last_word_counts: HashMap<String, usize> = HashMap::new();
+        for c in &top8_zh {
+            let chars: Vec<char> = c.text.chars().collect();
+            if chars.len() >= 3 {
+                let tail: String = chars[1..].iter().collect();
+                *tail_counts.entry(tail).or_insert(0) += 1;
+            }
+            if c.word_segments.len() >= 2 {
+                if let Some(lw) = c.word_segments.last() {
+                    if lw.text.chars().count() >= 2 {
+                        *last_word_counts.entry(lw.text.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            tail_counts.values().all(|&n| n <= 2),
+            "expected max 2 same tail suffixes in top-8, got {tail_counts:?} for {top8_texts:?}"
+        );
+        assert!(
+            last_word_counts.values().all(|&n| n <= 3),
+            "expected max 3 same last multi-char word in top-8, got {last_word_counts:?} for {top8_texts:?}"
+        );
+    }
+
+    #[test]
+    fn real_core_session_topic_cache_commit_rollback_context_and_incognito() {
+        let manifest_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/src/main/assets/core_assets/asset_manifest.json");
+        if !manifest_path.is_file() {
+            return;
+        }
+        let core = TypeNeoCore::new(
+            "".into(),
+            manifest_path.to_string_lossy().into_owned(),
+            None,
+        )
+        .expect("load real core_assets");
+
+        let pos_of = |b: &CandidateBatch, target: &str| -> Option<usize> {
+            b.items.iter().position(|c| c.text == target)
+        };
+        let push_str = |s: &EngineSession, code: &str, ctx: Option<&str>, ts_base: u64| -> CandidateBatch {
+            let mut last = None;
+            for (i, ch) in code.chars().enumerate() {
+                last = Some(
+                    s.push_key(
+                        phys(ch, ts_base + i as u64),
+                        ctx.map(String::from),
+                        None,
+                    )
+                    .unwrap(),
+                );
+            }
+            last.unwrap()
+        };
+
+        // Baseline: fresh session position of "疏理" for `uuli`
+        let s_base = core.open_session(InputTarget::HostEditor, 30, SessionConfig::default()).unwrap();
+        let b_base = push_str(&s_base, "uuli", None, 10);
+        let base_pos = pos_of(&b_base, "疏理").expect("疏理 must exist for uuli");
+        let base_sl_pos = pos_of(&b_base, "疏离").expect("疏离 must exist for uuli");
+        let bd_sl_base = s_base.candidate_score_breakdown(b_base.batch_id, b_base.items[base_sl_pos].candidate_id).unwrap();
+        let bd_base = s_base.candidate_score_breakdown(b_base.batch_id, b_base.items[base_pos].candidate_id).unwrap();
+        let bd_top0 = s_base.candidate_score_breakdown(b_base.batch_id, b_base.items[0].candidate_id).unwrap();
+        println!(
+            "TOPIC_DIAG base 疏理: pos={base_pos} segs={:?} total={:.3} ext={:.3} | top0={} total={:.3}",
+            b_base.items[base_pos].word_segments.iter().map(|w| (&w.text, &w.code)).collect::<Vec<_>>(),
+            bd_base.total_score, bd_base.ext_bonus_ln, b_base.items[0].text, bd_top0.total_score
+        );
+
+        // 1. Commit "疏理" ONCE -> same session boosts "疏理" sharply
+        let cid_sl = b_base.items[base_pos].candidate_id;
+        let plan = s_base.prepare_commit(b_base.input_rev, b_base.batch_id, cid_sl).unwrap();
+        s_base
+            .finish_commit(
+                plan.commit_id,
+                WriteResult::Committed,
+                Some(Utf16Range { start: 0, end: 2 }),
+                RangeConfidence::Verified,
+                100,
+            )
+            .unwrap();
+        let b_boosted = push_str(&s_base, "uuli", None, 200);
+        let boosted_pos = pos_of(&b_boosted, "疏理").expect("疏理 must exist");
+        println!("TOPIC uuli: base_pos={base_pos} boosted_pos={boosted_pos}");
+        assert!(
+            boosted_pos < base_pos,
+            "expected session topic cache to boost 疏理 ({base_pos} -> {boosted_pos})"
+        );
+
+        // Fresh session must NOT inherit unpromoted topic cache
+        let s_fresh = core.open_session(InputTarget::HostEditor, 31, SessionConfig::default()).unwrap();
+        let b_fresh = push_str(&s_fresh, "uuli", None, 300);
+        let fresh_pos = pos_of(&b_fresh, "疏理").expect("疏理 must exist");
+        assert_eq!(fresh_pos, base_pos);
+
+        // 2. Backspace/rollback immediately evicts & suppresses "疏理"
+        let rb = s_base.on_backspace_progress(Utf16Range { start: 0, end: 2 }, true, 150);
+        assert!(rb.rolled_back_words > 0);
+        s_base.clear_composing_with_snapshot();
+        let b_after_rb = push_str(&s_base, "uuli", None, 400);
+        let after_rb_pos = pos_of(&b_after_rb, "疏理").expect("疏理 must exist");
+        assert!(
+            after_rb_pos >= base_pos,
+            "expected rollback to evict 疏理 from topic cache (base={base_pos}, after_rb={after_rb_pos})"
+        );
+
+        // 3. Context seeding boosts real dict word "疏离" in normal session, disabled in incognito (`allow_learn = false`)
+        let s_ctx = core.open_session(InputTarget::HostEditor, 32, SessionConfig::default()).unwrap();
+        let b_ctx = push_str(&s_ctx, "uuli", Some("我们需要避免彼此疏离"), 500);
+        let ctx_pos = pos_of(&b_ctx, "疏离").expect("疏离 must exist");
+        let bd_sl_ctx = s_ctx.candidate_score_breakdown(b_ctx.batch_id, b_ctx.items[ctx_pos].candidate_id).unwrap();
+        println!(
+            "TOPIC ctx uuli(疏离): base_pos={base_sl_pos}({:.3}, ext={:.2}) ctx_pos={ctx_pos}({:.3}, ext={:.2}) top4={:?}",
+            bd_sl_base.total_score, bd_sl_base.ext_bonus_ln,
+            bd_sl_ctx.total_score, bd_sl_ctx.ext_bonus_ln,
+            b_ctx.items.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+        assert!(
+            bd_sl_ctx.ext_bonus_ln >= 0.79 && bd_sl_ctx.total_score > bd_sl_base.total_score + 0.79,
+            "expected context seeding to apply 0.80 ln bonus to 疏离 (base={:.3} ext={:.2}, ctx={:.3} ext={:.2})",
+            bd_sl_base.total_score, bd_sl_base.ext_bonus_ln, bd_sl_ctx.total_score, bd_sl_ctx.ext_bonus_ln
+        );
+        assert!(ctx_pos <= base_sl_pos);
+
+        let inc_cfg = SessionConfig {
+            allow_learn: false,
+            ..SessionConfig::default()
+        };
+        let s_inc = core.open_session(InputTarget::HostEditor, 33, inc_cfg).unwrap();
+        let b_inc = push_str(&s_inc, "uuli", Some("我们需要避免彼此疏离"), 600);
+        let inc_pos = pos_of(&b_inc, "疏离").expect("疏离 must exist");
+        let bd_sl_inc = s_inc.candidate_score_breakdown(b_inc.batch_id, b_inc.items[inc_pos].candidate_id).unwrap();
+        assert_eq!(bd_sl_inc.ext_bonus_ln, 0.0, "incognito session must not apply topic bonus");
+        assert_eq!(
+            inc_pos, base_sl_pos,
+            "incognito session must not activate session topic cache"
+        );
     }
 }

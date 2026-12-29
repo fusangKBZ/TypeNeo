@@ -15,6 +15,7 @@ use crate::binary_format::{
 use crate::engine::{FLOW_LOCAL_DECODE, SOURCE_APPS, SOURCE_CONTACTS, SOURCE_CORE, SOURCE_USER};
 use crate::xiaohe_table::{xiaohe_table_sha256, LayoutId, XiaoheTable};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// Merges two `(source_flags, allowed_flows)` pairs according to P0 contract:
 /// - `source_flags`: bitwise OR (union)
@@ -450,12 +451,25 @@ impl OverlayShard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct IndexedShardEntry {
+    word_id: u32,
+    word: Arc<str>,
+    freq_score_ln: f32,
+    normalized_ext_bonus: f32,
+    source_flags: u32,
+    allowed_flows: u32,
+}
+
 /// Unified overlay lookup layer combining `TNDAT1` core dict + `TNSHD1` shards + `TNENW1` English whitelist.
 #[derive(Debug, Clone)]
 pub struct OverlayTrie {
     core: CoreDict,
     shards: Vec<OverlayShard>,
     en_whitelist: Option<TnenwFile>,
+    enabled_shard_source_mask: u32,
+    enabled_shard_prefix_masks: HashMap<Box<str>, u32>,
+    enabled_shard_exact: HashMap<Box<str>, Vec<IndexedShardEntry>>,
 }
 
 impl OverlayTrie {
@@ -464,6 +478,62 @@ impl OverlayTrie {
             core,
             shards: Vec::new(),
             en_whitelist,
+            enabled_shard_source_mask: 0,
+            enabled_shard_prefix_masks: HashMap::new(),
+            enabled_shard_exact: HashMap::new(),
+        }
+    }
+
+    fn rebuild_enabled_shard_index(&mut self) {
+        self.enabled_shard_source_mask = 0;
+        self.enabled_shard_prefix_masks.clear();
+        self.enabled_shard_exact.clear();
+        for shard in &self.shards {
+            if !shard.enabled {
+                continue;
+            }
+            for e in &shard.entries {
+                self.enabled_shard_source_mask |= e.source_flags;
+                let core_wid = self.core.word_id_for_text(&e.word).unwrap_or(0);
+                let is_eco_contact_or_app =
+                    (e.source_flags & (SOURCE_CONTACTS | SOURCE_APPS)) != 0;
+                let normalized_ext_bonus = if is_eco_contact_or_app {
+                    e.freq_score_ln.clamp(2.8, 3.5)
+                } else {
+                    e.freq_score_ln.clamp(0.8, 3.2)
+                };
+                let indexed = IndexedShardEntry {
+                    word_id: core_wid,
+                    word: Arc::from(e.word.as_str()),
+                    freq_score_ln: e.freq_score_ln,
+                    normalized_ext_bonus,
+                    source_flags: e.source_flags,
+                    allowed_flows: e.allowed_flows,
+                };
+                if let Some(bucket) = self.enabled_shard_exact.get_mut(e.code.as_str()) {
+                    bucket.push(indexed);
+                } else {
+                    self.enabled_shard_exact
+                        .insert(e.code.as_str().into(), vec![indexed]);
+                }
+                for (byte_idx, _) in e.code.char_indices().skip(1) {
+                    let prefix = &e.code[..byte_idx];
+                    if let Some(mask) = self.enabled_shard_prefix_masks.get_mut(prefix) {
+                        *mask |= e.source_flags;
+                    } else {
+                        self.enabled_shard_prefix_masks
+                            .insert(prefix.into(), e.source_flags);
+                    }
+                }
+                if !e.code.is_empty() {
+                    if let Some(mask) = self.enabled_shard_prefix_masks.get_mut(e.code.as_str()) {
+                        *mask |= e.source_flags;
+                    } else {
+                        self.enabled_shard_prefix_masks
+                            .insert(e.code.as_str().into(), e.source_flags);
+                    }
+                }
+            }
         }
     }
 
@@ -541,11 +611,15 @@ impl OverlayTrie {
     pub fn mount_shard(&mut self, shard: OverlayShard) {
         self.shards.retain(|s| s.shard_id != shard.shard_id);
         self.shards.push(shard);
+        self.rebuild_enabled_shard_index();
     }
 
     pub fn set_shard_enabled(&mut self, shard_id: &str, enabled: bool) -> bool {
         if let Some(s) = self.shards.iter_mut().find(|s| s.shard_id == shard_id) {
-            s.enabled = enabled;
+            if s.enabled != enabled {
+                s.enabled = enabled;
+                self.rebuild_enabled_shard_index();
+            }
             true
         } else {
             false
@@ -555,7 +629,11 @@ impl OverlayTrie {
     pub fn unmount_shard(&mut self, shard_id: &str) -> bool {
         let before = self.shards.len();
         self.shards.retain(|s| s.shard_id != shard_id);
-        self.shards.len() < before
+        let removed = self.shards.len() < before;
+        if removed {
+            self.rebuild_enabled_shard_index();
+        }
+        removed
     }
 
     pub fn shards(&self) -> &[OverlayShard] {
@@ -579,22 +657,14 @@ impl OverlayTrie {
                 return true;
             }
         }
-        for shard in &self.shards {
-            if !shard.enabled {
-                continue;
+        if (self.enabled_shard_source_mask & readable_source_mask) != 0 {
+            if prefix.is_empty() {
+                return true;
             }
-            if shard.default_source_flags & readable_source_mask == 0 {
-                // Still check in case individual entries carry allowed bits, only skip when disjoint.
-                if !shard.entries.iter().any(|e| {
-                    e.source_flags & readable_source_mask != 0
-                        && e.code.as_bytes().starts_with(prefix.as_bytes())
-                }) {
-                    continue;
+            if let Some(&mask) = self.enabled_shard_prefix_masks.get(prefix) {
+                if (mask & readable_source_mask) != 0 {
+                    return true;
                 }
-                return true;
-            }
-            if shard.has_prefix(prefix) {
-                return true;
             }
         }
         false
@@ -609,48 +679,28 @@ impl OverlayTrie {
         readable_source_mask: u32,
         user_words: &[(String, f32, u32, u32)], // (text, ext_bonus_ln, source_flags, allowed_flows)
     ) -> Vec<MergedLexEntry> {
-        let mut by_text: BTreeMap<String, MergedLexEntry> = BTreeMap::new();
-        let syl_count = (code.len() / 2) as u8;
-
-        let mut insert_or_merge = |entry: MergedLexEntry| {
-            if entry.source_flags & readable_source_mask == 0 {
-                return;
-            }
-            if let Some(existing) = by_text.get_mut(&entry.text) {
-                let (sf, af) = merge_entry_masks(
-                    existing.source_flags,
-                    existing.allowed_flows,
-                    entry.source_flags,
-                    entry.allowed_flows,
-                );
-                existing.source_flags = sf;
-                existing.allowed_flows = af;
-                // Prefer valid core word_id (for N-gram lookup) when merging overlay/user with core.
-                if existing.word_id == 0 && entry.word_id != 0 {
-                    existing.word_id = entry.word_id;
-                    existing.base_log_prob_ln = entry.base_log_prob_ln;
-                } else if entry.word_id != 0 && entry.base_log_prob_ln > existing.base_log_prob_ln {
-                    existing.base_log_prob_ln = entry.base_log_prob_ln;
-                }
-                if entry.ext_bonus_ln > existing.ext_bonus_ln {
-                    existing.ext_bonus_ln = entry.ext_bonus_ln;
-                }
+        let shard_hits: &[IndexedShardEntry] =
+            if (self.enabled_shard_source_mask & readable_source_mask) != 0 {
+                self.enabled_shard_exact
+                    .get(code)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
             } else {
-                let af = sanitize_entry_flows(entry.source_flags, entry.allowed_flows);
-                by_text.insert(
-                    entry.text.clone(),
-                    MergedLexEntry {
-                        allowed_flows: af,
-                        ..entry
-                    },
-                );
+                &[]
+            };
+        // Fast path: when no enabled shards match this code and no user words exist,
+        // avoid HashMap/BTreeMap and double String cloning even with 10+ shards mounted!
+        if shard_hits.is_empty() && user_words.is_empty() {
+            if readable_source_mask & SOURCE_CORE == 0 {
+                return Vec::new();
             }
-        };
-
-        // 1. Core TNDAT1 entries
-        if readable_source_mask & SOURCE_CORE != 0 {
-            for w in self.core.lookup_exact(code) {
-                insert_or_merge(MergedLexEntry {
+            let core_hits = self.core.lookup_exact(code);
+            let mut out = Vec::with_capacity(core_hits.len());
+            for w in core_hits {
+                if w.source_flags & readable_source_mask == 0 {
+                    continue;
+                }
+                out.push(MergedLexEntry {
                     word_id: w.word_id,
                     text: w.text.clone(),
                     code: code.to_string(),
@@ -658,37 +708,97 @@ impl OverlayTrie {
                     base_log_prob_ln: w.base_log_prob_ln,
                     ext_bonus_ln: 0.0,
                     source_flags: w.source_flags,
-                    allowed_flows: w.allowed_flows,
+                    allowed_flows: sanitize_entry_flows(w.source_flags, w.allowed_flows),
+                });
+            }
+            return out;
+        }
+
+        let core_hits = if readable_source_mask & SOURCE_CORE != 0 {
+            self.core.lookup_exact(code)
+        } else {
+            Vec::new()
+        };
+        let cap = core_hits.len() + shard_hits.len() + user_words.len();
+        let mut out: Vec<MergedLexEntry> = Vec::with_capacity(cap);
+        let mut idx_by_text: HashMap<&str, usize> = HashMap::with_capacity(cap);
+        let syl_count = (code.len() / 2) as u8;
+
+        // 1. Core TNDAT1 entries
+        for w in core_hits {
+            if w.source_flags & readable_source_mask == 0 {
+                continue;
+            }
+            let key = w.text.as_str();
+            if let Some(&idx) = idx_by_text.get(key) {
+                let existing = &mut out[idx];
+                let (sf, af) = merge_entry_masks(
+                    existing.source_flags,
+                    existing.allowed_flows,
+                    w.source_flags,
+                    w.allowed_flows,
+                );
+                existing.source_flags = sf;
+                existing.allowed_flows = af;
+                if existing.word_id == 0 && w.word_id != 0 {
+                    existing.word_id = w.word_id;
+                    existing.base_log_prob_ln = w.base_log_prob_ln;
+                } else if w.word_id != 0 && w.base_log_prob_ln > existing.base_log_prob_ln {
+                    existing.base_log_prob_ln = w.base_log_prob_ln;
+                }
+            } else {
+                let idx = out.len();
+                idx_by_text.insert(key, idx);
+                out.push(MergedLexEntry {
+                    word_id: w.word_id,
+                    text: w.text.clone(),
+                    code: code.to_string(),
+                    syllable_count: w.syllable_count,
+                    base_log_prob_ln: w.base_log_prob_ln,
+                    ext_bonus_ln: 0.0,
+                    source_flags: w.source_flags,
+                    allowed_flows: sanitize_entry_flows(w.source_flags, w.allowed_flows),
                 });
             }
         }
 
-        // 2. Enabled TNSHD1 shards
-        for shard in &self.shards {
-            if !shard.enabled {
+        // 2. Indexed enabled TNSHD1 shards matching this code
+        for e in shard_hits {
+            if e.source_flags & readable_source_mask == 0 {
                 continue;
             }
-            for e in shard.lookup_exact(code) {
-                if e.source_flags & readable_source_mask == 0 {
-                    continue;
+            let key = e.word.as_ref();
+            if let Some(&idx) = idx_by_text.get(key) {
+                let existing = &mut out[idx];
+                let (sf, af) = merge_entry_masks(
+                    existing.source_flags,
+                    existing.allowed_flows,
+                    e.source_flags,
+                    e.allowed_flows,
+                );
+                existing.source_flags = sf;
+                existing.allowed_flows = af;
+                if existing.word_id == 0 && e.word_id != 0 {
+                    existing.word_id = e.word_id;
+                    existing.base_log_prob_ln = e.freq_score_ln;
+                } else if e.word_id != 0 && e.freq_score_ln > existing.base_log_prob_ln {
+                    existing.base_log_prob_ln = e.freq_score_ln;
                 }
-                let core_wid = self.core.word_id_for_text(&e.word).unwrap_or(0);
-                let is_eco_contact_or_app =
-                    (e.source_flags & (SOURCE_CONTACTS | SOURCE_APPS)) != 0;
-                let normalized_ext_bonus = if is_eco_contact_or_app {
-                    e.freq_score_ln.clamp(2.8, 3.5)
-                } else {
-                    e.freq_score_ln.clamp(0.8, 3.2)
-                };
-                insert_or_merge(MergedLexEntry {
-                    word_id: core_wid,
-                    text: e.word.clone(),
+                if e.normalized_ext_bonus > existing.ext_bonus_ln {
+                    existing.ext_bonus_ln = e.normalized_ext_bonus;
+                }
+            } else {
+                let idx = out.len();
+                idx_by_text.insert(key, idx);
+                out.push(MergedLexEntry {
+                    word_id: e.word_id,
+                    text: e.word.as_ref().to_string(),
                     code: code.to_string(),
                     syllable_count: syl_count,
                     base_log_prob_ln: e.freq_score_ln,
-                    ext_bonus_ln: normalized_ext_bonus,
+                    ext_bonus_ln: e.normalized_ext_bonus,
                     source_flags: e.source_flags,
-                    allowed_flows: e.allowed_flows,
+                    allowed_flows: sanitize_entry_flows(e.source_flags, e.allowed_flows),
                 });
             }
         }
@@ -696,21 +806,219 @@ impl OverlayTrie {
         // 3. Dynamic user words matching this code
         if readable_source_mask & SOURCE_USER != 0 {
             for (text, ext_bonus, sf, af) in user_words {
-                let core_wid = self.core.word_id_for_text(text).unwrap_or(0);
-                insert_or_merge(MergedLexEntry {
-                    word_id: core_wid,
-                    text: text.clone(),
-                    code: code.to_string(),
-                    syllable_count: syl_count,
-                    base_log_prob_ln: 0.0,
-                    ext_bonus_ln: *ext_bonus,
-                    source_flags: *sf,
-                    allowed_flows: *af,
-                });
+                if *sf & readable_source_mask == 0 {
+                    continue;
+                }
+                let key = text.as_str();
+                if let Some(&idx) = idx_by_text.get(key) {
+                    let existing = &mut out[idx];
+                    let (msf, maf) = merge_entry_masks(
+                        existing.source_flags,
+                        existing.allowed_flows,
+                        *sf,
+                        *af,
+                    );
+                    existing.source_flags = msf;
+                    existing.allowed_flows = maf;
+                    if *ext_bonus > existing.ext_bonus_ln {
+                        existing.ext_bonus_ln = *ext_bonus;
+                    }
+                } else {
+                    let core_wid = self.core.word_id_for_text(key).unwrap_or(0);
+                    let idx = out.len();
+                    idx_by_text.insert(key, idx);
+                    out.push(MergedLexEntry {
+                        word_id: core_wid,
+                        text: text.clone(),
+                        code: code.to_string(),
+                        syllable_count: syl_count,
+                        base_log_prob_ln: 0.0,
+                        ext_bonus_ln: *ext_bonus,
+                        source_flags: *sf,
+                        allowed_flows: sanitize_entry_flows(*sf, *af),
+                    });
+                }
             }
         }
 
-        by_text.into_values().collect()
+        out
+    }
+
+    /// O(1)-Trie odd-tail initial lookahead: finds all merged entries matching
+    /// `prefix_code + initial + valid_c2` (e.g. `ul` + `p` -> `ulpb` "双拼").
+    /// Walks the core Double-Array Trie along `prefix_code + initial` ONCE, then steps each
+    /// valid final byte `c2` from `XiaoheTable::canonical_codes_for_initial(initial)`.
+    pub fn lookup_initial_extensions(
+        &self,
+        prefix_code: &str,
+        initial: char,
+        readable_source_mask: u32,
+        personal: &dyn crate::decoder::PersonalLookup,
+        out: &mut Vec<MergedLexEntry>,
+    ) {
+        out.clear();
+        let lower_init = initial.to_ascii_lowercase();
+        let init_syls = crate::xiaohe_table::canonical_codes_for_initial(lower_init);
+        if init_syls.is_empty() {
+            return;
+        }
+        let mut init_node = if (readable_source_mask & SOURCE_CORE) != 0 && !self.core.file.dat_base.is_empty() {
+            let mut node = Some(self.core.root());
+            for &b in prefix_code.as_bytes() {
+                node = node.and_then(|n| self.core.step(n, b));
+                if node.is_none() {
+                    break;
+                }
+            }
+            node.and_then(|n| self.core.step(n, lower_init as u8))
+        } else {
+            None
+        };
+        let mut prefix_plus_init = String::with_capacity(prefix_code.len() + 2);
+        prefix_plus_init.push_str(prefix_code);
+        prefix_plus_init.push(lower_init);
+
+        let shard_has_prefix = (self.enabled_shard_source_mask & readable_source_mask) != 0
+            && self
+                .enabled_shard_prefix_masks
+                .get(prefix_plus_init.as_str())
+                .map(|&m| (m & readable_source_mask) != 0)
+                .unwrap_or(false);
+        let user_has_prefix = (readable_source_mask & SOURCE_USER) != 0
+            && personal.has_user_prefix(&prefix_plus_init);
+
+        if init_node.is_none() && !shard_has_prefix && !user_has_prefix {
+            return;
+        }
+        let syl_count = (prefix_code.len() / 2 + 1) as u8;
+        let mut idx_by_text: HashMap<String, usize> = HashMap::new();
+        let _ = &mut init_node;
+
+        for syl in init_syls {
+            let c2 = syl.as_bytes()[1];
+            let mut full_code = String::with_capacity(prefix_plus_init.len() + 1);
+            full_code.push_str(&prefix_plus_init);
+            full_code.push(c2 as char);
+
+            if let Some(inode) = init_node {
+                if let Some(leaf) = self.core.step(inode, c2) {
+                    for w in self.core.terminal_entries(leaf) {
+                        if (w.source_flags & readable_source_mask) == 0 {
+                            continue;
+                        }
+                        if let Some(&idx) = idx_by_text.get(w.text.as_str()) {
+                            let existing = &mut out[idx];
+                            let (sf, af) = merge_entry_masks(
+                                existing.source_flags,
+                                existing.allowed_flows,
+                                w.source_flags,
+                                w.allowed_flows,
+                            );
+                            existing.source_flags = sf;
+                            existing.allowed_flows = af;
+                            if existing.word_id == 0 && w.word_id != 0 {
+                                existing.word_id = w.word_id;
+                                existing.base_log_prob_ln = w.base_log_prob_ln;
+                            } else if w.word_id != 0 && w.base_log_prob_ln > existing.base_log_prob_ln {
+                                existing.base_log_prob_ln = w.base_log_prob_ln;
+                            }
+                        } else {
+                            let idx = out.len();
+                            idx_by_text.insert(w.text.clone(), idx);
+                            out.push(MergedLexEntry {
+                                word_id: w.word_id,
+                                text: w.text.clone(),
+                                code: full_code.clone(),
+                                syllable_count: w.syllable_count,
+                                base_log_prob_ln: w.base_log_prob_ln,
+                                ext_bonus_ln: 0.0,
+                                source_flags: w.source_flags,
+                                allowed_flows: sanitize_entry_flows(w.source_flags, w.allowed_flows),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if shard_has_prefix {
+                if let Some(shard_hits) = self.enabled_shard_exact.get(full_code.as_str()) {
+                    for e in shard_hits {
+                        if (e.source_flags & readable_source_mask) == 0 {
+                            continue;
+                        }
+                        if let Some(&idx) = idx_by_text.get(e.word.as_ref()) {
+                            let existing = &mut out[idx];
+                            let (sf, af) = merge_entry_masks(
+                                existing.source_flags,
+                                existing.allowed_flows,
+                                e.source_flags,
+                                e.allowed_flows,
+                            );
+                            existing.source_flags = sf;
+                            existing.allowed_flows = af;
+                            if existing.word_id == 0 && e.word_id != 0 {
+                                existing.word_id = e.word_id;
+                                existing.base_log_prob_ln = e.freq_score_ln;
+                            } else if e.word_id != 0 && e.freq_score_ln > existing.base_log_prob_ln {
+                                existing.base_log_prob_ln = e.freq_score_ln;
+                            }
+                            if e.normalized_ext_bonus > existing.ext_bonus_ln {
+                                existing.ext_bonus_ln = e.normalized_ext_bonus;
+                            }
+                        } else {
+                            let idx = out.len();
+                            idx_by_text.insert(e.word.as_ref().to_string(), idx);
+                            out.push(MergedLexEntry {
+                                word_id: e.word_id,
+                                text: e.word.as_ref().to_string(),
+                                code: full_code.clone(),
+                                syllable_count: syl_count,
+                                base_log_prob_ln: e.freq_score_ln,
+                                ext_bonus_ln: e.normalized_ext_bonus,
+                                source_flags: e.source_flags,
+                                allowed_flows: sanitize_entry_flows(e.source_flags, e.allowed_flows),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if user_has_prefix {
+                for (text, ext_bonus, sf, af) in personal.user_words_for_code(&full_code) {
+                    if (sf & readable_source_mask) == 0 {
+                        continue;
+                    }
+                    if let Some(&idx) = idx_by_text.get(text.as_str()) {
+                        let existing = &mut out[idx];
+                        let (msf, maf) = merge_entry_masks(
+                            existing.source_flags,
+                            existing.allowed_flows,
+                            sf,
+                            af,
+                        );
+                        existing.source_flags = msf;
+                        existing.allowed_flows = maf;
+                        if ext_bonus > existing.ext_bonus_ln {
+                            existing.ext_bonus_ln = ext_bonus;
+                        }
+                    } else {
+                        let core_wid = self.core.word_id_for_text(text.as_str()).unwrap_or(0);
+                        let idx = out.len();
+                        idx_by_text.insert(text.clone(), idx);
+                        out.push(MergedLexEntry {
+                            word_id: core_wid,
+                            text,
+                            code: full_code.clone(),
+                            syllable_count: syl_count,
+                            base_log_prob_ln: 0.0,
+                            ext_bonus_ln: ext_bonus,
+                            source_flags: sf,
+                            allowed_flows: sanitize_entry_flows(sf, af),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     pub fn lookup_en_whitelist(&self, layout: LayoutId, key_seq: &[u8]) -> Vec<&TnenwEntry> {

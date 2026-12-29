@@ -41,9 +41,56 @@ import kotlin.math.ceil
 
 enum class SettingsViewRoute {
     OVERVIEW,
+    KEYBOARD_UX,
+    KEYBOARD_SKINS,
+    APP_SCENES,
+    VOICE_AND_MEETING,
     BYOK_GATEWAY,
     PROVIDER_EDITOR,
     DICT_MANAGER,
+    PRIVACY_AND_DIAG,
+}
+
+enum class VoiceSolutionPreset(
+    val id: String,
+    val title: String,
+    val badge: String,
+    val composition: String,
+    val summary: String,
+    val requiredPackIds: List<String>,
+) {
+    HYBRID_FLAGSHIP(
+        id = "hybrid_flagship",
+        title = "极速混合旗舰（推荐）",
+        badge = "推荐",
+        composition = "本地流式 24 MB + 云端高精度 ASR + 本地声纹 27 MB",
+        summary = "说话 ~100 ms 逐字实时显示，松手/停顿由云端大模型精校标点与专业术语。",
+        requiredPackIds = listOf("streaming_asr", "speaker"),
+    ),
+    LOCAL_ALL_IN_ONE(
+        id = "local_all_in_one",
+        title = "纯本地零上传全能",
+        badge = "全离线",
+        composition = "本地流式 24 MB + 离线 SenseVoice 228 MB + 本地声纹 27 MB",
+        summary = "100% 离线断网可用、语音全程不离机、零 API 费用；适合隐私敏感或无网环境。",
+        requiredPackIds = listOf("streaming_asr", "asr", "speaker"),
+    ),
+    CLOUD_LIGHTWEIGHT(
+        id = "cloud_lightweight",
+        title = "轻量纯云端（省存储）",
+        badge = "零下载",
+        composition = "仅云端 ASR（0 MB 必装离线包，可选声纹 27 MB）",
+        summary = "最省手机存储与内存；依赖网络与云端 API，说话期间无本地逐字流式预览。",
+        requiredPackIds = emptyList(),
+    ),
+    SYSTEM_BUILTIN(
+        id = "system_builtin",
+        title = "仅系统内置语音",
+        badge = "系统",
+        composition = "Android 系统内置语音服务（零下载、零配置）",
+        summary = "直接使用系统提供的识别能力，效果与可用性取决于手机厂商系统组件。",
+        requiredPackIds = emptyList(),
+    ),
 }
 
 // ==================== View 1: Overview & Reference Config ====================
@@ -95,6 +142,7 @@ data class OverviewUiState(
     val postProcessRouteLabel: String = "未配置",
     val offlineRouteConflictNotice: String? = null,
     val autoFallbackOn: Boolean = false,
+    val activeVoiceSolution: VoiceSolutionPreset = VoiceSolutionPreset.SYSTEM_BUILTIN,
 ) {
     companion object {
         fun defaultOfflinePacks(): List<OfflinePackItem> = listOf(
@@ -107,6 +155,16 @@ data class OverviewUiState(
                 roleSummary = "端侧离线语音识别（ASR）",
                 pros = "优点：断网/弱网可用、零 API 费用、语音纯本地不离机（高隐私）、无云端排队抖动；内置 HF-Mirror + HuggingFace 双镜像自动切换",
                 cons = "缺点：约占 ~228 MB 存储；专业术语、方言、长句与多说话人分离精度弱于云端大模型（如豆包 / 千问 ASR）",
+            ),
+            OfflinePackItem(
+                id = "streaming_asr",
+                name = "实时逐字流式包（Zipformer-14M INT8 · 24 MB）",
+                sizeLabel = "外置可选包 · 约 24 MB（Zipformer-14M INT8）",
+                downloaded = false,
+                policyNote = "内置 HF-Mirror 国内直连 + HuggingFace 双镜像，仅用户主动点击下载（严禁静默下载）",
+                roleSummary = "提供 ~100ms 逐字实时显示，松手/停顿由 SenseVoice 或云端精校定稿；未下载自动降级 0.6s 滚动预览",
+                pros = "优点：仅 ~24 MB、纯本地 CPU 低延迟流式推理，键盘离线/云端语音与会议记录均支持逐字实时显示",
+                cons = "缺点：流式初稿不含标点，定稿仍依赖 SenseVoice 或云端 ASR 精校（单装时直接输出流式文本）",
             ),
             OfflinePackItem(
                 id = "speaker",
@@ -142,6 +200,7 @@ class OverviewSettingsController(
     private val packSpecsById: Map<String, ModelPackSpec> = emptyMap(),
     private val packSpecResolver: ((packId: String) -> ModelPackSpec?)? = null,
     private val onSpeakerPackRemoved: () -> Unit = {},
+    private val onStreamingAsrPackRemoved: () -> Unit = {},
 ) {
     private class DownloadSession(
         val specPackId: String,
@@ -175,6 +234,7 @@ class OverviewSettingsController(
 
     private fun packKindForId(packId: String): ModelPackKind? = when (packId) {
         "asr" -> ModelPackKind.OFFLINE_ASR
+        "streaming_asr" -> ModelPackKind.OFFLINE_STREAMING_ASR
         "speaker" -> ModelPackKind.OFFLINE_SPEAKER_ID
         "slm" -> ModelPackKind.OFFLINE_SLM
         else -> null
@@ -254,7 +314,113 @@ class OverviewSettingsController(
             postProcessRouteLabel = postRoute.actualLabel,
             offlineRouteConflictNotice = offlineConflictNotice,
             autoFallbackOn = prefs.autoFallbackOn,
+            activeVoiceSolution = detectActiveVoiceSolution(
+                asrBinding = asrSelected,
+                streamingReady = packs.firstOrNull { it.id == "streaming_asr" }?.downloaded == true,
+                senseVoiceReady = packs.firstOrNull { it.id == "asr" }?.downloaded == true,
+                workerEnabled = prefs.workerEnabled,
+            ),
         )
+    }
+
+    fun applyVoiceSolutionPreset(
+        preset: VoiceSolutionPreset,
+        preferredCloudProviderId: String? = null,
+    ): String = synchronized(stateLock) {
+        val msg = when (preset) {
+            VoiceSolutionPreset.HYBRID_FLAGSHIP -> {
+                val cloudProviderId = resolveCloudAsrProviderId(preferredCloudProviderId)
+                prefStore.update { it.copy(workerEnabled = true) }
+                if (cloudProviderId != null) {
+                    byokGateway.bindScene(AiScene.ONLINE_ASR, RouteBinding.Provider(cloudProviderId))
+                    "已切换为「${preset.title}」（云端识别 + 本地逐字流式/声纹协同）"
+                } else {
+                    "已启用离线进程；请先配置至少一个云端语音供应商，再补齐 24 MB 流式包。"
+                }
+            }
+            VoiceSolutionPreset.LOCAL_ALL_IN_ONE -> {
+                prefStore.update { it.copy(workerEnabled = true) }
+                byokGateway.bindScene(AiScene.ONLINE_ASR, RouteBinding.OfflineOnly)
+                val readyCount = preset.requiredPackIds.count { id ->
+                    _state.value.offlinePacks.firstOrNull { it.id == id }?.downloaded == true
+                }
+                if (readyCount == preset.requiredPackIds.size) {
+                    "已切换为「${preset.title}」，所有离线语音包已就绪！"
+                } else {
+                    "已切换为「${preset.title}」并绑定仅离线；点击下方「一键补齐缺失模型」即可完成部署。"
+                }
+            }
+            VoiceSolutionPreset.CLOUD_LIGHTWEIGHT -> {
+                val cloudProviderId = resolveCloudAsrProviderId(preferredCloudProviderId)
+                if (cloudProviderId != null) {
+                    byokGateway.bindScene(AiScene.ONLINE_ASR, RouteBinding.Provider(cloudProviderId))
+                    "已切换为「${preset.title}」（不依赖本地流式/离线包，最省空间）"
+                } else {
+                    "请前往「AI 助手与云端网关」配置至少一个云端 ASR 供应商。"
+                }
+            }
+            VoiceSolutionPreset.SYSTEM_BUILTIN -> {
+                byokGateway.bindScene(AiScene.ONLINE_ASR, RouteBinding.SystemNativeAsr)
+                "已切换为「${preset.title}」（零下载、零云端费用）"
+            }
+        }
+        _state.value = buildState(syncPacksFromRegistry(_state.value.offlinePacks), msg)
+        msg
+    }
+
+    private fun resolveCloudAsrProviderId(preferredId: String?): String? {
+        val providers = byokGateway.listProviders()
+        val configuredAsr = providers.filter {
+            !it.credRef.isNullOrBlank() && !it.asrModelId.isNullOrBlank()
+        }
+        if (configuredAsr.isEmpty()) return null
+        if (!preferredId.isNullOrBlank()) {
+            configuredAsr.firstOrNull { it.id == preferredId }?.let { return it.id }
+        }
+        val current = byokGateway.getBinding(AiScene.ONLINE_ASR)
+        if (current is RouteBinding.Provider) {
+            configuredAsr.firstOrNull { it.id == current.providerId }?.let { return it.id }
+        }
+        return configuredAsr.first().id
+    }
+
+    companion object {
+        fun requiredPackIdsFor(preset: VoiceSolutionPreset): List<String> = preset.requiredPackIds
+
+        fun missingPackIdsFor(
+            preset: VoiceSolutionPreset,
+            packs: List<OfflinePackItem>,
+        ): List<String> = preset.requiredPackIds.filter { reqId ->
+            packs.firstOrNull { it.id == reqId }?.downloaded != true
+        }
+
+        fun approxPackSizeMb(packId: String): Int = when (packId) {
+            "streaming_asr" -> 24
+            "speaker" -> 27
+            "asr" -> 228
+            "slm" -> 400
+            else -> 0
+        }
+
+        fun detectActiveVoiceSolution(
+            asrBinding: RouteBinding,
+            streamingReady: Boolean,
+            senseVoiceReady: Boolean,
+            workerEnabled: Boolean,
+        ): VoiceSolutionPreset = when (asrBinding) {
+            is RouteBinding.OfflineOnly -> VoiceSolutionPreset.LOCAL_ALL_IN_ONE
+            is RouteBinding.SystemNativeAsr -> VoiceSolutionPreset.SYSTEM_BUILTIN
+            is RouteBinding.Provider -> if (streamingReady && workerEnabled) {
+                VoiceSolutionPreset.HYBRID_FLAGSHIP
+            } else {
+                VoiceSolutionPreset.CLOUD_LIGHTWEIGHT
+            }
+            RouteBinding.Unconfigured -> if (senseVoiceReady && workerEnabled) {
+                VoiceSolutionPreset.LOCAL_ALL_IN_ONE
+            } else {
+                VoiceSolutionPreset.SYSTEM_BUILTIN
+            }
+        }
     }
 
     private fun updatePrefs(message: String? = null, transform: (TypeNeoPrefs) -> TypeNeoPrefs) = synchronized(stateLock) {
@@ -464,6 +630,9 @@ class OverviewSettingsController(
         }
         if (packId == "speaker") {
             onSpeakerPackRemoved()
+        }
+        if (packId == "streaming_asr") {
+            onStreamingAsrPackRemoved()
         }
         val packs = syncPacksFromRegistry(_state.value.offlinePacks).map { pack ->
             if (pack.id == packId) {

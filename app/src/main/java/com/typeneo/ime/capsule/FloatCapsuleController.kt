@@ -1,9 +1,18 @@
 package com.typeneo.ime.capsule
 
+import android.content.ComponentCallbacks
 import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
 import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Shader
+import android.os.Build
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -11,6 +20,10 @@ import android.view.WindowManager
 import com.typeneo.contracts.PermissionProxyPort
 import com.typeneo.contracts.PrefStorePort
 import com.typeneo.contracts.RuntimePermissionKind
+import com.typeneo.ime.keyboard.SkinSparkleDrawer
+import com.typeneo.settings.FloatIconStyle
+import com.typeneo.settings.KeyboardSkinCatalog
+import com.typeneo.settings.KeyboardSkinSpec
 
 /**
  * Pure JVM abstraction over system floating overlay window management.
@@ -21,6 +34,8 @@ interface FloatOverlayHostPort {
     fun updatePosition(x: Int, y: Int)
     fun hide()
     fun setRecordingState(recording: Boolean) {}
+    fun updateAppearance(skin: KeyboardSkinSpec, customIconBitmap: Bitmap?) {}
+    fun onScreenConfigChanged() {}
 }
 
 enum class CapsuleSyncState {
@@ -118,6 +133,15 @@ class FloatCapsuleController(
         }
     }
 
+    internal fun syncTrackedPosition(x: Int, y: Int) {
+        posX = x
+        posY = y
+    }
+
+    fun onConfigurationChanged() {
+        overlayHost.onScreenConfigChanged()
+    }
+
     fun destroy() {
         overlayHost.hide()
         lastState = CapsuleSyncState.HIDDEN_PREF_OFF
@@ -125,6 +149,10 @@ class FloatCapsuleController(
 
     fun setRecordingState(recording: Boolean) {
         overlayHost.setRecordingState(recording)
+    }
+
+    fun updateAppearance(skin: KeyboardSkinSpec, customIconBitmap: Bitmap?) {
+        overlayHost.updateAppearance(skin, customIconBitmap)
     }
 }
 
@@ -144,6 +172,32 @@ internal fun computeFloatingIconTuckOffsetPx(
 }
 
 /**
+ * Pure-Kotlin edge-docking position calculation for both portrait and landscape screens.
+ * Keeps the icon flush against the docked left/right edge and proportionally clamped along Y.
+ */
+internal fun computeEdgeDockedPosition(
+    screenW: Int,
+    screenH: Int,
+    sizePx: Int,
+    density: Float,
+    dockedRight: Boolean,
+    yFraction: Float,
+): Pair<Int, Int> {
+    val safeSize = sizePx.coerceAtLeast(0)
+    val safeW = screenW.coerceAtLeast(safeSize)
+    val safeH = screenH.coerceAtLeast(safeSize)
+    val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+    val isLandscape = safeW > safeH
+    val minY = ((if (isLandscape) 24f else 48f) * safeDensity).toInt()
+    val bottomInset = ((if (isLandscape) 36f else 80f) * safeDensity).toInt()
+    val maxY = (safeH - safeSize - bottomInset).coerceAtLeast(minY)
+    val safeFrac = if (yFraction.isFinite()) yFraction.coerceIn(0f, 1f) else 0.38f
+    val x = if (dockedRight) (safeW - safeSize).coerceAtLeast(0) else 0
+    val y = (safeH * safeFrac).toInt().coerceIn(minY, maxY)
+    return x to y
+}
+
+/**
  * Light frosted icon-only circular floating button (`36x36dp`, `#E6FFFFFF` idle / `#F5FFFFFF`
  * dragging or recording, `#DCE3EE` stroke / `#1B5FE6` when recording, cobalt-blue 3-bar voice
  * wave matching the TypeNeo logo; zero text).
@@ -157,6 +211,17 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
     private var isRecording: Boolean = false
     private var hasUserPositioned: Boolean = false
     private var dockedRight: Boolean = true
+    private var dockedYFraction: Float = 0.38f
+    private var lastOnDragTo: ((Int, Int) -> Unit)? = null
+    private var componentCallbacks: ComponentCallbacks? = null
+    private var pendingImmediateRunnable: Runnable? = null
+    private var pendingReanchorRunnable: Runnable? = null
+    private var currentSkin: KeyboardSkinSpec = KeyboardSkinCatalog.CLOUD_MIST
+    private var customIconBitmap: Bitmap? = null
+    private var cachedIdleAvatarName: String? = null
+    private var cachedIdleAvatarBmp: Bitmap? = null
+    private var cachedRecAvatarName: String? = null
+    private var cachedRecAvatarBmp: Bitmap? = null
 
     override val isShowing: Boolean
         get() = capsuleView != null
@@ -168,35 +233,170 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         }
     }
 
+    override fun updateAppearance(skin: KeyboardSkinSpec, customIconBitmap: Bitmap?) {
+        currentSkin = skin
+        this.customIconBitmap = customIconBitmap
+        val idleName = skin.floatIcon.idleAvatarResName
+        if (idleName != cachedIdleAvatarName) {
+            cachedIdleAvatarName = idleName
+            cachedIdleAvatarBmp = decodeRes(idleName)
+        }
+        val recName = skin.floatIcon.recordingAvatarResName
+        if (recName != cachedRecAvatarName) {
+            cachedRecAvatarName = recName
+            cachedRecAvatarBmp = decodeRes(recName)
+        }
+        capsuleView?.let { v ->
+            v.post {
+                v.applyAppearance(
+                    skin = currentSkin,
+                    customBmp = this.customIconBitmap,
+                    idleBmp = cachedIdleAvatarBmp,
+                    recBmp = cachedRecAvatarBmp,
+                )
+            }
+        }
+    }
+
+    private fun decodeRes(resName: String?): Bitmap? {
+        val resId = KeyboardSkinCatalog.resolveDrawableResId(resName)
+        if (resId == 0) return null
+        return runCatching { BitmapFactory.decodeResource(context.resources, resId) }.getOrNull()
+    }
+
+    private fun resolveScreenBounds(): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = windowManager?.currentWindowMetrics?.bounds
+            if (b != null && b.width() > 0 && b.height() > 0) {
+                return b.width() to b.height()
+            }
+        }
+        val dm = context.resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    private fun registerComponentCallbacks() {
+        if (componentCallbacks != null) return
+        val appCtx = context.applicationContext ?: return
+        val cb = object : ComponentCallbacks {
+            override fun onConfigurationChanged(newConfig: Configuration) {
+                scheduleEdgeReanchor()
+            }
+
+            override fun onLowMemory() = Unit
+        }
+        try {
+            appCtx.registerComponentCallbacks(cb)
+            componentCallbacks = cb
+        } catch (_: Throwable) {
+            componentCallbacks = null
+        }
+    }
+
+    private fun unregisterComponentCallbacks() {
+        val cb = componentCallbacks ?: return
+        componentCallbacks = null
+        val appCtx = context.applicationContext ?: return
+        try {
+            appCtx.unregisterComponentCallbacks(cb)
+        } catch (_: Throwable) {
+            // Ignore if already unregistered.
+        }
+    }
+
+    private fun scheduleEdgeReanchor() {
+        val view = capsuleView ?: return
+        pendingImmediateRunnable?.let { view.removeCallbacks(it) }
+        pendingReanchorRunnable?.let { view.removeCallbacks(it) }
+        val immediate = Runnable {
+            pendingImmediateRunnable = null
+            if (capsuleView === view) {
+                reanchorToEdgeForCurrentScreen()
+            }
+        }
+        pendingImmediateRunnable = immediate
+        view.post(immediate)
+        val delayed = Runnable {
+            pendingReanchorRunnable = null
+            if (capsuleView === view) {
+                reanchorToEdgeForCurrentScreen()
+            }
+        }
+        pendingReanchorRunnable = delayed
+        view.postDelayed(delayed, 150L)
+    }
+
+    private fun reanchorToEdgeForCurrentScreen() {
+        val view = capsuleView ?: return
+        val params = layoutParams ?: return
+        if (view.dragging) return
+        val wm = windowManager ?: return
+        val (curW, curH) = resolveScreenBounds()
+        val d = context.resources.displayMetrics.density
+        val sizePx = params.width.takeIf { it > 0 } ?: (36 * d).toInt()
+        val (snapX, snapY) = computeEdgeDockedPosition(
+            screenW = curW,
+            screenH = curH,
+            sizePx = sizePx,
+            density = d,
+            dockedRight = dockedRight,
+            yFraction = dockedYFraction,
+        )
+        view.dockedRight = dockedRight
+        view.dragging = false
+        if (params.x != snapX || params.y != snapY) {
+            params.x = snapX
+            params.y = snapY
+            try {
+                wm.updateViewLayout(view, params)
+            } catch (_: Throwable) {
+                // Window may have been detached externally.
+            }
+            lastOnDragTo?.invoke(snapX, snapY)
+        }
+    }
+
+    override fun onScreenConfigChanged() {
+        scheduleEdgeReanchor()
+    }
+
     override fun show(x: Int, y: Int, onClick: () -> Unit, onDragTo: (x: Int, y: Int) -> Unit) {
         val wm = windowManager ?: return
+        lastOnDragTo = onDragTo
         if (capsuleView != null) {
-            if (hasUserPositioned) {
-                updatePosition(x, y)
+            if (capsuleView?.dragging != true) {
+                reanchorToEdgeForCurrentScreen()
             }
             return
         }
-        val dm = context.resources.displayMetrics
-        val d = dm.density
-        val screenW = dm.widthPixels
-        val screenH = dm.heightPixels
+        val d = context.resources.displayMetrics.density
+        val (screenW, screenH) = resolveScreenBounds()
         val sizePx = (36 * d).toInt()
-        val initX = if (hasUserPositioned) {
-            if (dockedRight) (screenW - sizePx).coerceAtLeast(0) else 0
-        } else {
+        if (!hasUserPositioned) {
             dockedRight = true
-            (screenW - sizePx).coerceAtLeast(0)
         }
-        val minY = (48 * d).toInt()
-        val maxY = (screenH - sizePx - (80 * d).toInt()).coerceAtLeast(minY)
-        val initY = (if (hasUserPositioned) y else (screenH * 0.38f).toInt()).coerceIn(minY, maxY)
+        val (initX, initY) = computeEdgeDockedPosition(
+            screenW = screenW,
+            screenH = screenH,
+            sizePx = sizePx,
+            density = d,
+            dockedRight = dockedRight,
+            yFraction = dockedYFraction,
+        )
 
         val view = FloatingIconView(context).apply {
             recording = isRecording
             dragging = false
             dockedRight = this@AndroidFloatOverlayHost.dockedRight
+            onConfigChangedCallback = { scheduleEdgeReanchor() }
             elevation = 6f * d
             contentDescription = "TypeNeo 会议实录悬浮图标"
+            applyAppearance(
+                skin = currentSkin,
+                customBmp = customIconBitmap,
+                idleBmp = cachedIdleAvatarBmp,
+                recBmp = cachedRecAvatarBmp,
+            )
         }
 
         val params = WindowManager.LayoutParams(
@@ -208,6 +408,10 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
             this.x = initX
             this.y = initY
         }
@@ -218,12 +422,11 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         var startY = initY
         var moved = false
         val snapToNearestEdge = {
-            val curDm = context.resources.displayMetrics
-            val curW = curDm.widthPixels
-            val curH = curDm.heightPixels
-            val curMinY = (48 * d).toInt()
-            val curMaxY = (curH - sizePx - (80 * d).toInt()).coerceAtLeast(curMinY)
+            val (curW, curH) = resolveScreenBounds()
+            val curD = context.resources.displayMetrics.density
             val snapRight = (params.x + sizePx / 2) >= (curW / 2)
+            val (_, curMinY) = computeEdgeDockedPosition(curW, curH, sizePx, curD, snapRight, 0f)
+            val (_, curMaxY) = computeEdgeDockedPosition(curW, curH, sizePx, curD, snapRight, 1f)
             val snapX = if (snapRight) {
                 (curW - sizePx).coerceAtLeast(0)
             } else {
@@ -232,6 +435,7 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             val snapY = params.y.coerceIn(curMinY, curMaxY)
             hasUserPositioned = true
             dockedRight = snapRight
+            dockedYFraction = (snapY.toFloat() / curH.coerceAtLeast(1)).coerceIn(0f, 1f)
             view.dockedRight = snapRight
             view.dragging = false
             onDragTo(snapX, snapY)
@@ -287,6 +491,8 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             wm.addView(view, params)
             capsuleView = view
             layoutParams = params
+            registerComponentCallbacks()
+            onDragTo(initX, initY)
         } catch (_: Throwable) {
             capsuleView = null
             layoutParams = null
@@ -297,6 +503,7 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         val wm = windowManager ?: return
         val view = capsuleView ?: return
         val params = layoutParams ?: return
+        if (params.x == x && params.y == y) return
         params.x = x
         params.y = y
         try {
@@ -307,8 +514,21 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
     }
 
     override fun hide() {
-        val wm = windowManager ?: return
-        val view = capsuleView ?: return
+        unregisterComponentCallbacks()
+        val wm = windowManager
+        val view = capsuleView
+        if (view != null) {
+            pendingImmediateRunnable?.let { view.removeCallbacks(it) }
+            pendingReanchorRunnable?.let { view.removeCallbacks(it) }
+        }
+        pendingImmediateRunnable = null
+        pendingReanchorRunnable = null
+        lastOnDragTo = null
+        if (wm == null || view == null) {
+            capsuleView = null
+            layoutParams = null
+            return
+        }
         try {
             wm.removeView(view)
         } catch (_: Throwable) {
@@ -344,6 +564,18 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
                 }
             }
 
+        var onConfigChangedCallback: (() -> Unit)? = null
+
+        override fun onConfigurationChanged(newConfig: Configuration?) {
+            super.onConfigurationChanged(newConfig)
+            onConfigChangedCallback?.invoke()
+        }
+
+        private var skin: KeyboardSkinSpec = KeyboardSkinCatalog.CLOUD_MIST
+        private var customBitmap: Bitmap? = null
+        private var idleAvatarBitmap: Bitmap? = null
+        private var recAvatarBitmap: Bitmap? = null
+
         private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = 0xE6FFFFFF.toInt()
@@ -359,6 +591,28 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             style = Paint.Style.FILL
             color = 0xFFEF4444.toInt()
         }
+        private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val sparklePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val sparkleLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val shaderMatrix = Matrix()
+        private var cachedShaderBmp: Bitmap? = null
+        private var cachedShader: BitmapShader? = null
+        private var cachedGradKey: String? = null
+        private var cachedGradShader: LinearGradient? = null
+
+        fun applyAppearance(
+            skin: KeyboardSkinSpec,
+            customBmp: Bitmap?,
+            idleBmp: Bitmap?,
+            recBmp: Bitmap?,
+        ) {
+            this.skin = skin
+            this.customBitmap = customBmp
+            this.idleAvatarBitmap = idleBmp
+            this.recAvatarBitmap = recBmp
+            cachedGradKey = null
+            invalidate()
+        }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
@@ -368,28 +622,88 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             val tuckX = computeFloatingIconTuckOffsetPx(width, dockedRight, dragging)
             val cx = w * 0.5f + tuckX
             val cy = h * 0.5f
-            val strokeW = if (recording) 1.5f * d else 1.0f * d
+            val fp = skin.floatIcon
+            val strokeW = if (recording) 1.8f * d else 1.3f * d
             val radius = (minOf(w, h) * 0.5f) - strokeW * 0.5f - 1f * d
 
-            fillPaint.color = if (dragging || recording) 0xF5FFFFFF.toInt() else 0xE6FFFFFF.toInt()
+            // Circular fill (gradient for Aurora, solid for others)
+            if (fp.style == FloatIconStyle.WAVE_AURORA && customBitmap == null) {
+                val gKey = "${skin.id}:${recording || dragging}:$cx:$cy:$radius"
+                if (gKey != cachedGradKey || cachedGradShader == null) {
+                    cachedGradKey = gKey
+                    cachedGradShader = LinearGradient(
+                        cx - radius, cy - radius, cx + radius, cy + radius,
+                        if (dragging || recording) fp.bgActiveColor else fp.bgColor,
+                        fp.bgGradientEnd,
+                        Shader.TileMode.CLAMP,
+                    )
+                }
+                fillPaint.shader = cachedGradShader
+            } else {
+                fillPaint.shader = null
+                fillPaint.color = if (dragging || recording) fp.bgActiveColor else fp.bgColor
+            }
             canvas.drawCircle(cx, cy, radius, fillPaint)
+            fillPaint.shader = null
 
+            val drawBmp: Bitmap? = when {
+                customBitmap != null && !customBitmap!!.isRecycled -> customBitmap
+                fp.style == FloatIconStyle.AVATAR_DEEPSEEK || fp.style == FloatIconStyle.AVATAR_GEMINI -> {
+                    val chosen = if (recording && recAvatarBitmap != null) recAvatarBitmap else idleAvatarBitmap
+                    chosen?.takeIf { !it.isRecycled }
+                }
+                else -> null
+            }
+
+            if (drawBmp != null) {
+                if (cachedShaderBmp !== drawBmp || cachedShader == null) {
+                    cachedShaderBmp = drawBmp
+                    cachedShader = BitmapShader(drawBmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                }
+                val innerR = (radius - strokeW * 0.5f).coerceAtLeast(1f)
+                val side = minOf(drawBmp.width, drawBmp.height).coerceAtLeast(1).toFloat()
+                val scale = (innerR * 2f) / side
+                shaderMatrix.reset()
+                shaderMatrix.setScale(scale, scale)
+                shaderMatrix.postTranslate(cx - drawBmp.width * scale * 0.5f, cy - drawBmp.height * scale * 0.5f)
+                cachedShader?.setLocalMatrix(shaderMatrix)
+                bitmapPaint.shader = cachedShader
+                canvas.drawCircle(cx, cy, innerR, bitmapPaint)
+                bitmapPaint.shader = null
+            } else {
+                val barW = 2.4f * d
+                val gap = 2.4f * d
+                val hSide = 7f * d
+                val hCenter = 13f * d
+                val r = barW * 0.5f
+                barPaint.color = fp.waveOrAccentColor
+                val lx = cx - gap - barW * 1.5f
+                canvas.drawRoundRect(lx, cy - hSide * 0.5f, lx + barW, cy + hSide * 0.5f, r, r, barPaint)
+                val mx = cx - barW * 0.5f
+                canvas.drawRoundRect(mx, cy - hCenter * 0.5f, mx + barW, cy + hCenter * 0.5f, r, r, barPaint)
+                val rx = cx + gap + barW * 0.5f
+                canvas.drawRoundRect(rx, cy - hSide * 0.5f, rx + barW, cy + hSide * 0.5f, r, r, barPaint)
+            }
+
+            // Rim ring
             strokePaint.strokeWidth = strokeW
-            strokePaint.color = if (recording) 0xFF1B5FE6.toInt() else 0xFFDCE3EE.toInt()
+            strokePaint.color = if (recording) fp.strokeRecordingColor else fp.strokeColor
             canvas.drawCircle(cx, cy, radius, strokePaint)
 
-            val barW = 2.4f * d
-            val gap = 2.4f * d
-            val hSide = 7f * d
-            val hCenter = 13f * d
-            val r = barW * 0.5f
-            barPaint.color = 0xFF1B5FE6.toInt()
-            val lx = cx - gap - barW * 1.5f
-            canvas.drawRoundRect(lx, cy - hSide * 0.5f, lx + barW, cy + hSide * 0.5f, r, r, barPaint)
-            val mx = cx - barW * 0.5f
-            canvas.drawRoundRect(mx, cy - hCenter * 0.5f, mx + barW, cy + hCenter * 0.5f, r, r, barPaint)
-            val rx = cx + gap + barW * 0.5f
-            canvas.drawRoundRect(rx, cy - hSide * 0.5f, rx + barW, cy + hSide * 0.5f, r, r, barPaint)
+            // Tiny skin sparkle when idle character avatar is visible
+            if (!recording && customBitmap == null && fp.sparkleColor != 0 && fp.sparkleKind != 0) {
+                val spX = if (dockedRight && !dragging) cx - radius * 0.62f else cx + radius * 0.62f
+                val spY = cy - radius * 0.58f
+                if (fp.sparkleKind == 1) {
+                    SkinSparkleDrawer.drawEightRayStarburst(
+                        canvas, spX, spY, 3.0f * d, fp.sparkleColor, sparklePaint, sparkleLinePaint,
+                    )
+                } else {
+                    SkinSparkleDrawer.drawFourPointStar(
+                        canvas, spX, spY, 3.8f * d, fp.sparkleColor, sparklePaint,
+                    )
+                }
+            }
 
             if (recording) {
                 val dotX = if (dragging) {

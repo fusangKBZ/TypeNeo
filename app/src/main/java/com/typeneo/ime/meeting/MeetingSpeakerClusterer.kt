@@ -48,6 +48,8 @@ class MeetingSpeakerClusterer(
     private val maxSpeakers: Int = 8,
     private val embeddingProvider: SpeakerEmbeddingProvider? = null,
     private val neuralSimilarityThreshold: Float = 0.55f,
+    private val clearlyDifferentThreshold: Float = 0.25f,
+    private val mergeSimilarityThreshold: Float = 0.62f,
 ) {
     private data class Cluster(
         val label: String,
@@ -60,12 +62,73 @@ class MeetingSpeakerClusterer(
         var highLowRatioSum: Float = 0f,
         var ratioCount: Int = 0,
         var gender: SpeakerGender = SpeakerGender.UNKNOWN,
+        var isLockedName: Boolean = false,
+        var isKnownVoice: Boolean = false,
+        val createdOrder: Int = 0,
     )
 
     private val clusters = mutableListOf<Cluster>()
+    private var nextCreatedOrder: Int = 0
+    private var autoSpeakerCounter: Int = 0
+    private var pendingUnmatchedEmb: FloatArray? = null
+    private var pendingUnmatchedAcoustic: SpeakerAcousticProfile? = null
+    private val pendingMerges = LinkedHashMap<String, String>()
 
     fun reset() {
         clusters.clear()
+        nextCreatedOrder = 0
+        autoSpeakerCounter = 0
+        pendingUnmatchedEmb = null
+        pendingUnmatchedAcoustic = null
+        pendingMerges.clear()
+    }
+
+    /**
+     * Seeds locally remembered voiceprints so incoming speech matches known people
+     * before creating new anonymous `发言人 A/B` clusters.
+     */
+    fun seedKnownVoices(known: List<Pair<String, FloatArray>>) {
+        for ((rawName, rawEmb) in known) {
+            val name = rawName.trim()
+            if (name.isEmpty()) continue
+            val norm = l2NormalizeOrNull(rawEmb) ?: continue
+            val existing = clusters.firstOrNull { it.label == name }
+            if (existing != null) {
+                existing.embeddingCentroid = norm
+                existing.embeddingCount = maxOf(existing.embeddingCount, 1)
+                existing.isLockedName = true
+                existing.isKnownVoice = true
+            } else {
+                clusters.add(
+                    Cluster(
+                        label = name,
+                        embeddingCentroid = norm,
+                        embeddingCount = 1,
+                        isLockedName = true,
+                        isKnownVoice = true,
+                        createdOrder = nextCreatedOrder++,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun getEmbeddingCentroid(label: String): FloatArray? =
+        clusters.firstOrNull { it.label == label }?.embeddingCentroid?.copyOf()
+
+    fun lockSpeakerName(label: String) {
+        clusters.firstOrNull { it.label == label }?.isLockedName = true
+    }
+
+    /**
+     * Drains retroactive label merge mappings (`oldLabel -> survivorLabel`) triggered by
+     * centroid-drift auto-merging since the previous call.
+     */
+    fun drainPendingMerges(): Map<String, String> {
+        if (pendingMerges.isEmpty()) return emptyMap()
+        val copy = LinkedHashMap(pendingMerges)
+        pendingMerges.clear()
+        return copy
     }
 
     fun releaseResources() {
@@ -103,17 +166,18 @@ class MeetingSpeakerClusterer(
         }
         val emb = rawEmb?.let { l2NormalizeOrNull(it) }
 
-        val targetCluster: Cluster = if (emb != null) {
+        val targetResult: Pair<Cluster, Boolean> = if (emb != null) {
             assignWithNeuralEmbedding(emb, acousticProfile)
         } else {
             if (acousticProfile == null) {
                 val last = clusters.lastOrNull()
                 return if (last != null) last.label to last.gender else labelForIndex(0) to SpeakerGender.UNKNOWN
             }
-            assignWithAcousticProfile(acousticProfile)
+            assignWithAcousticProfile(acousticProfile) to false
         }
+        val (targetCluster, isBorrowedPending) = targetResult
 
-        if (acousticProfile != null) {
+        if (acousticProfile != null && !isBorrowedPending) {
             updateGenderStats(targetCluster, acousticProfile)
         }
         return targetCluster.label to targetCluster.gender
@@ -122,15 +186,18 @@ class MeetingSpeakerClusterer(
     private fun assignWithNeuralEmbedding(
         emb: FloatArray,
         acousticProfile: SpeakerAcousticProfile?,
-    ): Cluster {
+    ): Pair<Cluster, Boolean> {
         if (clusters.isEmpty()) {
+            pendingUnmatchedEmb = null
+            pendingUnmatchedAcoustic = null
             return Cluster(
-                label = labelForIndex(0),
+                label = labelForIndex(autoSpeakerCounter++),
                 embeddingCentroid = emb.copyOf(),
                 embeddingCount = 1,
                 acousticProfile = acousticProfile,
                 acousticCount = if (acousticProfile != null) 1 else 0,
-            ).also { clusters.add(it) }
+                createdOrder = nextCreatedOrder++,
+            ).also { clusters.add(it) } to false
         }
 
         var bestNeuralIdx = -1
@@ -146,11 +213,52 @@ class MeetingSpeakerClusterer(
         }
 
         if (bestNeuralIdx >= 0 && bestSim >= neuralSimilarityThreshold) {
+            pendingUnmatchedEmb = null
+            pendingUnmatchedAcoustic = null
             val c = clusters[bestNeuralIdx]
             mergeEmbedding(c, emb)
             if (acousticProfile != null) mergeAcoustic(c, acousticProfile)
-            return c
+            return maybeAutoMergeClusters(c) to false
         }
+
+        // Hysteresis gray zone: [clearlyDifferentThreshold, neuralSimilarityThreshold).
+        // Borrow bestCluster temporarily without polluting its centroid or gender stats;
+        // open a new speaker only when 2 consecutive gray-zone chunks agree with each other.
+        if (bestNeuralIdx >= 0 && bestSim >= clearlyDifferentThreshold) {
+            val pending = pendingUnmatchedEmb
+            val pendingAc = pendingUnmatchedAcoustic
+            if (pending != null && pending.size == emb.size && cosineSim(pending, emb) >= neuralSimilarityThreshold) {
+                pendingUnmatchedEmb = null
+                pendingUnmatchedAcoustic = null
+                val mergedSeed = l2NormalizeOrNull(
+                    FloatArray(emb.size) { i -> (pending[i] + emb[i]) * 0.5f },
+                ) ?: emb.copyOf()
+                val nonKnownCount = clusters.count { !it.isKnownVoice }
+                if (nonKnownCount >= maxSpeakers) {
+                    val fallback = clusters[bestNeuralIdx]
+                    mergeEmbedding(fallback, mergedSeed)
+                    if (acousticProfile != null) mergeAcoustic(fallback, acousticProfile)
+                    return maybeAutoMergeClusters(fallback) to false
+                }
+                val newCluster = Cluster(
+                    label = labelForIndex(autoSpeakerCounter++),
+                    embeddingCentroid = mergedSeed,
+                    embeddingCount = 2,
+                    acousticProfile = acousticProfile ?: pendingAc,
+                    acousticCount = if (acousticProfile != null || pendingAc != null) 1 else 0,
+                    createdOrder = nextCreatedOrder++,
+                )
+                clusters.add(newCluster)
+                return maybeAutoMergeClusters(newCluster) to false
+            }
+            pendingUnmatchedEmb = emb.copyOf()
+            pendingUnmatchedAcoustic = acousticProfile
+            return clusters[bestNeuralIdx] to true
+        }
+
+        // Clearly different (< clearlyDifferentThreshold) or no embedded clusters yet.
+        pendingUnmatchedEmb = null
+        pendingUnmatchedAcoustic = null
 
         // Mid-session pack download: if any existing cluster still lacks a neural centroid
         // (whether zero or only some clusters have been embedded so far), attach to the closest
@@ -172,32 +280,131 @@ class MeetingSpeakerClusterer(
                 val c = clusters[bestAcIdx]
                 mergeEmbedding(c, emb)
                 mergeAcoustic(c, acousticProfile)
-                return c
+                return maybeAutoMergeClusters(c) to false
             }
         }
 
-        if (clusters.size >= maxSpeakers) {
+        val nonKnownCount = clusters.count { !it.isKnownVoice }
+        if (nonKnownCount >= maxSpeakers) {
             val fallback = if (bestNeuralIdx >= 0) clusters[bestNeuralIdx] else clusters[0]
             mergeEmbedding(fallback, emb)
             if (acousticProfile != null) mergeAcoustic(fallback, acousticProfile)
-            return fallback
+            return maybeAutoMergeClusters(fallback) to false
         }
 
         return Cluster(
-            label = labelForIndex(clusters.size),
+            label = labelForIndex(autoSpeakerCounter++),
             embeddingCentroid = emb.copyOf(),
             embeddingCount = 1,
             acousticProfile = acousticProfile,
             acousticCount = if (acousticProfile != null) 1 else 0,
-        ).also { clusters.add(it) }
+            createdOrder = nextCreatedOrder++,
+        ).also { clusters.add(it) } to false
+    }
+
+    private fun maybeAutoMergeClusters(active: Cluster): Cluster {
+        var currentActive = active
+        var mergedAny = true
+        while (mergedAny) {
+            mergedAny = false
+            outer@ for (i in 0 until clusters.size) {
+                for (j in i + 1 until clusters.size) {
+                    val a = clusters[i]
+                    val b = clusters[j]
+                    val ea = a.embeddingCentroid ?: continue
+                    val eb = b.embeddingCentroid ?: continue
+                    if (ea.size != eb.size) continue
+                    // Never auto-merge two differently locked/known named speakers.
+                    if ((a.isLockedName || a.isKnownVoice) &&
+                        (b.isLockedName || b.isKnownVoice) &&
+                        a.label != b.label
+                    ) {
+                        continue
+                    }
+                    if (cosineSim(ea, eb) < mergeSimilarityThreshold) continue
+
+                    val (survivor, victim) = when {
+                        (a.isLockedName || a.isKnownVoice) && !(b.isLockedName || b.isKnownVoice) -> a to b
+                        (b.isLockedName || b.isKnownVoice) && !(a.isLockedName || a.isKnownVoice) -> b to a
+                        a.createdOrder <= b.createdOrder -> a to b
+                        else -> b to a
+                    }
+                    absorbCluster(survivor, victim)
+                    clusters.remove(victim)
+                    recordMergeMapping(victim.label, survivor.label)
+                    if (currentActive === victim) {
+                        currentActive = survivor
+                    }
+                    mergedAny = true
+                    break@outer
+                }
+            }
+        }
+        return currentActive
+    }
+
+    private fun absorbCluster(survivor: Cluster, victim: Cluster) {
+        val es = survivor.embeddingCentroid
+        val ev = victim.embeddingCentroid
+        if (es != null && ev != null && es.size == ev.size) {
+            val ws = survivor.embeddingCount.coerceAtLeast(1).toFloat()
+            val wv = victim.embeddingCount.coerceAtLeast(1).toFloat()
+            val total = ws + wv
+            val merged = FloatArray(es.size) { k -> (es[k] * ws + ev[k] * wv) / total }
+            survivor.embeddingCentroid = l2NormalizeOrNull(merged) ?: es
+            survivor.embeddingCount = (survivor.embeddingCount + victim.embeddingCount).coerceAtLeast(1)
+        }
+        val vp = victim.acousticProfile
+        if (vp != null) {
+            val sp = survivor.acousticProfile
+            if (sp == null) {
+                survivor.acousticProfile = vp
+                survivor.acousticCount = victim.acousticCount.coerceAtLeast(1)
+            } else {
+                val ws = survivor.acousticCount.coerceAtLeast(1).toFloat()
+                val wv = victim.acousticCount.coerceAtLeast(1).toFloat()
+                val total = ws + wv
+                survivor.acousticProfile = SpeakerAcousticProfile(
+                    pitchHz = when {
+                        sp.pitchHz > 0f && vp.pitchHz > 0f -> (sp.pitchHz * ws + vp.pitchHz * wv) / total
+                        vp.pitchHz > 0f -> vp.pitchHz
+                        else -> sp.pitchHz
+                    },
+                    zcr = (sp.zcr * ws + vp.zcr * wv) / total,
+                    rmsEnergy = (sp.rmsEnergy * ws + vp.rmsEnergy * wv) / total,
+                    bandEnergies = mergeBands(sp.bandEnergies, vp.bandEnergies, ws, total),
+                )
+                survivor.acousticCount = (survivor.acousticCount + victim.acousticCount).coerceAtLeast(1)
+            }
+        }
+        survivor.pitchSum += victim.pitchSum
+        survivor.pitchCount += victim.pitchCount
+        survivor.highLowRatioSum += victim.highLowRatioSum
+        survivor.ratioCount += victim.ratioCount
+        if (survivor.gender == SpeakerGender.UNKNOWN && victim.gender != SpeakerGender.UNKNOWN) {
+            survivor.gender = victim.gender
+        }
+        if (victim.isLockedName) survivor.isLockedName = true
+        if (victim.isKnownVoice) survivor.isKnownVoice = true
+    }
+
+    private fun recordMergeMapping(oldLabel: String, survivorLabel: String) {
+        if (oldLabel == survivorLabel) return
+        for ((k, v) in pendingMerges.entries.toList()) {
+            if (v == oldLabel) {
+                pendingMerges[k] = survivorLabel
+            }
+        }
+        pendingMerges[oldLabel] = survivorLabel
     }
 
     private fun assignWithAcousticProfile(profile: SpeakerAcousticProfile): Cluster {
         if (clusters.isEmpty()) {
             return Cluster(
-                label = labelForIndex(0),
+                label = labelForIndex(autoSpeakerCounter++),
                 acousticProfile = profile,
                 acousticCount = 1,
+                createdOrder = nextCreatedOrder++,
             ).also { clusters.add(it) }
         }
 
@@ -212,28 +419,30 @@ class MeetingSpeakerClusterer(
             }
         }
 
-        if (bestIdx >= 0 && (bestDist <= switchDistanceThreshold || clusters.size >= maxSpeakers)) {
+        val nonKnownCount = clusters.count { !it.isKnownVoice }
+        if (bestIdx >= 0 && (bestDist <= switchDistanceThreshold || nonKnownCount >= maxSpeakers)) {
             val c = clusters[bestIdx]
             mergeAcoustic(c, profile)
             return c
         }
 
-        if (bestIdx < 0) {
+        if (bestIdx < 0 && nonKnownCount >= maxSpeakers) {
             val c = clusters[0]
             mergeAcoustic(c, profile)
             return c
         }
 
-        if (clusters.size >= maxSpeakers) {
+        if (nonKnownCount >= maxSpeakers) {
             val c = clusters[bestIdx]
             mergeAcoustic(c, profile)
             return c
         }
 
         return Cluster(
-            label = labelForIndex(clusters.size),
+            label = labelForIndex(autoSpeakerCounter++),
             acousticProfile = profile,
             acousticCount = 1,
+            createdOrder = nextCreatedOrder++,
         ).also { clusters.add(it) }
     }
 

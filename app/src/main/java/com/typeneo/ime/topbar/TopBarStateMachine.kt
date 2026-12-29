@@ -7,10 +7,13 @@ import com.typeneo.contracts.InputTarget
 import com.typeneo.contracts.PendingInputIntent
 import com.typeneo.contracts.PendingIntentKind
 import com.typeneo.contracts.RangeConfidence
+import com.typeneo.contracts.ReadResult
 import com.typeneo.contracts.SubPanelId
 import com.typeneo.contracts.VisibleBatchRef
 import com.typeneo.contracts.WriteOutcome
 import com.typeneo.contracts.WriteResult
+import com.typeneo.dict.CustomEnWhitelistStore
+import com.typeneo.ime.clipboard.ClipboardSemanticHint
 import com.typeneo.ime.guard.EditorGuard
 import com.typeneo.ime.guard.ReconciledCommitEvent
 import com.typeneo.ime.host.EngineSessionBridge
@@ -21,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import uniffi.rust_ime_core.CandidateBatch
 import uniffi.rust_ime_core.CandidateItem
 import uniffi.rust_ime_core.KeyInput
+import uniffi.rust_ime_core.KeyRange
 import uniffi.rust_ime_core.SyllableOption
 
 enum class TopBarMode {
@@ -28,6 +32,7 @@ enum class TopBarMode {
     CANDIDATE,
     ASSOCIATION,
     SUFFIX_SUGGEST,
+    CLIPBOARD_HINT,
     SUB_PANEL_HEADER,
 }
 
@@ -67,6 +72,7 @@ data class TopBarUiState(
     val activeSyllableOptions: List<SyllableOption> = emptyList(),
     val hasOddTailKey: Boolean = false,
     val suffixSuggestion: SuffixSuggestion? = null,
+    val clipboardHint: ClipboardSemanticHint? = null,
     val associationBatchId: Long? = null,
     val associationInputRev: Long? = null,
     val showUndoChip: Boolean = false,
@@ -100,6 +106,7 @@ class TopBarStateMachine(
     private val suffixSuggester: SuffixSuggester = SuffixSuggester(),
     private val callbacks: TopBarActionCallbacks = object : TopBarActionCallbacks {},
     private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private class TargetRuntimeState(
         val target: InputTarget,
@@ -118,12 +125,15 @@ class TopBarStateMachine(
         var awaitingFirstPassRev: Long? = null,
         var lockedSlots: MutableSet<Int> = mutableSetOf(),
         var pinnedSlots: MutableSet<Int> = mutableSetOf(),
+        var composingKeyIds: MutableList<String> = mutableListOf(),
         var spotEditSlot: Int? = null,
         var tempSyllableOptions: List<SyllableOption> = emptyList(),
         var undoSnapshotId: Long? = null,
         var clearedEditorUndoText: String? = null,
         var clearedEditorUndoCursor: Int = 0,
         var clearedEditorUndoSessionId: Long = -1L,
+        var clearedEditorPostClearBefore: String? = null,
+        var clearedEditorPostClearAfter: String? = null,
         var uncertainCommitPending: Boolean = false,
         var statusHint: String? = null,
     ) {
@@ -140,12 +150,15 @@ class TopBarStateMachine(
             awaitingFirstPassRev = null
             lockedSlots.clear()
             pinnedSlots.clear()
+            composingKeyIds.clear()
             spotEditSlot = null
             tempSyllableOptions = emptyList()
             undoSnapshotId = null
             clearedEditorUndoText = null
             clearedEditorUndoCursor = 0
             clearedEditorUndoSessionId = -1L
+            clearedEditorPostClearBefore = null
+            clearedEditorPostClearAfter = null
             uncertainCommitPending = false
             statusHint = null
         }
@@ -162,6 +175,45 @@ class TopBarStateMachine(
     private var subPanelTag: String? = null
     private var subPanelActionTag: String? = null
     private var subPanelCloseLabel: String = "返回"
+
+    // Phase 0.3: syllable rail gating + JNI cache across identical (sessionId, inputRev, slot, lockSig)
+    var syllableOptionsEnabled: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            cachedSylKey = null
+            cachedSylOptions = emptyList()
+        }
+    private data class SylCacheKey(
+        val sessionId: Long,
+        val inputRev: Long,
+        val slot: Int,
+        val lockSig: String,
+    )
+    private var cachedSylKey: SylCacheKey? = null
+    private var cachedSylOptions: List<SyllableOption> = emptyList()
+    internal var syllableEnumCallCountForTest: Int = 0
+
+    // Phase 1.1: local clipboard semantic hint chip (auto-dismissed on input/commit/expiry/box switch)
+    private var activeClipboardHint: ClipboardSemanticHint? = null
+
+    // Phase 3.2: custom 14-key English whitelist matcher (Rank 2, never hijacks Chinese default)
+    var customEnMatcher: ((List<String>) -> List<String>)? = null
+    var allowEnWhitelist: Boolean = true
+
+    fun showClipboardHint(hint: ClipboardSemanticHint) {
+        activeClipboardHint = hint
+        emitState()
+    }
+
+    fun dismissClipboardHint() {
+        if (activeClipboardHint == null) return
+        activeClipboardHint = null
+        emitState()
+    }
+
+    @Volatile var lastPushKeyNs: Long = 0L
+    @Volatile var lastEmitStateNs: Long = 0L
 
     private val _uiState = MutableStateFlow(TopBarUiState())
     val uiState: StateFlow<TopBarUiState> = _uiState.asStateFlow()
@@ -229,6 +281,39 @@ class TopBarStateMachine(
         subPanelTag = null
         subPanelActionTag = null
         subPanelCloseLabel = "返回"
+        activeClipboardHint = null
+        cachedSylKey = null
+        cachedSylOptions = emptyList()
+        suffixSuggester.onCommitBoundary()
+        emitState()
+    }
+
+    fun detachSession(target: InputTarget) {
+        val st = stateFor(target)
+        st.clearTransientForNewBox()
+        st.session = null
+        st.sessionId = 0L
+        if (target == activeTarget) {
+            cachedSylKey = null
+            cachedSylOptions = emptyList()
+            emitState()
+        }
+    }
+
+    fun detachAllSessions() {
+        states.values.forEach {
+            it.clearTransientForNewBox()
+            it.session = null
+            it.sessionId = 0L
+        }
+        activePanel = SubPanelId.KEYBOARD
+        subPanelTitle = null
+        subPanelTag = null
+        subPanelActionTag = null
+        subPanelCloseLabel = "返回"
+        activeClipboardHint = null
+        cachedSylKey = null
+        cachedSylOptions = emptyList()
         suffixSuggester.onCommitBoundary()
         emitState()
     }
@@ -329,10 +414,24 @@ class TopBarStateMachine(
         st.clearedEditorUndoCursor = 0
         st.clearedEditorUndoSessionId = -1L
         st.statusHint = null
+        activeClipboardHint = null
         session.cancelRerank()
 
+        when (key) {
+            is KeyInput.SoftKeyTouch -> st.composingKeyIds.add(key.keyId.uppercase())
+            is KeyInput.PhysicalKey -> {
+                val ch = key.ch.firstOrNull()
+                val mapped = ch?.let { CustomEnWhitelistStore.keyIdForLetter(it) }
+                if (mapped != null) st.composingKeyIds.add(mapped)
+            }
+        }
+
+        val tPush0 = System.nanoTime()
         val batch = session.pushKey(key, contextBefore, prevWord)
+        val tPush1 = System.nanoTime()
+        lastPushKeyNs = tPush1 - tPush0
         applyFirstPassBatch(st, batch)
+        lastEmitStateNs = System.nanoTime() - tPush1
         return batch
     }
 
@@ -362,6 +461,9 @@ class TopBarStateMachine(
         session.cancelRerank()
 
         val batch = session.popKey(contextBefore, prevWord)
+        if (st.composingKeyIds.isNotEmpty()) {
+            st.composingKeyIds.removeAt(st.composingKeyIds.lastIndex)
+        }
         val segCount = batch.activeDisplayPath.size
         st.lockedSlots.removeAll { it >= segCount }
         st.pinnedSlots.removeAll { it >= segCount }
@@ -609,6 +711,7 @@ class TopBarStateMachine(
         st.associationBatch = null
         st.lockedSlots.clear()
         st.pinnedSlots.clear()
+        st.composingKeyIds.clear()
         st.spotEditSlot = null
         st.tempSyllableOptions = emptyList()
         st.uncertainCommitPending = false
@@ -622,6 +725,8 @@ class TopBarStateMachine(
         clearedText: String?,
         cursorOffset: Int = clearedText?.length ?: 0,
         composingSnapshotId: Long? = null,
+        postClearBefore: String? = null,
+        postClearAfter: String? = null,
     ) {
         val st = stateFor(target)
         st.undoSnapshotId = composingSnapshotId
@@ -633,6 +738,8 @@ class TopBarStateMachine(
         } else {
             -1L
         }
+        st.clearedEditorPostClearBefore = if (nonEmpty != null) postClearBefore else null
+        st.clearedEditorPostClearAfter = if (nonEmpty != null) postClearAfter else null
         if (target == activeTarget) emitState()
     }
 
@@ -641,11 +748,15 @@ class TopBarStateMachine(
         val changed = st.undoSnapshotId != null ||
             st.clearedEditorUndoText != null ||
             st.clearedEditorUndoCursor != 0 ||
-            st.clearedEditorUndoSessionId != -1L
+            st.clearedEditorUndoSessionId != -1L ||
+            st.clearedEditorPostClearBefore != null ||
+            st.clearedEditorPostClearAfter != null
         st.undoSnapshotId = null
         st.clearedEditorUndoText = null
         st.clearedEditorUndoCursor = 0
         st.clearedEditorUndoSessionId = -1L
+        st.clearedEditorPostClearBefore = null
+        st.clearedEditorPostClearAfter = null
         if (changed && target == activeTarget) emitState()
     }
 
@@ -659,17 +770,33 @@ class TopBarStateMachine(
         if (editorText != null) {
             val cursor = st.clearedEditorUndoCursor
             val savedSession = st.clearedEditorUndoSessionId
+            val expectedBefore = st.clearedEditorPostClearBefore
+            val expectedAfter = st.clearedEditorPostClearAfter
             val snapId = st.undoSnapshotId
             st.clearedEditorUndoText = null
             st.clearedEditorUndoCursor = 0
             st.clearedEditorUndoSessionId = -1L
+            st.clearedEditorPostClearBefore = null
+            st.clearedEditorPostClearAfter = null
             st.undoSnapshotId = null
 
-            val sessionMatches = editorGuard == null || editorGuard.snapshot(target).sessionId == savedSession
-            if (sessionMatches) {
+            val guard = editorGuard
+            val sessionMatches = guard == null || guard.snapshot(target).sessionId == savedSession
+            val surroundingMatches = if (guard == null || (expectedBefore == null && expectedAfter == null)) {
+                true
+            } else {
+                val curBefore = guard.getTextBeforeCursor(target, 1024)
+                val curAfter = guard.getTextAfterCursor(target, 1024)
+                val beforeOk = expectedBefore == null ||
+                    (curBefore is ReadResult.Ok && curBefore.text == expectedBefore)
+                val afterOk = expectedAfter == null ||
+                    (curAfter is ReadResult.Ok && curAfter.text == expectedAfter)
+                beforeOk && afterOk
+            }
+            if (sessionMatches && surroundingMatches) {
                 val commitOutcome = dispatcher.commitText(target, editorText, 1)
                 if (commitOutcome.result == WriteResult.COMMITTED && cursor < editorText.length) {
-                    editorGuard?.setSelection(target, cursor, cursor)
+                    guard?.setSelection(target, cursor, cursor)
                 }
             }
             if (snapId != null) {
@@ -821,6 +948,35 @@ class TopBarStateMachine(
             if (target == activeTarget) emitState()
             return null
         }
+        // Phase 3.2: handle custom 14-key EN whitelist candidate without calling prepareCommit on Rust!
+        if (CustomEnWhitelistStore.isCustomEnCandidateId(candidateId)) {
+            val idx = (candidateId - CustomEnWhitelistStore.CUSTOM_EN_CANDIDATE_ID_BASE).toInt()
+            val enText = _uiState.value.candidates.firstOrNull {
+                it.candidateId.toLong() == candidateId
+            }?.text ?: customEnMatcher?.invoke(st.composingKeyIds)?.getOrNull(idx) ?: return null
+            val outcome = dispatcher.commitText(target, enText, 1)
+            if (outcome.result == WriteResult.COMMITTED) {
+                runCatching { st.session?.clearComposingWithSnapshot() }
+                st.hasKeys = false
+                st.phase = ComposingPhase.IDLE
+                st.currentBatch = null
+                st.heldDownBatch = null
+                st.heldDownBatchRef = null
+                st.pendingRerankBatch = null
+                st.lockedSlots.clear()
+                st.pinnedSlots.clear()
+                st.composingKeyIds.clear()
+                st.spotEditSlot = null
+                st.tempSyllableOptions = emptyList()
+                st.undoSnapshotId = null
+                st.statusHint = null
+                activeClipboardHint = null
+                suffixSuggester.onCommitBoundary()
+                if (target == activeTarget) emitState()
+            }
+            return outcome
+        }
+
         val batch = selectActiveBatchForCommit(st) ?: return null
         if (batch.sessionId.toLong() != st.sessionId) return null
         val item = batch.items.firstOrNull { it.candidateId.toLong() == candidateId } ?: return null
@@ -838,9 +994,44 @@ class TopBarStateMachine(
         if (index < 0) return null
         val st = stateFor(target)
         if (!st.hasKeys || st.uncertainCommitPending) return null
+        // Phase 3.2: if the requested index points at a custom 14-key EN whitelist candidate, commit directly!
+        val uiCand = _uiState.value.candidates.getOrNull(index)
+        val candidateId = uiCand?.candidateId?.toLong()
+        if (candidateId != null && CustomEnWhitelistStore.isCustomEnCandidateId(candidateId)) {
+            val idx = (candidateId - CustomEnWhitelistStore.CUSTOM_EN_CANDIDATE_ID_BASE).toInt()
+            val enText = uiCand.text.ifEmpty {
+                customEnMatcher?.invoke(st.composingKeyIds)?.getOrNull(idx) ?: return null
+            }
+            val outcome = dispatcher.commitText(target, enText, 1)
+            if (outcome.result == WriteResult.COMMITTED) {
+                runCatching { st.session?.clearComposingWithSnapshot() }
+                st.hasKeys = false
+                st.phase = ComposingPhase.IDLE
+                st.currentBatch = null
+                st.heldDownBatch = null
+                st.heldDownBatchRef = null
+                st.pendingRerankBatch = null
+                st.lockedSlots.clear()
+                st.pinnedSlots.clear()
+                st.composingKeyIds.clear()
+                st.spotEditSlot = null
+                st.tempSyllableOptions = emptyList()
+                st.undoSnapshotId = null
+                st.statusHint = null
+                activeClipboardHint = null
+                suffixSuggester.onCommitBoundary()
+                if (target == activeTarget) emitState()
+            }
+            return outcome
+        }
+
         val batch = selectActiveBatchForCommit(st) ?: return null
         if (batch.sessionId.toLong() != st.sessionId) return null
-        val item = batch.items.getOrNull(index) ?: return null
+        val item = if (candidateId != null) {
+            batch.items.firstOrNull { it.candidateId.toLong() == candidateId }
+        } else {
+            batch.items.getOrNull(index)
+        } ?: return null
         return commitCandidateFromBatch(st, batch, item, outerIntent = null)
     }
 
@@ -1058,6 +1249,7 @@ class TopBarStateMachine(
             st.currentBatch = null
             st.lockedSlots.clear()
             st.pinnedSlots.clear()
+            st.composingKeyIds.clear()
             st.spotEditSlot = null
             st.tempSyllableOptions = emptyList()
         }
@@ -1170,14 +1362,21 @@ class TopBarStateMachine(
                     st.currentBatch = null
                     st.lockedSlots.clear()
                     st.pinnedSlots.clear()
+                    st.composingKeyIds.clear()
                     st.spotEditSlot = null
                     st.tempSyllableOptions = emptyList()
+                    activeClipboardHint = null
                     // Promptly flush any matured (>=3s) prior commits after finishing a phrase
                     runCatching { session.flushMaturedLearning(outcome.monotonicTsMs) }
                 } else {
                     // Partial commit or even prefix commit leaving odd tail key (e.g. ZX BN GH -> GH remains)
                     st.spotEditSlot = null
                     st.tempSyllableOptions = emptyList()
+                    if (consumedEnd in 1..st.composingKeyIds.size) {
+                        st.composingKeyIds.subList(0, consumedEnd).clear()
+                    } else if (consumedEnd >= st.composingKeyIds.size) {
+                        st.composingKeyIds.clear()
+                    }
                     if (consumedEnd % 2 != 0) {
                         st.lockedSlots.clear()
                         st.pinnedSlots.clear()
@@ -1324,17 +1523,39 @@ class TopBarStateMachine(
             subPanelCloseLabel = "返回"
         }
         val suffix = if (activeTarget == InputTarget.HOST_EDITOR && !st.hasKeys) overrideSuffix else null
+        val existingHint = activeClipboardHint
+        if (existingHint != null && wallClockMs() >= existingHint.expiresAtMs) {
+            activeClipboardHint = null
+        }
+        val allowClipHintOnPanel = activePanel == SubPanelId.KEYBOARD ||
+            (activePanel == SubPanelId.NUMPAD_123 &&
+                (activeClipboardHint?.kind == com.typeneo.ime.clipboard.ClipboardSemanticKind.OTP ||
+                    activeClipboardHint?.kind == com.typeneo.ime.clipboard.ClipboardSemanticKind.PHONE ||
+                    activeClipboardHint?.kind == com.typeneo.ime.clipboard.ClipboardSemanticKind.PLAIN_TEXT))
+        val clipHint = if (activeTarget == InputTarget.HOST_EDITOR &&
+            !st.hasKeys &&
+            st.phase == ComposingPhase.IDLE &&
+            allowClipHintOnPanel &&
+            suffix == null
+        ) {
+            activeClipboardHint
+        } else {
+            null
+        }
         val showAssoc = !st.hasKeys &&
             st.phase == ComposingPhase.IDLE &&
             activePanel == SubPanelId.KEYBOARD &&
             suffix == null &&
+            clipHint == null &&
             st.associationBatch?.items?.isNotEmpty() == true
 
         val mode = when {
             activePanel == SubPanelId.ASK_AI && st.hasKeys -> TopBarMode.CANDIDATE
+            activePanel == SubPanelId.NUMPAD_123 && clipHint != null -> TopBarMode.CLIPBOARD_HINT
             activePanel != SubPanelId.KEYBOARD && activePanel != SubPanelId.CANDIDATE_EXPANDED -> TopBarMode.SUB_PANEL_HEADER
             st.hasKeys -> TopBarMode.CANDIDATE
             suffix != null -> TopBarMode.SUFFIX_SUGGEST
+            clipHint != null -> TopBarMode.CLIPBOARD_HINT
             showAssoc -> TopBarMode.ASSOCIATION
             else -> TopBarMode.IDLE
         }
@@ -1346,17 +1567,96 @@ class TopBarStateMachine(
         } else {
             null
         }
-        val activeSylOpts = if (st.hasKeys && activeSlot != null) {
+        val needSylOpts = st.hasKeys && activeSlot != null && (
+            syllableOptionsEnabled ||
+                activePanel == SubPanelId.CANDIDATE_EXPANDED ||
+                st.spotEditSlot != null
+            )
+        val activeSylOpts = if (needSylOpts && activeSlot != null) {
             if (st.spotEditSlot == activeSlot && st.tempSyllableOptions.isNotEmpty()) {
                 st.tempSyllableOptions
             } else {
-                runCatching {
-                    st.session?.enumerateValidSyllables(activeSlot)
-                }.getOrDefault(null).orEmpty()
+                val lockSig = if (st.lockedSlots.isEmpty()) "" else st.lockedSlots.sorted().joinToString(",")
+                val key = SylCacheKey(
+                    sessionId = st.sessionId,
+                    inputRev = st.currentInputRev,
+                    slot = activeSlot,
+                    lockSig = lockSig,
+                )
+                if (key == cachedSylKey) {
+                    cachedSylOptions
+                } else {
+                    syllableEnumCallCountForTest++
+                    val fetched = runCatching {
+                        st.session?.enumerateValidSyllables(activeSlot)
+                    }.getOrDefault(null).orEmpty()
+                    cachedSylKey = key
+                    cachedSylOptions = fetched
+                    fetched
+                }
             }
         } else {
             emptyList()
         }
+
+        val mergedCandidates = when {
+            st.hasKeys -> {
+                val baseItems = batch?.items.orEmpty()
+                val matcher = customEnMatcher
+                if (allowEnWhitelist &&
+                    matcher != null &&
+                    st.phase == ComposingPhase.COMPOSING &&
+                    st.lockedSlots.isEmpty() &&
+                    st.composingKeyIds.size >= 2 &&
+                    baseItems.isNotEmpty()
+                ) {
+                    val enHits = matcher(st.composingKeyIds)
+                    if (enHits.isEmpty()) {
+                        baseItems
+                    } else {
+                        val existingTexts = baseItems.mapTo(HashSet()) { it.text }
+                        val synthetic = ArrayList<CandidateItem>(enHits.size)
+                        val keyEnd = st.composingKeyIds.size.toUInt()
+                        enHits.forEachIndexed { idx, word ->
+                            if (word !in existingTexts) {
+                                synthetic.add(
+                                    CandidateItem(
+                                        candidateId = (CustomEnWhitelistStore.CUSTOM_EN_CANDIDATE_ID_BASE + idx.toLong()).toULong(),
+                                        text = word,
+                                        syllablePath = emptyList(),
+                                        altPaths = emptyList(),
+                                        consumedKeys = KeyRange(start = 0u, end = keyEnd),
+                                        wordSegments = emptyList(),
+                                        isFullCoverage = true,
+                                        isEnWhitelist = true,
+                                        sourceFlags = 0u,
+                                        allowedFlows = 0u,
+                                        score = 0f,
+                                    ),
+                                )
+                            }
+                        }
+                        if (synthetic.isEmpty()) {
+                            baseItems
+                        } else {
+                            // Insert at Rank 2 (index 1), strictly preserving Chinese default at index 0!
+                            val out = ArrayList<CandidateItem>(baseItems.size + synthetic.size)
+                            out.add(baseItems[0])
+                            out.addAll(synthetic)
+                            if (baseItems.size > 1) {
+                                out.addAll(baseItems.subList(1, baseItems.size))
+                            }
+                            out
+                        }
+                    }
+                } else {
+                    baseItems
+                }
+            }
+            mode == TopBarMode.ASSOCIATION -> st.associationBatch?.items.orEmpty()
+            else -> emptyList()
+        }
+
         _uiState.value = TopBarUiState(
             mode = mode,
             composingPhase = st.phase,
@@ -1373,16 +1673,13 @@ class TopBarStateMachine(
                 st.tempSyllableOptions.isNotEmpty(),
             tempSyllableSlot = st.spotEditSlot,
             tempSyllableOptions = st.tempSyllableOptions,
-            candidates = when {
-                st.hasKeys -> batch?.items.orEmpty()
-                mode == TopBarMode.ASSOCIATION -> st.associationBatch?.items.orEmpty()
-                else -> emptyList()
-            },
+            candidates = mergedCandidates,
             defaultCandidateId = if (st.hasKeys) batch?.defaultCandidateId?.toLong() else null,
             activeSyllableSlot = activeSlot,
             activeSyllableOptions = activeSylOpts,
             hasOddTailKey = st.hasKeys && (batch?.hasOddTailKey == true),
             suffixSuggestion = suffix,
+            clipboardHint = clipHint,
             associationBatchId = if (mode == TopBarMode.ASSOCIATION) st.associationBatch?.batchId?.toLong() else null,
             associationInputRev = if (mode == TopBarMode.ASSOCIATION) st.associationBatch?.inputRev?.toLong() else null,
             showUndoChip = (st.clearedEditorUndoText != null || st.undoSnapshotId != null) && !st.hasKeys,

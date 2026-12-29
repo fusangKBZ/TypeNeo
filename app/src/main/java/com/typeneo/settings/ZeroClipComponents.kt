@@ -40,44 +40,195 @@ data class ZeroClipTheme(
     val danger: Int,
     val dangerSoft: Int,
     val mutedBg: Int,
+    val bgColors: IntArray = intArrayOf(bg),
+    val headerBg: Int = surface,
 ) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ZeroClipTheme) return false
+        return isDark == other.isDark &&
+            bg == other.bg &&
+            surface == other.surface &&
+            border == other.border &&
+            text == other.text &&
+            subText == other.subText &&
+            accent == other.accent &&
+            accentSoft == other.accentSoft &&
+            success == other.success &&
+            successSoft == other.successSoft &&
+            warning == other.warning &&
+            warningSoft == other.warningSoft &&
+            danger == other.danger &&
+            dangerSoft == other.dangerSoft &&
+            mutedBg == other.mutedBg &&
+            bgColors.contentEquals(other.bgColors) &&
+            headerBg == other.headerBg
+    }
+
+    override fun hashCode(): Int {
+        var result = isDark.hashCode()
+        result = 31 * result + bg
+        result = 31 * result + surface
+        result = 31 * result + border
+        result = 31 * result + text
+        result = 31 * result + subText
+        result = 31 * result + accent
+        result = 31 * result + accentSoft
+        result = 31 * result + success
+        result = 31 * result + successSoft
+        result = 31 * result + warning
+        result = 31 * result + warningSoft
+        result = 31 * result + danger
+        result = 31 * result + dangerSoft
+        result = 31 * result + mutedBg
+        result = 31 * result + bgColors.contentHashCode()
+        result = 31 * result + headerBg
+        return result
+    }
+
     companion object {
         fun of(isDark: Boolean): ZeroClipTheme = if (isDark) {
             ZeroClipTheme(
                 isDark = true,
-                bg = Color.parseColor("#111317"),
-                surface = Color.parseColor("#1A1E25"),
-                border = Color.parseColor("#2A303B"),
-                text = Color.parseColor("#F1F5F9"),
-                subText = Color.parseColor("#9AA4B2"),
-                accent = Color.parseColor("#60A5FA"),
-                accentSoft = Color.parseColor("#1E2C42"),
-                success = Color.parseColor("#34D399"),
-                successSoft = Color.parseColor("#132A23"),
-                warning = Color.parseColor("#FBBF24"),
-                warningSoft = Color.parseColor("#332712"),
-                danger = Color.parseColor("#F87171"),
-                dangerSoft = Color.parseColor("#361B1D"),
-                mutedBg = Color.parseColor("#252B35"),
+                bg = 0xFF111317.toInt(),
+                surface = 0xFF1A1E25.toInt(),
+                border = 0xFF2A303B.toInt(),
+                text = 0xFFF1F5F9.toInt(),
+                subText = 0xFF9AA4B2.toInt(),
+                accent = 0xFF60A5FA.toInt(),
+                accentSoft = 0xFF1E2C42.toInt(),
+                success = 0xFF34D399.toInt(),
+                successSoft = 0xFF132A23.toInt(),
+                warning = 0xFFFBBF24.toInt(),
+                warningSoft = 0xFF332712.toInt(),
+                danger = 0xFFF87171.toInt(),
+                dangerSoft = 0xFF361B1D.toInt(),
+                mutedBg = 0xFF252B35.toInt(),
             )
         } else {
             ZeroClipTheme(
                 isDark = false,
-                bg = Color.parseColor("#F5F6F8"),
-                surface = Color.parseColor("#FFFFFF"),
-                border = Color.parseColor("#E5E7EB"),
-                text = Color.parseColor("#181B20"),
-                subText = Color.parseColor("#5B6472"),
-                accent = Color.parseColor("#2563EB"),
-                accentSoft = Color.parseColor("#EBF2FF"),
-                success = Color.parseColor("#059669"),
-                successSoft = Color.parseColor("#ECFDF5"),
-                warning = Color.parseColor("#B45309"),
-                warningSoft = Color.parseColor("#FFFBEB"),
-                danger = Color.parseColor("#DC2626"),
-                dangerSoft = Color.parseColor("#FEF2F2"),
-                mutedBg = Color.parseColor("#EEF0F4"),
+                bg = 0xFFF5F6F8.toInt(),
+                surface = 0xFFFFFFFF.toInt(),
+                border = 0xFFE5E7EB.toInt(),
+                text = 0xFF181B20.toInt(),
+                subText = 0xFF5B6472.toInt(),
+                accent = 0xFF2563EB.toInt(),
+                accentSoft = 0xFFEBF2FF.toInt(),
+                success = 0xFF059669.toInt(),
+                successSoft = 0xFFECFDF5.toInt(),
+                warning = 0xFFB45309.toInt(),
+                warningSoft = 0xFFFFFBEB.toInt(),
+                danger = 0xFFDC2626.toInt(),
+                dangerSoft = 0xFFFEF2F2.toInt(),
+                mutedBg = 0xFFEEF0F4.toInt(),
             )
+        }
+
+        fun ofSkin(
+            skin: KeyboardSkinSpec,
+            customBgEnabled: Boolean = false,
+            effectiveIsDark: Boolean = skin.isDark,
+        ): ZeroClipTheme {
+            if (customBgEnabled) return of(effectiveIsDark)
+            return when (skin.id) {
+                KeyboardSkinCatalog.ID_CLOUD_MIST -> ZeroClipTheme(
+                    isDark = false,
+                    bg = 0xFFF3F5F9.toInt(),
+                    bgColors = intArrayOf(0xFFF3F5F9.toInt()),
+                    headerBg = 0xFFFFFFFF.toInt(),
+                    surface = 0xFFFFFFFF.toInt(),
+                    border = 0xFFE2E7EE.toInt(),
+                    text = 0xFF181B20.toInt(),
+                    subText = 0xFF5B6472.toInt(),
+                    accent = 0xFF2B7BF4.toInt(),
+                    accentSoft = 0xFFEBF2FF.toInt(),
+                    success = 0xFF059669.toInt(),
+                    successSoft = 0xFFECFDF5.toInt(),
+                    warning = 0xFFB45309.toInt(),
+                    warningSoft = 0xFFFFFBEB.toInt(),
+                    danger = 0xFFDC2626.toInt(),
+                    dangerSoft = 0xFFFEF2F2.toInt(),
+                    mutedBg = 0xFFEEF1F5.toInt(),
+                )
+                KeyboardSkinCatalog.ID_OBSIDIAN_NIGHT -> ZeroClipTheme(
+                    isDark = true,
+                    bg = 0xFF11141A.toInt(),
+                    bgColors = intArrayOf(0xFF11141A.toInt()),
+                    headerBg = 0xFF181C24.toInt(),
+                    surface = 0xFF1B202A.toInt(),
+                    border = 0xFF2C3444.toInt(),
+                    text = 0xFFF1F5FA.toInt(),
+                    subText = 0xFF9AA4B2.toInt(),
+                    accent = 0xFF4C94FF.toInt(),
+                    accentSoft = 0xFF1E2C42.toInt(),
+                    success = 0xFF34D399.toInt(),
+                    successSoft = 0xFF132A23.toInt(),
+                    warning = 0xFFFBBF24.toInt(),
+                    warningSoft = 0xFF332712.toInt(),
+                    danger = 0xFFF87171.toInt(),
+                    dangerSoft = 0xFF361B1D.toInt(),
+                    mutedBg = 0xFF252B35.toInt(),
+                )
+                KeyboardSkinCatalog.ID_MIDNIGHT_AURORA -> ZeroClipTheme(
+                    isDark = true,
+                    bg = 0xFF141B35.toInt(),
+                    bgColors = intArrayOf(0xFF10162B.toInt(), 0xFF192447.toInt(), 0xFF291D45.toInt()),
+                    headerBg = 0xFF171F3F.toInt(),
+                    surface = 0xFF1E274A.toInt(),
+                    border = 0xFF44518E.toInt(),
+                    text = 0xFFF4F7FF.toInt(),
+                    subText = 0xFF9AA7D4.toInt(),
+                    accent = 0xFF7589FF.toInt(),
+                    accentSoft = 0xFF273262.toInt(),
+                    success = 0xFF34D399.toInt(),
+                    successSoft = 0xFF132D34.toInt(),
+                    warning = 0xFFFBBF24.toInt(),
+                    warningSoft = 0xFF332920.toInt(),
+                    danger = 0xFFFDA4AF.toInt(),
+                    dangerSoft = 0xFF3A1D36.toInt(),
+                    mutedBg = 0xFF26305A.toInt(),
+                )
+                KeyboardSkinCatalog.ID_BLUE_WHALE -> ZeroClipTheme(
+                    isDark = false,
+                    bg = 0xFFFAF0E4.toInt(),
+                    bgColors = intArrayOf(0xFFFDF8F1.toInt(), 0xFFFAEEE0.toInt(), 0xFFF4E0CA.toInt()),
+                    headerBg = 0xFFFCF4EA.toInt(),
+                    surface = 0xFFFFFDFA.toInt(),
+                    border = 0xFFE7CEB5.toInt(),
+                    text = 0xFF402A1C.toInt(),
+                    subText = 0xFF8C6549.toInt(),
+                    accent = 0xFFDE8444.toInt(),
+                    accentSoft = 0xFFFBEBD9.toInt(),
+                    success = 0xFF15803D.toInt(),
+                    successSoft = 0xFFECFDF3.toInt(),
+                    warning = 0xFFB45309.toInt(),
+                    warningSoft = 0xFFFFF7E6.toInt(),
+                    danger = 0xFFC6423A.toInt(),
+                    dangerSoft = 0xFFFEF0EC.toInt(),
+                    mutedBg = 0xFFF5E6D4.toInt(),
+                )
+                KeyboardSkinCatalog.ID_GEMINI_VIOLET -> ZeroClipTheme(
+                    isDark = false,
+                    bg = 0xFFF3ECFF.toInt(),
+                    bgColors = intArrayOf(0xFFFAF6FF.toInt(), 0xFFF2EAFF.toInt(), 0xFFE6D9FC.toInt()),
+                    headerBg = 0xFFF7F1FF.toInt(),
+                    surface = 0xFFFFFDFF.toInt(),
+                    border = 0xFFDCD0F8.toInt(),
+                    text = 0xFF281E4A.toInt(),
+                    subText = 0xFF7863A8.toInt(),
+                    accent = 0xFF7D57EA.toInt(),
+                    accentSoft = 0xFFEFE6FF.toInt(),
+                    success = 0xFF059669.toInt(),
+                    successSoft = 0xFFECFDF5.toInt(),
+                    warning = 0xFFB45309.toInt(),
+                    warningSoft = 0xFFFFFBEB.toInt(),
+                    danger = 0xFFCC3E4A.toInt(),
+                    dangerSoft = 0xFFFEF0F2.toInt(),
+                    mutedBg = 0xFFEDE2FC.toInt(),
+                )
+                else -> of(skin.isDark)
+            }
         }
     }
 }
@@ -875,7 +1026,14 @@ object ZeroClipComponents {
     fun createPageRoot(context: Context, theme: ZeroClipTheme): LinearLayout =
         LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(theme.bg)
+            if (theme.bgColors.size >= 2) {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    theme.bgColors.copyOf(),
+                )
+            } else {
+                setBackgroundColor(theme.bg)
+            }
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -902,7 +1060,7 @@ object ZeroClipComponents {
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(theme.surface)
+            setBackgroundColor(theme.headerBg)
             elevation = dp(context, 2).toFloat()
             minimumHeight = dp(context, ZeroClipDefaults.MIN_HEADER_HEIGHT_DP)
             setPadding(dp(context, 12), dp(context, 10), dp(context, 14), dp(context, 10))
@@ -924,7 +1082,12 @@ object ZeroClipComponents {
             minimumWidth = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
             minimumHeight = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
             setPadding(0, 0, 0, 0)
-            background = roundedBg(theme.bg, dpF(context, 10f))
+            background = roundedBg(
+                fillColor = theme.mutedBg,
+                radiusPx = dpF(context, 10f),
+                strokeColor = theme.border,
+                strokeWidthPx = dp(context, 1).coerceAtLeast(1),
+            )
             applyMultiLineStyle(this, ZeroClipDefaults.HEADER_TITLE_SP, ZeroClipDefaults.TITLE_LINE_HEIGHT_MULT, theme.text, bold = true)
             visibility = if (showBack) View.VISIBLE else View.GONE
             setOnClickListener { onBack() }
@@ -960,7 +1123,7 @@ object ZeroClipComponents {
 
     fun createScrollBody(context: Context, theme: ZeroClipTheme): Pair<ScrollView, LinearLayout> {
         val scroll = ScrollView(context).apply {
-            setBackgroundColor(theme.bg)
+            setBackgroundColor(Color.TRANSPARENT)
             isFillViewport = false
             clipToPadding = true
             clipChildren = true
@@ -1537,10 +1700,18 @@ object ZeroClipComponents {
         }
     }
 
-    fun createProgressBar(context: Context, progressPercent: Int): ProgressBar =
+    fun createProgressBar(
+        context: Context,
+        progressPercent: Int,
+        theme: ZeroClipTheme? = null,
+    ): ProgressBar =
         ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = progressPercent.coerceIn(0, 100)
+            if (theme != null) {
+                progressTintList = ColorStateList.valueOf(theme.accent)
+                progressBackgroundTintList = ColorStateList.valueOf(theme.border)
+            }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(context, 6),
@@ -1596,8 +1767,12 @@ object ZeroClipComponents {
         initialPercent: Int,
         onProgressChanged: (Int) -> Unit,
         onStopTracking: (Int) -> Unit,
+        minValue: Int = 0,
+        maxValue: Int = 100,
+        valueFormatter: (Int) -> String = { if (it == 0) "关闭" else "${it}%" },
     ): LinearLayout {
-        val clampedInitial = initialPercent.coerceIn(0, 100)
+        val safeMax = maxValue.coerceAtLeast(minValue + 1)
+        val clampedInitial = initialPercent.coerceIn(minValue, safeMax)
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             minimumHeight = dp(context, ZeroClipDefaults.MIN_ROW_HEIGHT_DP)
@@ -1637,7 +1812,7 @@ object ZeroClipComponents {
         }
 
         val percentView = TextView(context).apply {
-            text = if (clampedInitial == 0) "关闭" else "${clampedInitial}%"
+            text = valueFormatter(clampedInitial)
             gravity = Gravity.END
             applyMultiLineStyle(
                 this,
@@ -1659,8 +1834,8 @@ object ZeroClipComponents {
         val accentTint = ColorStateList.valueOf(theme.accent)
         val trackTint = ColorStateList.valueOf(theme.border)
         val seekBar = SeekBar(context).apply {
-            max = 100
-            progress = clampedInitial
+            max = safeMax - minValue
+            progress = clampedInitial - minValue
             progressTintList = accentTint
             thumbTintList = accentTint
             progressBackgroundTintList = trackTint
@@ -1673,18 +1848,18 @@ object ZeroClipComponents {
             setOnSeekBarChangeListener(
                 object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                        val pct = progress.coerceIn(0, 100)
-                        percentView.text = if (pct == 0) "关闭" else "${pct}%"
+                        val value = (minValue + progress).coerceIn(minValue, safeMax)
+                        percentView.text = valueFormatter(value)
                         if (fromUser) {
-                            onProgressChanged(pct)
+                            onProgressChanged(value)
                         }
                     }
 
                     override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
 
                     override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                        val pct = (seekBar?.progress ?: 0).coerceIn(0, 100)
-                        onStopTracking(pct)
+                        val value = (minValue + (seekBar?.progress ?: 0)).coerceIn(minValue, safeMax)
+                        onStopTracking(value)
                     }
                 },
             )

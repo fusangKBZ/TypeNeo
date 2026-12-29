@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.Gravity
@@ -29,6 +30,9 @@ import com.typeneo.contracts.SubPanelHost
 import com.typeneo.contracts.ThemeTokens
 import com.typeneo.contracts.WriteOutcome
 import com.typeneo.contracts.WriteResult
+import com.typeneo.settings.KeyboardSkinCatalog
+import com.typeneo.settings.KeyboardSkinSpec
+import com.typeneo.settings.PanelSkinPalette
 
 /**
  * Abstraction over Android's system clipboard so panel controllers remain 100% JVM unit-testable.
@@ -37,6 +41,7 @@ interface SystemClipboardPort {
     fun setText(text: String)
     fun getText(): String?
     fun isCurrentClipSensitive(): Boolean = false
+    fun getCurrentClipTimestampMs(): Long? = null
     fun addOnPrimaryClipChangedListener(listener: () -> Unit) {}
     fun removeOnPrimaryClipChangedListener(listener: () -> Unit) {}
 }
@@ -69,6 +74,17 @@ class AndroidSystemClipboard(private val context: Context) : SystemClipboardPort
         }
         extras.getBoolean(key, false) || extras.getBoolean("android.content.extra.IS_SENSITIVE", false)
     }.getOrDefault(false)
+
+    override fun getCurrentClipTimestampMs(): Long? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ts = manager?.primaryClipDescription?.timestamp
+                ?: manager?.primaryClip?.description?.timestamp
+                ?: 0L
+            if (ts > 0L) ts else null
+        } else {
+            null
+        }
+    }.getOrNull()
 
     override fun addOnPrimaryClipChangedListener(listener: () -> Unit) {
         val mgr = manager ?: return
@@ -713,14 +729,59 @@ class ClipboardPanelController(
 // ==================== Programmatic Android Views ====================
 
 internal object PanelTheme {
-    fun bg(tokens: ThemeTokens): Int = if (tokens.isDark) 0xFF161920.toInt() else 0xFFEBEEF2.toInt()
-    fun surface(tokens: ThemeTokens): Int = if (tokens.isDark) 0xFF2B303C.toInt() else 0xFFFFFFFF.toInt()
-    fun fnSurface(tokens: ThemeTokens): Int = if (tokens.isDark) 0xFF21252F.toInt() else 0xFFD4D8DF.toInt()
-    fun border(tokens: ThemeTokens): Int = if (tokens.isDark) 0xFF343B49.toInt() else 0xFFD7DCE4.toInt()
-    fun text(tokens: ThemeTokens): Int = if (tokens.isDark) 0xFFF2F4F8.toInt() else 0xFF1A1D22.toInt()
-    fun sub(tokens: ThemeTokens): Int = if (tokens.isDark) 0xFF7E8796.toInt() else 0xFF88909C.toInt()
-    fun accent(tokens: ThemeTokens): Int = if (tokens.isDark) 0xFF4C94FF.toInt() else 0xFF2B7BF4.toInt()
-    fun accentSoft(tokens: ThemeTokens): Int = if (tokens.isDark) 0x2E4C94FF else 0x1F2B7BF4
+    @Volatile
+    private var activePalette: PanelSkinPalette? = null
+
+    @Volatile
+    private var activeCustomBg: Boolean = false
+
+    fun syncSkin(
+        skin: KeyboardSkinSpec,
+        customBgEnabled: Boolean,
+        effectiveIsDark: Boolean,
+    ) {
+        activeCustomBg = customBgEnabled
+        activePalette = KeyboardSkinCatalog.resolvePanelPalette(
+            skin = skin,
+            customBgEnabled = customBgEnabled,
+            effectiveIsDark = effectiveIsDark,
+        )
+    }
+
+    fun resolve(tokens: ThemeTokens): PanelSkinPalette {
+        val current = activePalette
+        if (current != null && current.isDark == tokens.isDark) {
+            return current
+        }
+        return if (tokens.isDark) {
+            KeyboardSkinCatalog.OBSIDIAN_NIGHT.panel
+        } else {
+            KeyboardSkinCatalog.CLOUD_MIST.panel
+        }
+    }
+
+    fun bg(tokens: ThemeTokens): Int = resolve(tokens).bgSolid
+    fun railBg(tokens: ThemeTokens): Int = resolve(tokens).railBg
+    fun surface(tokens: ThemeTokens): Int = resolve(tokens).surface
+    fun fnSurface(tokens: ThemeTokens): Int = resolve(tokens).fnSurface
+    fun border(tokens: ThemeTokens): Int = resolve(tokens).border
+    fun text(tokens: ThemeTokens): Int = resolve(tokens).text
+    fun sub(tokens: ThemeTokens): Int = resolve(tokens).sub
+    fun accent(tokens: ThemeTokens): Int = resolve(tokens).accent
+    fun accentSoft(tokens: ThemeTokens): Int = resolve(tokens).accentSoft
+    fun onAccent(tokens: ThemeTokens): Int = resolve(tokens).onAccent
+
+    fun panelBackground(tokens: ThemeTokens, opaqueFallback: Boolean = false): Drawable {
+        val p = resolve(tokens)
+        if (opaqueFallback && activeCustomBg) {
+            return GradientDrawable().apply { setColor(p.bgSolid) }
+        }
+        return if (p.bgColors.size >= 2) {
+            GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, p.bgColors.copyOf())
+        } else {
+            GradientDrawable().apply { setColor(p.bgColors.firstOrNull() ?: p.bgSolid) }
+        }
+    }
 
     fun roundedBg(
         color: Int,
@@ -784,7 +845,7 @@ class Numpad123PanelView(
     init {
         val d = resources.displayMetrics.density
         orientation = HORIZONTAL
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
         val pad = PanelTheme.dp(4, d)
         setPadding(pad, pad, pad, PanelTheme.dp(2, d))
 
@@ -835,7 +896,8 @@ class Numpad123PanelView(
             "↵" to { controller.pressEnter(); Unit },
         )
         rightButtons.forEach { (label, action) ->
-            rightCol.addView(makeKey(label, isFn = true, d, action).apply {
+            val isEnter = label == "↵"
+            rightCol.addView(makeKey(label, isFn = true, d, isAccent = isEnter, onClick = action).apply {
                 layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
                     bottomMargin = PanelTheme.dp(4, d)
                 }
@@ -844,16 +906,26 @@ class Numpad123PanelView(
         addView(rightCol)
     }
 
-    private fun makeKey(label: String, isFn: Boolean, d: Float, onClick: () -> Unit): Button =
+    private fun makeKey(
+        label: String,
+        isFn: Boolean,
+        d: Float,
+        isAccent: Boolean = false,
+        onClick: () -> Unit,
+    ): Button =
         PanelTheme.flatButton(
             context = context,
             label = label,
-            textColor = PanelTheme.text(tokens),
-            bgColor = if (isFn) PanelTheme.fnSurface(tokens) else PanelTheme.surface(tokens),
+            textColor = if (isAccent) PanelTheme.onAccent(tokens) else PanelTheme.text(tokens),
+            bgColor = when {
+                isAccent -> PanelTheme.accent(tokens)
+                isFn -> PanelTheme.fnSurface(tokens)
+                else -> PanelTheme.surface(tokens)
+            },
             radiusDp = 7f,
             density = d,
             textSizeSp = if (isFn) 13f else 17f * tokens.keyFontScale,
-            strokeColor = PanelTheme.border(tokens),
+            strokeColor = if (isAccent) null else PanelTheme.border(tokens),
             strokeWidthDp = 0.75f,
             onClick = onClick,
         )
@@ -872,12 +944,12 @@ class SymbolsPanelView(
     init {
         val d = resources.displayMetrics.density
         orientation = HORIZONTAL
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
 
         // Left vertical category rail (56dp) matching CandidateExpandedPanelView
         val leftRail = LinearLayout(context).apply {
             orientation = VERTICAL
-            setBackgroundColor(if (tokens.isDark) 0xFF1D212A.toInt() else 0xFFF0F3F8.toInt())
+            setBackgroundColor(PanelTheme.railBg(tokens))
             val rp = PanelTheme.dp(4, d)
             setPadding(rp, PanelTheme.dp(6, d), rp, PanelTheme.dp(6, d))
             layoutParams = LayoutParams(PanelTheme.dp(56, d), LayoutParams.MATCH_PARENT)
@@ -925,8 +997,8 @@ class SymbolsPanelView(
         railList.removeAllViews()
         controller.categoryNames().forEach { cat ->
             val active = cat == controller.activeCategory
-            val activeBg = if (tokens.isDark) 0xFF2B303C.toInt() else 0xFFFFFFFF.toInt()
-            val activeText = if (tokens.isDark) 0xFF4C94FF.toInt() else 0xFF1B5FE6.toInt()
+            val activeBg = PanelTheme.surface(tokens)
+            val activeText = PanelTheme.accent(tokens)
             railList.addView(PanelTheme.flatButton(
                 context = context,
                 label = cat,
@@ -935,6 +1007,8 @@ class SymbolsPanelView(
                 radiusDp = 8f,
                 density = d,
                 textSizeSp = 12f,
+                strokeColor = if (active) PanelTheme.border(tokens) else null,
+                strokeWidthDp = 0.6f,
                 padHDp = 4,
                 padVDp = 2,
             ) {
@@ -951,11 +1025,13 @@ class SymbolsPanelView(
         lockBtn.text = if (controller.continuousLock) "🔒连续" else "连续"
         PanelTheme.applyFlatStyle(lockBtn)
         lockBtn.setPadding(PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d))
-        lockBtn.setTextColor(if (controller.continuousLock) 0xFF1B5FE6.toInt() else PanelTheme.sub(tokens))
+        lockBtn.setTextColor(if (controller.continuousLock) PanelTheme.accent(tokens) else PanelTheme.sub(tokens))
         lockBtn.background = PanelTheme.roundedBg(
             if (controller.continuousLock) PanelTheme.accentSoft(tokens) else PanelTheme.surface(tokens),
             8f,
             d,
+            strokeColor = if (controller.continuousLock) null else PanelTheme.border(tokens),
+            strokeWidthDp = 0.6f,
         )
 
         grid.removeAllViews()
@@ -1019,7 +1095,7 @@ class EmojiPanelView(
     init {
         val d = resources.displayMetrics.density
         orientation = VERTICAL
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
         val pad = PanelTheme.dp(6, d)
         setPadding(pad, pad, pad, PanelTheme.dp(4, d))
 
@@ -1050,6 +1126,8 @@ class EmojiPanelView(
             radiusDp = 6f,
             density = d,
             textSizeSp = 14f,
+            strokeColor = PanelTheme.border(tokens),
+            strokeWidthDp = 0.6f,
             padHDp = 12,
         ) { controller.pressBackspace() }.apply {
             layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d))
@@ -1093,11 +1171,13 @@ class EmojiPanelView(
             tabsRow.addView(PanelTheme.flatButton(
                 context = context,
                 label = cat,
-                textColor = if (active) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens),
+                textColor = if (active) PanelTheme.onAccent(tokens) else PanelTheme.sub(tokens),
                 bgColor = if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
                 radiusDp = 999f,
                 density = d,
                 textSizeSp = 12f,
+                strokeColor = if (active) null else PanelTheme.border(tokens),
+                strokeWidthDp = 0.6f,
                 padHDp = 10,
                 padVDp = 2,
             ) {
@@ -1130,7 +1210,7 @@ class CursorPanelView(
     init {
         val d = resources.displayMetrics.density
         orientation = HORIZONTAL
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
         val pad = PanelTheme.dp(8, d)
         setPadding(pad, pad, pad, pad)
 
@@ -1196,7 +1276,7 @@ class CursorPanelView(
         PanelTheme.flatButton(
             context = context,
             label = state.label,
-            textColor = if (state.active) 0xFFFFFFFF.toInt() else PanelTheme.text(tokens),
+            textColor = if (state.active) PanelTheme.onAccent(tokens) else PanelTheme.text(tokens),
             bgColor = if (state.active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
             radiusDp = 9f,
             density = d,
@@ -1216,7 +1296,7 @@ class CursorPanelView(
 class ClipboardPanelView(
     context: Context,
     private val controller: ClipboardPanelController,
-    private val tokens: ThemeTokens,
+    private var tokens: ThemeTokens,
     private val onSyncSystemClipboard: (() -> Unit)? = null,
     private val systemClipboardProvider: (() -> String?)? = null,
     private val currentInputTextProvider: (() -> String?)? = null,
@@ -1225,13 +1305,14 @@ class ClipboardPanelView(
 
     private val tabsRow = LinearLayout(context).apply { orientation = HORIZONTAL }
     private val clearBtn = Button(context)
+    private var syncBtn: Button? = null
     private val listContainer = LinearLayout(context).apply { orientation = VERTICAL }
     private var openSwipeCard: View? = null
 
     init {
         val d = resources.displayMetrics.density
         orientation = VERTICAL
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
         val pad = PanelTheme.dp(6, d)
         setPadding(pad, pad, pad, PanelTheme.dp(4, d))
 
@@ -1246,7 +1327,7 @@ class ClipboardPanelView(
             layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
         })
         if (onSyncSystemClipboard != null) {
-            header.addView(PanelTheme.flatButton(
+            val btn = PanelTheme.flatButton(
                 context = context,
                 label = "同步系统",
                 textColor = PanelTheme.accent(tokens),
@@ -1262,7 +1343,9 @@ class ClipboardPanelView(
                 layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
                     marginEnd = PanelTheme.dp(5, d)
                 }
-            })
+            }
+            syncBtn = btn
+            header.addView(btn)
         }
         clearBtn.apply {
             PanelTheme.applyFlatStyle(this)
@@ -1295,6 +1378,27 @@ class ClipboardPanelView(
         render()
     }
 
+    fun updateTokens(newTokens: ThemeTokens) {
+        tokens = newTokens
+        val d = resources.displayMetrics.density
+        background = PanelTheme.panelBackground(tokens)
+        syncBtn?.apply {
+            setTextColor(PanelTheme.accent(tokens))
+            background = PanelTheme.roundedBg(PanelTheme.accentSoft(tokens), 6f, d)
+        }
+        clearBtn.apply {
+            setTextColor(PanelTheme.sub(tokens))
+            background = PanelTheme.roundedBg(
+                PanelTheme.surface(tokens),
+                6f,
+                d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.75f,
+            )
+        }
+        render()
+    }
+
     fun render() {
         val d = resources.displayMetrics.density
         openSwipeCard = null
@@ -1309,11 +1413,13 @@ class ClipboardPanelView(
             tabsRow.addView(PanelTheme.flatButton(
                 context = context,
                 label = label,
-                textColor = if (active) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens),
+                textColor = if (active) PanelTheme.onAccent(tokens) else PanelTheme.sub(tokens),
                 bgColor = if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
                 radiusDp = 999f,
                 density = d,
                 textSizeSp = 12f,
+                strokeColor = if (active) null else PanelTheme.border(tokens),
+                strokeWidthDp = 0.6f,
                 padHDp = 10,
                 padVDp = 2,
             ) {
@@ -1362,7 +1468,13 @@ class ClipboardPanelView(
             val card = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = PanelTheme.roundedBg(PanelTheme.surface(tokens), 10f, d)
+                background = PanelTheme.roundedBg(
+                    PanelTheme.surface(tokens),
+                    10f,
+                    d,
+                    strokeColor = PanelTheme.border(tokens),
+                    strokeWidthDp = 0.6f,
+                )
                 setPadding(PanelTheme.dp(10, d), PanelTheme.dp(8, d), PanelTheme.dp(10, d), PanelTheme.dp(8, d))
             }
             val textView = TextView(context).apply {
@@ -1494,7 +1606,13 @@ class ClipboardPanelView(
             val card = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = PanelTheme.roundedBg(PanelTheme.surface(tokens), 10f, d)
+                background = PanelTheme.roundedBg(
+                    PanelTheme.surface(tokens),
+                    10f,
+                    d,
+                    strokeColor = PanelTheme.border(tokens),
+                    strokeWidthDp = 0.6f,
+                )
                 setPadding(PanelTheme.dp(11, d), PanelTheme.dp(9, d), PanelTheme.dp(11, d), PanelTheme.dp(9, d))
             }
             card.addView(TextView(context).apply {
@@ -1540,9 +1658,9 @@ class ClipboardPanelView(
             clipToOutline = true
         }
 
-        // Left revealed layer ("+ 常用")
-        if (enableRightAddFrequent) {
-            row.addView(TextView(context).apply {
+        // Left revealed layer ("+ 常用") — hidden while idle so translucent frosted cards never bleed neon green
+        val addLayer: TextView? = if (enableRightAddFrequent) {
+            TextView(context).apply {
                 text = "+ 常用"
                 textSize = 12f
                 typeface = android.graphics.Typeface.DEFAULT_BOLD
@@ -1550,14 +1668,17 @@ class ClipboardPanelView(
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
                 setPadding(PanelTheme.dp(14, d), 0, 0, 0)
                 setBackgroundColor(0xFF10B981.toInt())
+                visibility = View.INVISIBLE
                 layoutParams = android.widget.FrameLayout.LayoutParams(
                     LayoutParams.MATCH_PARENT,
                     LayoutParams.MATCH_PARENT,
                 )
-            })
+            }.also { row.addView(it) }
+        } else {
+            null
         }
 
-        // Right revealed red "删除" button
+        // Right revealed red "删除" button — hidden while idle so translucent frosted cards never bleed red/ghost text
         val delBtn = TextView(context).apply {
             text = "删除"
             textSize = 12.5f
@@ -1565,6 +1686,7 @@ class ClipboardPanelView(
             setTextColor(0xFFFFFFFF.toInt())
             gravity = Gravity.CENTER
             setBackgroundColor(0xFFEF4444.toInt())
+            visibility = View.INVISIBLE
             layoutParams = android.widget.FrameLayout.LayoutParams(
                 deleteWidthPx.toInt(),
                 LayoutParams.MATCH_PARENT,
@@ -1573,6 +1695,23 @@ class ClipboardPanelView(
             setOnClickListener { onDeleteClick() }
         }
         row.addView(delBtn)
+
+        fun syncRevealVisibility(tx: Float) {
+            addLayer?.visibility = if (tx > 1f) View.VISIBLE else View.INVISIBLE
+            delBtn.visibility = if (tx < -1f) View.VISIBLE else View.INVISIBLE
+        }
+
+        fun animateCardTo(v: View, targetTx: Float, durationMs: Long) {
+            v.animate().cancel()
+            if (targetTx != 0f) {
+                syncRevealVisibility(targetTx)
+            }
+            v.animate()
+                .translationX(targetTx)
+                .setDuration(durationMs)
+                .withEndAction { syncRevealVisibility(v.translationX) }
+                .start()
+        }
 
         var downX = 0f
         var downY = 0f
@@ -1583,9 +1722,21 @@ class ClipboardPanelView(
             when (ev.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
                     if (openSwipeCard != null && openSwipeCard !== v) {
-                        openSwipeCard?.animate()?.translationX(0f)?.setDuration(140)?.start()
+                        val prev = openSwipeCard
                         openSwipeCard = null
+                        prev?.animate()?.cancel()
+                        prev?.animate()?.translationX(0f)?.setDuration(140)?.withEndAction {
+                            if (prev.translationX == 0f) {
+                                (prev.parent as? android.widget.FrameLayout)?.let { prevRow ->
+                                    for (i in 0 until prevRow.childCount) {
+                                        val child = prevRow.getChildAt(i)
+                                        if (child !== prev) child.visibility = View.INVISIBLE
+                                    }
+                                }
+                            }
+                        }?.start()
                     }
+                    v.animate().cancel()
                     downX = ev.rawX
                     downY = ev.rawY
                     startTx = v.translationX
@@ -1604,6 +1755,7 @@ class ClipboardPanelView(
                         val maxRight = if (enableRightAddFrequent) addTriggerPx * 1.35f else 0f
                         val nextTx = (startTx + dx).coerceIn(-deleteWidthPx * 1.15f, maxRight)
                         v.translationX = nextTx
+                        syncRevealVisibility(nextTx)
                         return@setOnTouchListener true
                     }
                     false
@@ -1615,16 +1767,16 @@ class ClipboardPanelView(
                         val tx = v.translationX
                         when {
                             enableRightAddFrequent && tx >= addTriggerPx -> {
-                                v.animate().translationX(0f).setDuration(160).start()
+                                animateCardTo(v, 0f, 160)
                                 openSwipeCard = null
                                 onRightSwipeAddFrequent()
                             }
                             tx <= -deleteWidthPx * 0.45f -> {
-                                v.animate().translationX(-deleteWidthPx).setDuration(150).start()
+                                animateCardTo(v, -deleteWidthPx, 150)
                                 openSwipeCard = v
                             }
                             else -> {
-                                v.animate().translationX(0f).setDuration(150).start()
+                                animateCardTo(v, 0f, 150)
                                 if (openSwipeCard === v) openSwipeCard = null
                             }
                         }
@@ -1633,7 +1785,7 @@ class ClipboardPanelView(
                     }
                     if (ev.actionMasked == android.view.MotionEvent.ACTION_UP) {
                         if (kotlin.math.abs(v.translationX) > 4f) {
-                            v.animate().translationX(0f).setDuration(140).start()
+                            animateCardTo(v, 0f, 140)
                             if (openSwipeCard === v) openSwipeCard = null
                         } else {
                             onTap()

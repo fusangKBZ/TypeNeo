@@ -6,6 +6,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -26,10 +27,10 @@ sealed interface DailyHotwordsSyncResult {
 }
 
 /**
- * Fetches daily trending hot words & memes from public boards (Baidu HotBoard, Toutiao HotBoard,
- * Bilibili Hotword, plus an optional custom mirror URL), extracts clean 2..=6 pure Hanzi terms,
- * encodes them locally with [HanziXiaoheEncoder], and replaces the dedicated `daily_hotwords.tnshd1`
- * shard.
+ * Fetches daily trending hot words & memes from public boards (Bilibili Hotword, Douyin HotSearch,
+ * Baidu HotBoard, Toutiao HotBoard, plus an optional custom mirror URL), extracts clean 2..=6 pure
+ * Hanzi terms, merges them into a 30-day rolling pool with noise filtering, encodes them locally
+ * with [HanziXiaoheEncoder], and replaces the dedicated `daily_hotwords.tnshd1` shard.
  *
  * Strictly opt-in (`dailyHotwordsEnabled` defaults to `false`). Never throws uncaught exceptions.
  */
@@ -77,11 +78,16 @@ class DailyHotwordsUpdater(
         return try {
             val repo = dictRepositoryProvider()
                 ?: return DailyHotwordsSyncResult.Failed("词库引擎尚未就绪")
-            val (lines, succeeded, lastError) = fetchMergedLines()
-            if (succeeded.isEmpty() && lines.isEmpty()) {
+            val poolFile = File(File(context.filesDir, "shards"), POOL_FILE_NAME)
+            val existingPool = loadRollingPool(poolFile)
+            val (freshTerms, succeeded, lastError) = fetchMergedTerms()
+            if (succeeded.isEmpty() && freshTerms.isEmpty()) {
                 val msg = if (lastError.isNotBlank()) "未能获取热词：$lastError" else "未从热搜源提取到有效中文词条"
                 return DailyHotwordsSyncResult.Failed(msg)
             }
+            val now = clockMs()
+            val merged = mergeRollingPool(existingPool, freshTerms, now)
+            val lines = rankAndFormatHotwordLines(merged.map { it.word }, encoder, MAX_TERMS)
             if (lines.isEmpty()) {
                 return DailyHotwordsSyncResult.Failed("提取到的热词无法完成双拼编码")
             }
@@ -96,7 +102,7 @@ class DailyHotwordsUpdater(
                     if (!prefsStore.dailyHotwordsEnabled.value) {
                         repo.setDailyHotwordsShardEnabled(false)
                     }
-                    val now = clockMs()
+                    saveRollingPoolAtomically(poolFile, merged)
                     prefsStore.recordDailyHotwordsSync(now, res.wordCount)
                     DailyHotwordsSyncResult.Updated(
                         wordCount = res.wordCount,
@@ -113,13 +119,19 @@ class DailyHotwordsUpdater(
         }
     }
 
+    internal data class RawFetchOutcome(
+        val terms: List<String>,
+        val succeededSources: List<String>,
+        val lastError: String,
+    )
+
     internal data class FetchOutcome(
         val lines: List<String>,
         val succeededSources: List<String>,
         val lastError: String,
     )
 
-    internal fun fetchMergedLines(): FetchOutcome {
+    internal fun fetchMergedTerms(): RawFetchOutcome {
         val activeSources = buildList {
             val customUrl = prefsStore.dailyHotwordsCustomUrl.value.trim()
             if (customUrl.startsWith("http://") || customUrl.startsWith("https://")) {
@@ -140,12 +152,36 @@ class DailyHotwordsUpdater(
                 mergedRaw.addAll(extracted)
             }
         }
-        val lines = if (mergedRaw.isEmpty()) {
+        return RawFetchOutcome(mergedRaw.toList(), succeeded, lastError)
+    }
+
+    internal fun fetchMergedLines(): FetchOutcome {
+        val raw = fetchMergedTerms()
+        val lines = if (raw.terms.isEmpty()) {
             emptyList()
         } else {
-            rankAndFormatHotwordLines(mergedRaw.toList(), encoder, MAX_TERMS)
+            rankAndFormatHotwordLines(raw.terms, encoder, MAX_TERMS)
         }
-        return FetchOutcome(lines, succeeded, lastError)
+        return FetchOutcome(lines, raw.succeededSources, raw.lastError)
+    }
+
+    private fun loadRollingPool(poolFile: File): List<RollingHotwordEntry> =
+        runCatching {
+            if (!poolFile.isFile) emptyList() else parseRollingPool(poolFile.readText(Charsets.UTF_8))
+        }.getOrDefault(emptyList())
+
+    private fun saveRollingPoolAtomically(poolFile: File, entries: List<RollingHotwordEntry>) {
+        runCatching {
+            val parent = poolFile.parentFile ?: return
+            if (!parent.exists()) parent.mkdirs()
+            val tmp = File(parent, "${poolFile.name}.tmp")
+            val json = serializeRollingPool(entries)
+            tmp.writeText(json, Charsets.UTF_8)
+            if (!tmp.renameTo(poolFile)) {
+                poolFile.writeText(json, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
     }
 
     private fun fetchBody(url: String): String {
@@ -173,23 +209,35 @@ class DailyHotwordsUpdater(
         }
     }
 
+    internal data class RollingHotwordEntry(
+        val word: String,
+        val lastSeenMs: Long,
+        val hits: Int,
+    )
+
     companion object {
         const val SHARD_FILE_NAME: String = "daily_hotwords.tnshd1"
+        const val POOL_FILE_NAME: String = "daily_hotwords_pool.json"
         const val REFRESH_INTERVAL_MS: Long = 24L * 3600L * 1000L
-        const val MAX_TERMS: Int = 400
+        const val POOL_TTL_MS: Long = 30L * 24L * 3600L * 1000L
+        const val MAX_TERMS: Int = 600
+        const val MAX_POOL_TERMS: Int = 800
         const val FREQ_MAX: Int = 1100
         const val FREQ_MIN: Int = 500
+        private const val DAY_MS: Long = 24L * 3600L * 1000L
         private const val MAX_RESPONSE_BYTES: Long = 2L * 1024L * 1024L
 
         val DEFAULT_SOURCES: List<HotwordSource> = listOf(
+            HotwordSource("B站热搜", "https://s.search.bilibili.com/main/hotword"),
+            HotwordSource("抖音热榜", "https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/"),
             HotwordSource("百度热搜", "https://top.baidu.com/api/board?platform=wise&tab=realtime"),
             HotwordSource("头条热榜", "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"),
-            HotwordSource("B站热搜", "https://s.search.bilibili.com/main/hotword"),
         )
 
         private val PURE_HANZI_2_6 = Regex("^[\\u4e00-\\u9fff]{2,6}$")
         private val SPLIT_DELIMS = Regex("[《》「」『』“”\"'‘’：:，,！!？?·•、；;。()（）\\[\\]【】<>\\s/\\\\|—–\\-~]+")
         private val NON_HANZI_CHUNK = Regex("[^\\u4e00-\\u9fff]+")
+        private val YAML_KV_LINE = Regex("^[A-Za-z_][A-Za-z0-9_.-]*\\s*:")
 
         private val STOPWORDS: Set<String> = setOf(
             "视频", "图片", "新闻", "头条", "最新", "刚刚", "突发", "快讯",
@@ -200,10 +248,36 @@ class DailyHotwordsUpdater(
             "什么", "怎么", "为何", "为什么", "如何", "哪些", "这个", "那个",
             "正在", "已经", "开始", "结束", "发生", "出现", "表示", "认为",
             "发现", "引发", "关注", "话题", "热搜", "榜单", "排行", "置顶",
+            "版本", "代码", "媒体", "专家", "事件", "政策", "超市", "胜利",
+            "来了", "澄清", "激发", "中方", "万元", "万行", "上新", "两新",
         )
 
         private val REJECT_PREFIXES: List<String> = listOf(
             "独家", "最新", "刚刚", "突发", "官方", "央视", "人民日报", "新华社", "快讯",
+        )
+
+        private val LEADING_NOISE_CHARS: Set<Char> = setOf(
+            '的', '了', '着', '过', '吗', '呢', '吧', '呀', '啊', '这', '那',
+            '被', '把', '将', '因', '为', '向', '从', '对', '与', '和', '及',
+            '或', '但', '却', '仍', '已', '遭', '获', '称', '系', '拟', '曝',
+            '疑', '致', '引', '促', '让', '使', '给', '在', '于', '至', '由',
+            '按', '据', '年', '月', '日', '名', '个', '位', '条', '项', '次',
+            '股', '元', '万', '亿', '负', '越',
+        )
+
+        private val TRAILING_NOISE_CHARS: Set<Char> = setOf(
+            '的', '了', '吗', '呢', '呀', '啊', '这', '那', '要', '把', '被',
+            '将', '因', '为', '与', '和', '及', '或', '而', '但', '却', '仍',
+            '称', '系', '拟', '遭', '开',
+        )
+
+        private val NOISE_SUBSTRINGS: List<String> = listOf(
+            "被判", "被传", "被查", "被抓", "遭开", "才知", "需一", "暗藏",
+            "出现这", "系谣言", "确认", "通报", "发布", "宣布", "启动", "介入",
+            "败诉", "成年了", "倒地", "盘点", "致歉", "失联", "身亡", "遇难",
+            "获刑", "落马", "免职", "辞职", "刑拘", "宣判", "冲上", "登上",
+            "回应称", "事关", "一场", "一个", "一名", "一位", "一项", "一次",
+            "就叫", "是为了", "递晚", "权衡",
         )
 
         fun isDailyHotwordsShard(shardIdOrPath: String): Boolean {
@@ -248,19 +322,109 @@ class DailyHotwordsUpdater(
             return out.toList()
         }
 
-        private fun isAllowedTerm(term: String): Boolean {
+        internal fun isAllowedTerm(term: String): Boolean {
             if (!PURE_HANZI_2_6.matches(term)) return false
             if (term in STOPWORDS) return false
+            if (term.first() in LEADING_NOISE_CHARS) return false
+            if (term.last() in TRAILING_NOISE_CHARS) return false
             if (REJECT_PREFIXES.any { term.startsWith(it) }) return false
+            if (NOISE_SUBSTRINGS.any { term.contains(it) }) return false
             return true
         }
 
+        internal fun mergeRollingPool(
+            existing: List<RollingHotwordEntry>,
+            freshTerms: List<String>,
+            nowMs: Long,
+            ttlMs: Long = POOL_TTL_MS,
+            maxPoolSize: Int = MAX_POOL_TERMS,
+        ): List<RollingHotwordEntry> {
+            val entriesByWord = LinkedHashMap<String, RollingHotwordEntry>()
+            for (entry in existing) {
+                val word = entry.word.trim()
+                if (word.isEmpty()) continue
+                if (nowMs - entry.lastSeenMs > ttlMs) continue
+                if (!isAllowedTerm(word)) continue
+                val prev = entriesByWord[word]
+                val safeHits = entry.hits.coerceAtLeast(1)
+                if (prev == null) {
+                    entriesByWord[word] = RollingHotwordEntry(word, entry.lastSeenMs, safeHits)
+                } else {
+                    entriesByWord[word] = RollingHotwordEntry(
+                        word = word,
+                        lastSeenMs = maxOf(prev.lastSeenMs, entry.lastSeenMs),
+                        hits = maxOf(prev.hits, safeHits),
+                    )
+                }
+            }
+
+            val freshOrder = LinkedHashMap<String, Int>()
+            val uniqueFresh = LinkedHashSet<String>()
+            for (raw in freshTerms) {
+                for (term in cleanAndSegmentHotTerm(raw)) {
+                    if (uniqueFresh.add(term)) {
+                        freshOrder[term] = freshOrder.size
+                    }
+                }
+            }
+            for (term in uniqueFresh) {
+                val prev = entriesByWord[term]
+                if (prev == null) {
+                    entriesByWord[term] = RollingHotwordEntry(word = term, lastSeenMs = nowMs, hits = 1)
+                } else {
+                    entriesByWord[term] = RollingHotwordEntry(
+                        word = term,
+                        lastSeenMs = nowMs,
+                        hits = prev.hits + 1,
+                    )
+                }
+            }
+
+            return entriesByWord.values
+                .sortedWith(
+                    compareByDescending<RollingHotwordEntry> { it.lastSeenMs / DAY_MS }
+                        .thenByDescending { it.hits }
+                        .thenBy { freshOrder[it.word] ?: Int.MAX_VALUE },
+                )
+                .take(maxPoolSize)
+        }
+
+        internal fun serializeRollingPool(entries: List<RollingHotwordEntry>): String {
+            val arr = JSONArray()
+            for (entry in entries) {
+                val obj = JSONObject()
+                obj.put("w", entry.word)
+                obj.put("t", entry.lastSeenMs)
+                obj.put("h", entry.hits)
+                arr.put(obj)
+            }
+            return arr.toString()
+        }
+
+        internal fun parseRollingPool(raw: String): List<RollingHotwordEntry> = runCatching {
+            val trimmed = raw.trimStart('\uFEFF').trim()
+            if (!trimmed.startsWith("[")) return emptyList()
+            val arr = JSONArray(trimmed)
+            val out = ArrayList<RollingHotwordEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val word = optNonNullString(obj, "w")?.trim().orEmpty()
+                val lastSeenMs = obj.optLong("t", 0L)
+                val hits = obj.optInt("h", 0)
+                if (word.isNotEmpty() && lastSeenMs > 0L && hits >= 1) {
+                    out.add(RollingHotwordEntry(word = word, lastSeenMs = lastSeenMs, hits = hits))
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
+
         /**
-         * Parses Baidu HotBoard, Toutiao HotBoard, Bilibili Hotword, generic JSON arrays,
-         * or plain newline-delimited text into cleaned 2..=6 char pure Hanzi terms.
+         * Parses Bilibili Hotword, Douyin HotSearch, Baidu HotBoard, Toutiao HotBoard, generic
+         * JSON arrays, Rime `.dict.yaml` dictionaries, or plain newline-delimited text into cleaned
+         * 2..=6 char pure Hanzi terms.
          */
         fun extractHotTermsFromJson(payload: String): List<String> {
-            val trimmed = payload.trim()
+            val trimmed = payload.trimStart('\uFEFF').trim()
             if (trimmed.isEmpty()) return emptyList()
 
             val rawCandidates = LinkedHashSet<String>()
@@ -277,11 +441,26 @@ class DailyHotwordsUpdater(
             }
 
             if (!parsedAsJson) {
-                // Plain newline text fallback (for custom mirror URLs)
-                for (line in trimmed.lineSequence()) {
-                    val t = line.trim().substringBefore('\t').trim()
-                    if (t.isNotEmpty() && !t.startsWith("#")) {
-                        rawCandidates.add(t)
+                // Support Rime `.dict.yaml` headers (`---` ... `...`) and plain newline text fallback
+                val lines = trimmed.lines()
+                val yamlStartIdx = lines.indexOfFirst { it.trim() == "---" }
+                val yamlEndIdx = if (yamlStartIdx >= 0) {
+                    lines.drop(yamlStartIdx + 1).indexOfFirst { it.trim() == "..." }
+                        .takeIf { it >= 0 }
+                        ?.let { yamlStartIdx + 1 + it }
+                        ?: -1
+                } else {
+                    -1
+                }
+                val startLineIdx = if (yamlEndIdx >= 0) yamlEndIdx + 1 else 0
+                for (i in startLineIdx until lines.size) {
+                    val rawLine = lines[i].trim()
+                    if (rawLine.isEmpty() || rawLine.startsWith("#")) continue
+                    if (rawLine == "---" || rawLine == "...") continue
+                    if (YAML_KV_LINE.containsMatchIn(rawLine)) continue
+                    val term = rawLine.substringBefore('\t').trim()
+                    if (term.isNotEmpty()) {
+                        rawCandidates.add(term)
                     }
                 }
             }
@@ -305,8 +484,9 @@ class DailyHotwordsUpdater(
                         extractFromBaiduContentArray(content, out)
                     }
                 }
-                // Optional nested list/items inside data object
+                // Optional nested list/word_list inside data object
                 dataObj.optJSONArray("list")?.let { extractFromArray(it, out) }
+                dataObj.optJSONArray("word_list")?.let { extractFromArray(it, out) }
             }
 
             // 2. Toutiao HotBoard: data[*].Title (or generic data[*])
@@ -321,7 +501,13 @@ class DailyHotwordsUpdater(
                 extractFromArray(listArr, out)
             }
 
-            // 4. Generic top-level words / items arrays
+            // 4. Douyin HotSearch: word_list[*].word
+            val wordListArr = root.optJSONArray("word_list")
+            if (wordListArr != null) {
+                extractFromArray(wordListArr, out)
+            }
+
+            // 5. Generic top-level words / items arrays
             root.optJSONArray("words")?.let { extractFromArray(it, out) }
             root.optJSONArray("items")?.let { extractFromArray(it, out) }
         }

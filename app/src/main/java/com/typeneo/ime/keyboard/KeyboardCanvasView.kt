@@ -2,9 +2,11 @@ package com.typeneo.ime.keyboard
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Shader
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -17,6 +19,8 @@ import com.typeneo.contracts.KeyboardHeightTier
 import com.typeneo.contracts.LayoutPref
 import com.typeneo.contracts.SubPanelId
 import com.typeneo.contracts.SylRailPolicy
+import com.typeneo.settings.KeyboardSkinCatalog
+import com.typeneo.settings.KeyboardSkinSpec
 import uniffi.rust_ime_core.SyllableOption
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -428,6 +432,7 @@ interface KeyboardEventListener {
     fun onIdleLeftSwipeBlocked()
     fun onBackspaceClearAllHostText() {}
     fun onToggleLanguage()
+    fun onLangToggleSwipeUpClipboard() {}
     fun onOpenSubPanel(panelId: SubPanelId)
     fun onEnterOrResetKey()
     fun onEnterSwipeUpSend() {}
@@ -554,13 +559,16 @@ class KeyboardCanvasView @JvmOverloads constructor(
             }
         }
 
-    var keyFontScale: Float = 1.0f
+    var skin: KeyboardSkinSpec = KeyboardSkinCatalog.CLOUD_MIST
         set(value) {
-            field = value.coerceIn(0.8f, 1.35f)
-            invalidate()
+            if (field.id != value.id) {
+                field = value
+                cachedEnterGradSkinId = null
+                invalidate()
+            }
         }
 
-    var isComposing: Boolean = false
+    var useTransparentBackdrop: Boolean = false
         set(value) {
             if (field != value) {
                 field = value
@@ -568,9 +576,57 @@ class KeyboardCanvasView @JvmOverloads constructor(
             }
         }
 
+    var keyOpacity: Float = 1.0f
+        set(value) {
+            val clamped = value.coerceIn(KeyboardSkinCatalog.MIN_KEY_OPACITY, KeyboardSkinCatalog.MAX_KEY_OPACITY)
+            if (field != clamped) {
+                field = clamped
+                invalidate()
+            }
+        }
+
+    var customBgActive: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    var effectiveIsDark: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    internal var invalidateCountForTest: Int = 0
+    internal var syllableRebuildCountForTest: Int = 0
+
+    var keyFontScale: Float = 1.0f
+        set(value) {
+            val coerced = value.coerceIn(0.8f, 1.35f)
+            if (field == coerced) return
+            field = coerced
+            invalidateCountForTest++
+            invalidate()
+        }
+
+    var isComposing: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidateCountForTest++
+                invalidate()
+            }
+        }
+
     var enterLabel: String = "换行"
         set(value) {
+            if (field == value) return
             field = value
+            invalidateCountForTest++
             invalidate()
         }
 
@@ -578,8 +634,11 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
     var syllableOptions: List<SyllableOption> = emptyList()
         set(value) {
+            if (field == value) return
             field = value
+            syllableRebuildCountForTest++
             rebuildSyllableHits()
+            invalidateCountForTest++
             invalidate()
         }
 
@@ -656,10 +715,23 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val keyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val keyStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = (1.1f * density).coerceAtLeast(1f)
+    }
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val enterGradPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val sparkleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val sparkleLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private var cachedEnterGradSkinId: String? = null
+    private var cachedEnterGradLeft: Float = -1f
+    private var cachedEnterGradTop: Float = -1f
+    private var cachedEnterGradRight: Float = -1f
+    private var cachedEnterGradBottom: Float = -1f
+    private var cachedEnterGradShader: LinearGradient? = null
     private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -887,20 +959,96 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val bgColor = if (isDark) 0xFF161920.toInt() else 0xFFEBEEF2.toInt()
-        val railColor = if (isDark) 0xFF1D212A.toInt() else 0xFFF4F6F8.toInt()
-        val keyNormal = if (isDark) 0xFF2B303C.toInt() else 0xFFFFFFFF.toInt()
-        val keyFn = if (isDark) 0xFF21252F.toInt() else 0xFFD4D8DF.toInt()
-        val keyPress = if (isDark) 0xFF394050.toInt() else 0xFFE2E6EC.toInt()
-        val keyFnPress = if (isDark) 0xFF2F3543.toInt() else 0xFFC3C8D1.toInt()
-        val textColor = if (isDark) 0xFFF2F4F8.toInt() else 0xFF1A1D22.toInt()
-        val subColor = if (isDark) 0xFF7E8796.toInt() else 0xFF88909C.toInt()
-        val accent = if (isDark) 0xFF4C94FF.toInt() else 0xFF2B7BF4.toInt()
-        val accentSoft = if (isDark) 0x2E4C94FF else 0x1F2B7BF4
-        val shadowColor = if (isDark) 0x73000000 else 0x29000000
+        val useCustom = customBgActive
+        val darkTextMode = if (useCustom) !effectiveIsDark else !skin.isDark
+        val bgColor = if (useCustom) {
+            if (effectiveIsDark) 0xFF161920.toInt() else 0xFFEBEEF2.toInt()
+        } else {
+            skin.bgColors.firstOrNull() ?: 0xFFEEF1F5.toInt()
+        }
+        val baseRailColor = if (useCustom) {
+            if (effectiveIsDark) 0xFF1D212A.toInt() else 0xFFF4F6F8.toInt()
+        } else {
+            skin.railBg
+        }
+        val baseKeyNormal = if (useCustom) {
+            if (effectiveIsDark) 0xFF202633.toInt() else 0xFFFFFFFF.toInt()
+        } else {
+            skin.keyNormal
+        }
+        val baseKeyFn = if (useCustom) {
+            if (effectiveIsDark) 0xFF171B24.toInt() else 0xFFE3E7EE.toInt()
+        } else {
+            skin.keyFn
+        }
+        val baseKeyPress = if (useCustom) {
+            if (effectiveIsDark) 0xFF343C4D.toInt() else 0xFFE2E6EC.toInt()
+        } else {
+            skin.keyPress
+        }
+        val baseKeyFnPress = if (useCustom) {
+            if (effectiveIsDark) 0xFF262D3B.toInt() else 0xFFC8CDD6.toInt()
+        } else {
+            skin.keyFnPress
+        }
+        val keyStrokeColor = if (useCustom) {
+            if (effectiveIsDark) 0x33FFFFFF else 0x33000000
+        } else {
+            skin.keyStroke
+        }
+        val keyFnStrokeColor = if (useCustom) {
+            if (effectiveIsDark) 0x26FFFFFF else 0x2E000000
+        } else {
+            skin.keyFnStroke
+        }
+        val textColor = if (useCustom) {
+            if (effectiveIsDark) 0xFFF4F7FC.toInt() else 0xFF1A1D22.toInt()
+        } else {
+            skin.textColor
+        }
+        val subColor = if (useCustom) {
+            if (effectiveIsDark) 0xFFB0BACB.toInt() else 0xFF5F6876.toInt()
+        } else {
+            skin.subColor
+        }
+        val hintColor = if (useCustom) {
+            if (effectiveIsDark) 0xFF82B8FF.toInt() else 0xFF2B6FD6.toInt()
+        } else {
+            skin.hintColor
+        }
+        val accent = if (useCustom) {
+            if (effectiveIsDark) 0xFF4C94FF.toInt() else 0xFF2B7BF4.toInt()
+        } else {
+            skin.accent
+        }
+        val accentEnd = if (useCustom) accent else skin.accentEnd
+        val accentPressed = if (useCustom) {
+            if (effectiveIsDark) 0xFF3A7FE6.toInt() else 0xFF1D64D8.toInt()
+        } else {
+            skin.accentPressed
+        }
+        val accentSoft = if (useCustom) {
+            if (effectiveIsDark) 0x404C94FF else 0x2E2B7BF4
+        } else {
+            skin.accentSoft
+        }
+        val shadowColor = if (useCustom) {
+            if (effectiveIsDark) 0x40000000 else 0x1F000000
+        } else {
+            skin.shadowColor
+        }
 
-        bgPaint.color = bgColor
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+        val railColor = KeyboardSkinCatalog.applyAlpha(baseRailColor, keyOpacity)
+        val keyNormal = KeyboardSkinCatalog.applyAlpha(baseKeyNormal, keyOpacity)
+        val keyFn = KeyboardSkinCatalog.applyAlpha(baseKeyFn, keyOpacity)
+        val keyPress = KeyboardSkinCatalog.applyAlpha(baseKeyPress, keyOpacity.coerceAtLeast(0.75f))
+        val keyFnPress = KeyboardSkinCatalog.applyAlpha(baseKeyFnPress, keyOpacity.coerceAtLeast(0.75f))
+        val keyShadow = KeyboardSkinCatalog.applyAlpha(shadowColor, keyOpacity.coerceAtLeast(0.35f))
+
+        if (!useTransparentBackdrop) {
+            bgPaint.color = bgColor
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+        }
 
         val rowHeightSample = keys.firstOrNull()?.rect?.height() ?: (48f * density)
         val isCompactLayout = rowHeightSample < 36f * density
@@ -936,24 +1084,56 @@ class KeyboardCanvasView @JvmOverloads constructor(
             val pressed = k === activeKey
             val rect = k.rect
 
-            shadowPaint.color = shadowColor
+            shadowPaint.color = keyShadow
             canvas.drawRoundRect(
                 rect.left, rect.top + density, rect.right, rect.bottom + density,
                 cornerR, cornerR, shadowPaint,
             )
 
-            val accentPressed = if (isDark) 0xFF3A7FE6.toInt() else 0xFF1D64D8.toInt()
-            keyPaint.color = when {
-                k.kind is KeyKind.Enter && !isComposing -> if (pressed) accentPressed else accent
-                k.kind is KeyKind.Enter && isComposing -> if (pressed) keyFnPress else accentSoft
-                k.kind is KeyKind.Shift && shiftController.state == EnShiftState.CAPS_LOCK -> accent
-                k.kind is KeyKind.Shift && shiftController.state == EnShiftState.SHIFT_ONCE -> accentSoft
-                pressed && k.isFn -> keyFnPress
-                pressed -> keyPress
-                k.isFn -> keyFn
-                else -> keyNormal
+            val isAccentEnter = k.kind is KeyKind.Enter && !isComposing
+            if (isAccentEnter && !pressed && accentEnd != accent) {
+                if (cachedEnterGradSkinId != skin.id ||
+                    cachedEnterGradLeft != rect.left ||
+                    cachedEnterGradTop != rect.top ||
+                    cachedEnterGradRight != rect.right ||
+                    cachedEnterGradBottom != rect.bottom ||
+                    cachedEnterGradShader == null
+                ) {
+                    cachedEnterGradSkinId = skin.id
+                    cachedEnterGradLeft = rect.left
+                    cachedEnterGradTop = rect.top
+                    cachedEnterGradRight = rect.right
+                    cachedEnterGradBottom = rect.bottom
+                    cachedEnterGradShader = LinearGradient(
+                        rect.left, rect.top, rect.right, rect.bottom,
+                        accent, accentEnd, Shader.TileMode.CLAMP,
+                    )
+                }
+                enterGradPaint.shader = cachedEnterGradShader
+                canvas.drawRoundRect(rect, cornerR, cornerR, enterGradPaint)
+            } else {
+                keyPaint.color = when {
+                    isAccentEnter -> accentPressed
+                    k.kind is KeyKind.Enter && isComposing -> if (pressed) keyFnPress else accentSoft
+                    k.kind is KeyKind.Shift && shiftController.state == EnShiftState.CAPS_LOCK -> accent
+                    k.kind is KeyKind.Shift && shiftController.state == EnShiftState.SHIFT_ONCE -> accentSoft
+                    pressed && k.isFn -> keyFnPress
+                    pressed -> keyPress
+                    k.isFn -> keyFn
+                    else -> keyNormal
+                }
+                canvas.drawRoundRect(rect, cornerR, cornerR, keyPaint)
             }
-            canvas.drawRoundRect(rect, cornerR, cornerR, keyPaint)
+
+            val strokeCol = when {
+                isAccentEnter -> if (accentEnd != accent) 0x55FFFFFF else 0
+                k.isFn -> keyFnStrokeColor
+                else -> keyStrokeColor
+            }
+            if (strokeCol != 0) {
+                keyStrokePaint.color = strokeCol
+                canvas.drawRoundRect(rect, cornerR, cornerR, keyStrokePaint)
+            }
 
             val cx = rect.centerX()
             val cy = rect.centerY()
@@ -981,7 +1161,6 @@ class KeyboardCanvasView @JvmOverloads constructor(
                             subPaint.alpha = 255
                         }
 
-                        val hintColor = if (isDark) 0xFF7CB4FF.toInt() else 0xFF2B6FD6.toInt()
                         val letterSize = minOf(14.5f * density * keyFontScale, rh * 0.44f)
                         val hintSize = minOf(8.2f * density * keyFontScale.coerceAtMost(1.08f), rh * 0.26f)
                         val letterBaseline = if (compactHints) rect.top + rh * 0.50f else cy + 2.5f * density
@@ -1103,7 +1282,11 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 }
 
                 is KeyKind.Space -> {
-                    val spaceColor = (textColor and 0x00FFFFFF) or (166 shl 24)
+                    val spaceColor = if (darkTextMode) {
+                        (textColor and 0x00FFFFFF) or (176 shl 24)
+                    } else {
+                        (textColor and 0x00FFFFFF) or (186 shl 24)
+                    }
                     when {
                         mode == KeyboardMode.EN_26 -> {
                             textPaint.color = spaceColor
@@ -1127,7 +1310,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                             canvas.drawText("空格", cx, cy + if (compactRow) rh * 0.05f else 1f * density, textPaint)
                         }
                     }
-                    accentPaint.color = spaceColor
+                    accentPaint.color = if (!useCustom && skin.spaceSparkleColor != 0) accent else spaceColor
                     val barTop = cy + if (compactRow) rh * 0.22f else 5.5f * density
                     val barBottom = cy + if (compactRow) rh * 0.29f else 7.5f * density
                     canvas.drawRoundRect(
@@ -1135,9 +1318,29 @@ class KeyboardCanvasView @JvmOverloads constructor(
                         cx + 12f * density, barBottom,
                         density, density, accentPaint,
                     )
+                    if (!useCustom && skin.enterSparkleKind != 0 && skin.spaceSparkleColor != 0) {
+                        val spX = cx + 20f * density
+                        val spY = (barTop + barBottom) * 0.5f
+                        if (skin.enterSparkleKind == 1) {
+                            SkinSparkleDrawer.drawEightRayStarburst(
+                                canvas, spX, spY, 3.8f * density, skin.spaceSparkleColor, sparkleFillPaint, sparkleLinePaint,
+                            )
+                        } else {
+                            SkinSparkleDrawer.drawFourPointStar(
+                                canvas, spX, spY, 4.8f * density, skin.spaceSparkleColor, sparkleFillPaint,
+                            )
+                        }
+                    }
                 }
 
                 is KeyKind.LangToggle -> {
+                    if (!compactRow) {
+                        subPaint.color = subColor
+                        subPaint.alpha = 190
+                        subPaint.textSize = minOf(8f * density * keyFontScale, rh * 0.23f)
+                        canvas.drawText("剪贴板", cx, rect.top + 10.5f * density, subPaint)
+                        subPaint.alpha = 255
+                    }
                     val primaryPart = if (mode == KeyboardMode.ZH_14) "中" else "中/"
                     val secondPart = if (mode == KeyboardMode.ZH_14) "/英" else "英"
                     val isZh = mode == KeyboardMode.ZH_14
@@ -1146,7 +1349,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                     val w1 = textPaint.measureText(primaryPart)
                     val w2 = textPaint.measureText(secondPart)
                     val startX = cx - (w1 + w2) * 0.5f
-                    val baseY = if (compactRow) cy + textPaint.textSize * 0.35f else cy + 4.5f * density
+                    val baseY = if (compactRow) cy + textPaint.textSize * 0.35f else cy + 7f * density
 
                     textPaint.color = if (isZh) textColor else (textColor and 0x00FFFFFF) or (115 shl 24)
                     canvas.drawText(primaryPart, startX, baseY, textPaint)
@@ -1185,6 +1388,19 @@ class KeyboardCanvasView @JvmOverloads constructor(
                         canvas.drawText("发送", rect.right - 5f * density, rect.top + 11f * density, subPaint)
                         subPaint.textAlign = Paint.Align.CENTER
                         subPaint.alpha = 255
+                    }
+                    if (!useCustom && !isComposing && !compactRow && skin.enterSparkleKind != 0) {
+                        val spX = rect.left + 9f * density
+                        val spY = rect.top + 9f * density
+                        if (skin.enterSparkleKind == 1) {
+                            SkinSparkleDrawer.drawEightRayStarburst(
+                                canvas, spX, spY, 4.2f * density, 0xE8FFFFFF.toInt(), sparkleFillPaint, sparkleLinePaint,
+                            )
+                        } else {
+                            SkinSparkleDrawer.drawFourPointStar(
+                                canvas, spX, spY, 5.2f * density, 0xF0FFFFFF.toInt(), sparkleFillPaint,
+                            )
+                        }
                     }
                     textPaint.isFakeBoldText = prevBold
                 }
@@ -1439,6 +1655,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                     is KeyKind.Zh14Letter -> handleSwipeUpPreview(key, mx, my, key.kind.swipeUp)
                     is KeyKind.En26Letter -> handleSwipeUpPreview(key, mx, my, key.kind.swipeUp)
                     is KeyKind.Punct -> key.kind.swipeUp?.let { handleSwipeUpPreview(key, mx, my, it) }
+                    is KeyKind.LangToggle -> handleSwipeUpPreview(key, mx, my, "剪贴板")
                     is KeyKind.Enter -> handleEnterSwipePreview(key, mx, my)
                     else -> Unit
                 }
@@ -1600,7 +1817,13 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
             is KeyKind.Space -> spaceGesture.onUp()
 
-            is KeyKind.LangToggle -> listener?.onToggleLanguage()
+            is KeyKind.LangToggle -> {
+                if (upSym != null) {
+                    listener?.onLangToggleSwipeUpClipboard()
+                } else {
+                    listener?.onToggleLanguage()
+                }
+            }
 
             is KeyKind.Panel -> listener?.onOpenSubPanel(kind.panelId)
 

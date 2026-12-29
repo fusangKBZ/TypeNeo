@@ -674,4 +674,51 @@ class ModelDownloaderTest {
         assertTrue(customSpec.fallbackUrls[1].startsWith("https://github.com/"))
         assertTrue(customSpec.fallbackUrls[2].startsWith("https://huggingface.co/"))
     }
+
+    @Test
+    fun offlineModelCatalogBuildsStreamingZipformerZh14mSpecWithFourVerifiedFiles() {
+        val shaRegex = Regex("^[0-9a-f]{64}$")
+        val defaultSpec = OfflineModelCatalog.streamingZipformerZh14mSpec()
+        assertEquals("zipformer_zh_14m_int8_2023_02_23", defaultSpec.packId)
+        assertEquals(ModelPackKind.OFFLINE_STREAMING_ASR, defaultSpec.kind)
+        assertEquals("2023-02-23", defaultSpec.version)
+        assertEquals("streaming_zipformer_encoder.int8.onnx", defaultSpec.fileName)
+        assertEquals(21_621_684L, defaultSpec.expectedBytes)
+        assertTrue(shaRegex.matches(defaultSpec.normalizedSha256))
+        assertTrue(defaultSpec.downloadUrl.startsWith("https://hf-mirror.com/"))
+        assertTrue(defaultSpec.downloadUrl.endsWith("/encoder-epoch-99-avg-1.int8.onnx"))
+        assertEquals(1, defaultSpec.fallbackUrls.size)
+        assertTrue(defaultSpec.fallbackUrls[0].startsWith("https://huggingface.co/"))
+
+        assertEquals(3, defaultSpec.companionFiles.size)
+        val decoder = defaultSpec.companionFiles[0]
+        assertEquals("streaming_zipformer_decoder.int8.onnx", decoder.fileName)
+        assertEquals(1_888_682L, decoder.expectedBytes)
+        assertTrue(shaRegex.matches(decoder.normalizedSha256))
+        assertTrue(decoder.downloadUrl.endsWith("/decoder-epoch-99-avg-1.int8.onnx"))
+
+        val joiner = defaultSpec.companionFiles[1]
+        assertEquals("streaming_zipformer_joiner.int8.onnx", joiner.fileName)
+        assertEquals(1_795_562L, joiner.expectedBytes)
+        assertTrue(shaRegex.matches(joiner.normalizedSha256))
+        assertTrue(joiner.downloadUrl.endsWith("/joiner-epoch-99-avg-1.int8.onnx"))
+
+        val tokens = defaultSpec.companionFiles[2]
+        assertEquals("streaming_zipformer_tokens.txt", tokens.fileName)
+        assertEquals(48_697L, tokens.expectedBytes)
+        assertTrue(shaRegex.matches(tokens.normalizedSha256))
+        assertTrue(tokens.downloadUrl.endsWith("/tokens.txt"))
+
+        val totalBytes = (defaultSpec.expectedBytes ?: 0L) + defaultSpec.companionFiles.sumOf { it.expectedBytes ?: 0L }
+        assertEquals(25_354_625L, totalBytes)
+
+        val customSpec = OfflineModelCatalog.streamingZipformerZh14mSpec("  https://my-cdn.example.com/zf///  ")
+        assertEquals("https://my-cdn.example.com/zf/encoder-epoch-99-avg-1.int8.onnx", customSpec.downloadUrl)
+        assertEquals(2, customSpec.fallbackUrls.size)
+        assertTrue(customSpec.fallbackUrls[0].startsWith("https://hf-mirror.com/"))
+        assertTrue(customSpec.fallbackUrls[1].startsWith("https://huggingface.co/"))
+        assertEquals("https://my-cdn.example.com/zf/decoder-epoch-99-avg-1.int8.onnx", customSpec.companionFiles[0].downloadUrl)
+        assertEquals("https://my-cdn.example.com/zf/joiner-epoch-99-avg-1.int8.onnx", customSpec.companionFiles[1].downloadUrl)
+        assertEquals("https://my-cdn.example.com/zf/tokens.txt", customSpec.companionFiles[2].downloadUrl)
+    }
 }

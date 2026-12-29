@@ -318,3 +318,66 @@ class AdaptiveSpeechVad(
         private const val NOISE_SMOOTH_NEW = 0.10f
     }
 }
+
+/**
+ * Computes how strongly the loudest ~0.3 s (9 × 32 ms) window stands out above
+ * the 10th-percentile background energy floor in dB, rescuing quiet/far-field
+ * utterances that simple RMS thresholds can miss while rejecting single clicks.
+ */
+object SpeechLift {
+    const val SPEECH_LIFT_DB: Float = 27f
+    const val FRAME_SAMPLES: Int = 512
+    const val WINDOW_FRAMES: Int = 9
+    const val FLOOR_PERCENTILE: Float = 0.10f
+    private const val MIN_RMS_FLOOR: Double = 1e-6
+
+    fun measureLiftDb(
+        pcmBytes: ByteArray,
+        offset: Int = 0,
+        length: Int = pcmBytes.size - offset,
+    ): Float {
+        val safeOffset = offset.coerceIn(0, pcmBytes.size)
+        val maxLen = (pcmBytes.size - safeOffset).coerceAtLeast(0)
+        val alignedLen = (length.coerceIn(0, maxLen) and 1.inv())
+        val totalSamples = alignedLen / 2
+        val frameCount = totalSamples / FRAME_SAMPLES
+        if (frameCount <= 0) return 0f
+
+        val frameDb = DoubleArray(frameCount)
+        for (f in 0 until frameCount) {
+            val baseByte = safeOffset + f * FRAME_SAMPLES * 2
+            var sumSq = 0.0
+            for (i in 0 until FRAME_SAMPLES) {
+                val idx = baseByte + i * 2
+                val lo = pcmBytes[idx].toInt() and 0xFF
+                val hi = pcmBytes[idx + 1].toInt()
+                val sample = ((hi shl 8) or lo).toShort().toInt() / 32768.0
+                sumSq += sample * sample
+            }
+            val rms = sqrt(sumSq / FRAME_SAMPLES).coerceAtLeast(MIN_RMS_FLOOR)
+            frameDb[f] = 20.0 * kotlin.math.log10(rms)
+        }
+
+        val sorted = frameDb.copyOf().also { it.sort() }
+        val floorIdx = ((frameCount - 1) * FLOOR_PERCENTILE).toInt().coerceIn(0, frameCount - 1)
+        val floorDb = sorted[floorIdx]
+
+        val win = WINDOW_FRAMES.coerceAtMost(frameCount)
+        var winSum = 0.0
+        for (i in 0 until win) winSum += frameDb[i]
+        var maxWinMean = winSum / win
+        for (i in win until frameCount) {
+            winSum += frameDb[i] - frameDb[i - win]
+            val mean = winSum / win
+            if (mean > maxWinMean) maxWinMean = mean
+        }
+        return (maxWinMean - floorDb).toFloat().coerceAtLeast(0f)
+    }
+
+    fun hasSpeechLift(
+        pcmBytes: ByteArray,
+        offset: Int = 0,
+        length: Int = pcmBytes.size - offset,
+        thresholdDb: Float = SPEECH_LIFT_DB,
+    ): Boolean = measureLiftDb(pcmBytes, offset, length) >= thresholdDb
+}

@@ -885,9 +885,10 @@ fn multi_session_incognito_does_not_drop_normal_touch_samples_or_flush_dirty_sta
         drop(s_notouch);
         assert_eq!(core.calibrated_touch_sample_count(scene), 0);
 
-        // When normal session flushes, ALL 9 touch samples fold and persist cleanly.
+        // When normal session flushes, ALL 9 touch samples fold in memory and persist on flush.
         s_norm.flush_matured_learning(5_000);
         assert_eq!(core.calibrated_touch_sample_count(scene), 9);
+        core.flush_persistence().unwrap();
         assert!(touch_calib_path(&data_dir).unwrap().is_file());
     }
 

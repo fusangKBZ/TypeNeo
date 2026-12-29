@@ -14,7 +14,9 @@ import uniffi.rust_ime_core.ImportProgressCallback
 import uniffi.rust_ime_core.ShardInfo
 import uniffi.rust_ime_core.TypeNeoCore
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -42,6 +44,96 @@ class RustPersonalDictRepository(
 
     private val importSeq = AtomicLong(1L)
     private val activeImportId = AtomicReference<String?>(null)
+    private val builtinRefreshStarted = AtomicBoolean(false)
+
+    private fun assetSha256Hex(context: android.content.Context, assetPath: String): String? = runCatching {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(8192)
+        context.assets.open(assetPath).use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        md.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
+
+    private fun builtinStampFile(pack: BuiltinDictPack): File = File(shardsDir, "builtin_${pack.id}.sha256")
+
+    private fun reimportBuiltinPack(
+        context: android.content.Context,
+        pack: BuiltinDictPack,
+        enabled: Boolean,
+        existingShards: List<ShardInfo>,
+        assetHash: String?,
+    ): DictImportExecutionResult {
+        shardsDir.mkdirs()
+        val dstShard = File(shardsDir, pack.shardFileName)
+        val tmpTxt = File(context.cacheDir, "builtin_${pack.id}_${System.currentTimeMillis()}.txt")
+        val importId = "builtin_${pack.id}_${System.currentTimeMillis()}_${importSeq.getAndIncrement()}"
+        activeImportId.set(importId)
+        return try {
+            context.assets.open(pack.assetPath).use { input ->
+                tmpTxt.outputStream().use { out -> input.copyTo(out) }
+            }
+            val info = rustCore.importDict(
+                importId = importId,
+                srcPath = tmpTxt.absolutePath,
+                format = DictImportFormat.PLAIN_TXT,
+                dstShardPath = dstShard.absolutePath,
+                sourceFlags = LocalEcoConstants.SOURCE_EXT.toUInt(),
+                allowedFlows = (LocalEcoConstants.FLOW_LOCAL_DECODE or LocalEcoConstants.FLOW_OFFLINE_ASR_HOTWORD).toUInt(),
+                progressCb = null,
+            )
+            if (!enabled) {
+                runCatching { rustCore.setShardEnabled(info.shardId, false) }
+            }
+            for (old in existingShards) {
+                if (old.shardId != info.shardId) {
+                    runCatching { rustCore.unmountShard(old.shardId, purgeFiles = true) }
+                }
+            }
+            if (!assetHash.isNullOrEmpty()) {
+                runCatching { builtinStampFile(pack).writeText(assetHash, Charsets.UTF_8) }
+            }
+            DictImportExecutionResult.Success(
+                fileName = pack.name,
+                wordCount = info.wordCount.toInt(),
+                shardId = info.shardId,
+            )
+        } catch (t: Throwable) {
+            DictImportExecutionResult.Failed(pack.name, "加载内置词包失败：${t.message ?: t::class.java.simpleName}")
+        } finally {
+            activeImportId.compareAndSet(importId, null)
+            runCatching { tmpTxt.delete() }
+        }
+    }
+
+    /**
+     * Checks all already-mounted built-in shards against the SHA-256 of the current APK assets.
+     * Any stale shard (e.g. after fixing a typo in `builtin_gov_admin.txt`) is atomically
+     * re-imported while preserving its enabled/disabled state.
+     */
+    fun refreshStaleBuiltinShardsOnce(context: android.content.Context) {
+        if (!builtinRefreshStarted.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext
+        val mounted = runCatching { rustCore.listShards() }.getOrDefault(emptyList())
+        if (mounted.isEmpty()) return
+        for (pack in BuiltinDictCatalog.packs) {
+            val matching = mounted.filter { shard ->
+                BuiltinDictCatalog.packIdFromShard(shard.shardId) == pack.id ||
+                    BuiltinDictCatalog.packIdFromShard(shard.displayName) == pack.id
+            }
+            if (matching.isEmpty()) continue
+            val currentHash = assetSha256Hex(appCtx, pack.assetPath) ?: continue
+            val stampFile = builtinStampFile(pack)
+            val savedHash = runCatching { if (stampFile.isFile) stampFile.readText(Charsets.UTF_8).trim() else "" }.getOrDefault("")
+            if (savedHash == currentHash) continue
+            val keepEnabled = matching.any { it.enabled }
+            reimportBuiltinPack(appCtx, pack, keepEnabled, matching, currentHash)
+        }
+    }
 
     override fun totalActiveWords(): Int =
         runCatching {
@@ -244,12 +336,18 @@ class RustPersonalDictRepository(
         pack: BuiltinDictPack,
         enabled: Boolean,
     ): DictImportExecutionResult {
-        val existing = runCatching { rustCore.listShards() }.getOrDefault(emptyList())
-            .firstOrNull { shard ->
+        val existingList = runCatching { rustCore.listShards() }.getOrDefault(emptyList())
+            .filter { shard ->
                 BuiltinDictCatalog.packIdFromShard(shard.shardId) == pack.id ||
                     BuiltinDictCatalog.packIdFromShard(shard.displayName) == pack.id
             }
-        if (existing != null) {
+        val existing = existingList.firstOrNull()
+        val currentHash = assetSha256Hex(context, pack.assetPath)
+        val savedHash = runCatching {
+            val f = builtinStampFile(pack)
+            if (f.isFile) f.readText(Charsets.UTF_8).trim() else ""
+        }.getOrDefault("")
+        if (existing != null && (currentHash == null || savedHash == currentHash)) {
             return runCatching {
                 rustCore.setShardEnabled(existing.shardId, enabled)
                 DictImportExecutionResult.Success(
@@ -261,38 +359,10 @@ class RustPersonalDictRepository(
                 DictImportExecutionResult.Failed(pack.name, "切换词包失败：${t.message ?: t::class.java.simpleName}")
             }
         }
-        if (!enabled) {
+        if (existing == null && !enabled) {
             return DictImportExecutionResult.Success(pack.name, 0, pack.shardFileName)
         }
-        shardsDir.mkdirs()
-        val dstShard = File(shardsDir, pack.shardFileName)
-        val tmpTxt = File(context.cacheDir, "builtin_${pack.id}_${System.currentTimeMillis()}.txt")
-        val importId = "builtin_${pack.id}_${System.currentTimeMillis()}_${importSeq.getAndIncrement()}"
-        activeImportId.set(importId)
-        return try {
-            context.assets.open(pack.assetPath).use { input ->
-                tmpTxt.outputStream().use { out -> input.copyTo(out) }
-            }
-            val info = rustCore.importDict(
-                importId = importId,
-                srcPath = tmpTxt.absolutePath,
-                format = DictImportFormat.PLAIN_TXT,
-                dstShardPath = dstShard.absolutePath,
-                sourceFlags = LocalEcoConstants.SOURCE_EXT.toUInt(),
-                allowedFlows = (LocalEcoConstants.FLOW_LOCAL_DECODE or LocalEcoConstants.FLOW_OFFLINE_ASR_HOTWORD).toUInt(),
-                progressCb = null,
-            )
-            DictImportExecutionResult.Success(
-                fileName = pack.name,
-                wordCount = info.wordCount.toInt(),
-                shardId = info.shardId,
-            )
-        } catch (t: Throwable) {
-            DictImportExecutionResult.Failed(pack.name, "加载内置词包失败：${t.message ?: t::class.java.simpleName}")
-        } finally {
-            activeImportId.compareAndSet(importId, null)
-            runCatching { tmpTxt.delete() }
-        }
+        return reimportBuiltinPack(context, pack, enabled, existingList, currentHash)
     }
 
     /**

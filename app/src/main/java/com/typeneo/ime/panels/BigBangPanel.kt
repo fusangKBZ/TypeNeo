@@ -552,7 +552,7 @@ class BigBangPanelView(
             },
         )
         orientation = VERTICAL
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
         val pad = PanelTheme.dp(6, density)
         setPadding(pad, pad, pad, PanelTheme.dp(4, density))
 
@@ -600,7 +600,13 @@ class BigBangPanelView(
         flow.setPadding(fPad, fPad, fPad, fPad)
         scrollView.apply {
             isVerticalScrollBarEnabled = false
-            background = PanelTheme.roundedBg(PanelTheme.surface(tokens), 12f, density)
+            background = PanelTheme.roundedBg(
+                PanelTheme.surface(tokens),
+                12f,
+                density,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.6f,
+            )
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
                 bottomMargin = PanelTheme.dp(6, density)
             }

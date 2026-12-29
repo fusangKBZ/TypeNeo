@@ -52,7 +52,7 @@ object BuiltinDictCatalog {
             name = "网络热梗与文娱热词",
             subtitle = "社交媒体热词、职场情绪梗、影视综艺与消费流行语",
             assetPath = "builtin_dicts/builtin_hot_memes_ent.txt",
-            approxCountLabel = "约 780 词",
+            approxCountLabel = "约 1,480 词",
         ),
         BuiltinDictPack(
             id = "life_maternal",

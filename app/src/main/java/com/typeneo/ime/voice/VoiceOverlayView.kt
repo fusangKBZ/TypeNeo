@@ -17,6 +17,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.typeneo.contracts.TypeNeoPrefs
 import com.typeneo.contracts.VoicePostAction
+import com.typeneo.settings.KeyboardSkinCatalog
+import com.typeneo.settings.KeyboardSkinSpec
+import com.typeneo.settings.VoiceOverlaySkinPalette
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -304,10 +307,12 @@ class VoiceOverlayView @JvmOverloads constructor(
     private var partialCharCount: Int = 0
     private var forceCompactMode: Boolean = false
     private var isCompactRendered: Boolean = false
+    private var pinnedWidthPx: Int = 0
+    private var pinnedHeightPx: Int = 0
 
     private var geometry: VoiceOrbGeometry = VoiceOrbGeometry.buildLayout(
         widthPx = resources.displayMetrics.widthPixels.toFloat(),
-        heightPx = resources.displayMetrics.heightPixels.toFloat(),
+        heightPx = dp(320).toFloat(),
         density = density,
         leftLang = leftLang,
         rightLang = rightLang,
@@ -322,7 +327,14 @@ class VoiceOverlayView @JvmOverloads constructor(
     var onOverlayStateChanged: ((isOpen: Boolean) -> Unit)? = null
     var onActionSelected: ((action: VoiceOrbAction?) -> Unit)? = null
 
+    private var currentPalette: VoiceOverlaySkinPalette = KeyboardSkinCatalog.CLOUD_MIST.voiceOverlay
+    private var lastHighlightAction: VoiceOrbAction? = null
+    private var lastHighlightLeftZone: Boolean = false
+    private var highlightDirty: Boolean = true
+
     private val arcContainer: FrameLayout
+    private val releasePad: LinearLayout
+    private val releasePadLabel: TextView
     private val compactBar: LinearLayout
     private val orbViews = LinkedHashMap<VoiceOrbAction, Pair<TextView, TextView>>()
     private val orbContainers = LinkedHashMap<VoiceOrbAction, LinearLayout>()
@@ -330,7 +342,6 @@ class VoiceOverlayView @JvmOverloads constructor(
     private val compactOrbContainers = LinkedHashMap<VoiceOrbAction, LinearLayout>()
 
     init {
-        setBackgroundColor(0xB8111622.toInt())
         visibility = View.GONE
         isClickable = true
         isFocusable = false
@@ -345,7 +356,7 @@ class VoiceOverlayView @JvmOverloads constructor(
         val orbSizePx = dp(VoiceOrbGeometry.ORB_DIAMETER_DP)
         val arcHeightDp = VoiceOrbGeometry.DEFAULT_ARC_HEIGHT_DP.roundToInt()
         for (spec in geometry.layout.orbs) {
-            val (container, mainTv, subTv) = createOrbView(spec)
+            val (container, mainTv, subTv) = createOrbView(spec, isCompact = false)
             orbContainers[spec.action] = container
             orbViews[spec.action] = mainTv to subTv
             arcContainer.addView(container, LayoutParams(orbSizePx, orbSizePx))
@@ -353,30 +364,21 @@ class VoiceOverlayView @JvmOverloads constructor(
         addView(
             arcContainer,
             LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(arcHeightDp), Gravity.TOP).apply {
-                val initArcTop = (resources.displayMetrics.heightPixels - dp(arcHeightDp) - dp(98)).coerceAtLeast(dp(12))
-                topMargin = initArcTop
+                topMargin = 0
             },
         )
 
         // Bottom release pad for full-screen mode
-        val releasePad = LinearLayout(context).apply {
+        releasePadLabel = TextView(context).apply {
+            text = DEFAULT_PAD_HINT
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(currentPalette.releasePadText)
+        }
+        releasePad = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(0xF0DCE0E6.toInt())
-                cornerRadii = floatArrayOf(
-                    dp(34).toFloat(), dp(34).toFloat(),
-                    dp(34).toFloat(), dp(34).toFloat(),
-                    0f, 0f, 0f, 0f,
-                )
-            }
-            val padLabel = TextView(context).apply {
-                text = "松手保留文字上屏（离开操作区自动取消）"
-                textSize = 12f
-                gravity = Gravity.CENTER
-                setTextColor(0xFF2B303A.toInt())
-            }
-            addView(padLabel)
+            addView(releasePadLabel)
         }
         addView(
             releasePad,
@@ -391,10 +393,9 @@ class VoiceOverlayView @JvmOverloads constructor(
             clipChildren = false
             clipToPadding = false
             setPadding(dp(8), dp(6), dp(8), dp(6))
-            setBackgroundColor(0xEB181D26.toInt())
         }
         for (spec in geometry.layout.orbs) {
-            val (container, mainTv, subTv) = createOrbView(spec)
+            val (container, mainTv, subTv) = createOrbView(spec, isCompact = true)
             compactOrbContainers[spec.action] = container
             compactOrbViews[spec.action] = mainTv to subTv
             compactBar.addView(
@@ -407,15 +408,23 @@ class VoiceOverlayView @JvmOverloads constructor(
         }
         addView(
             compactBar,
-            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
+            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL),
         )
 
         applyLanguageLabels()
+        applyPalette(currentPalette)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        rebuildGeometry(w.toFloat(), h.toFloat())
+        if (w > 0 && h > 0) {
+            pinnedWidthPx = w
+            pinnedHeightPx = h
+            val layoutChanged = rebuildGeometry(w.toFloat(), h.toFloat())
+            if (layoutChanged && isInLayout) {
+                post { requestLayout() }
+            }
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -440,6 +449,38 @@ class VoiceOverlayView @JvmOverloads constructor(
         }
     }
 
+    fun applySkin(
+        skin: KeyboardSkinSpec,
+        customBgEnabled: Boolean = false,
+        effectiveIsDark: Boolean = skin.isDark,
+    ) {
+        applyPalette(
+            KeyboardSkinCatalog.resolveVoiceOverlayPalette(
+                skin = skin,
+                customBgEnabled = customBgEnabled,
+                effectiveIsDark = effectiveIsDark,
+            ),
+        )
+    }
+
+    fun applyPalette(palette: VoiceOverlaySkinPalette) {
+        currentPalette = palette
+        highlightDirty = true
+        background = if (palette.scrimColors.size >= 2) {
+            GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                palette.scrimColors.copyOf(),
+            )
+        } else {
+            GradientDrawable().apply {
+                setColor(palette.scrimColors.firstOrNull() ?: 0xD60C1018.toInt())
+            }
+        }
+        compactBar.setBackgroundColor(palette.compactBarBg)
+        updateReleasePadStyle(activeAction, leftZone = lastHighlightLeftZone)
+        applyHighlight(activeAction, leftZone = lastHighlightLeftZone, force = true)
+    }
+
     fun syncLanguages(prefs: TypeNeoPrefs) {
         syncLanguages(prefs.voiceLeftLang, prefs.voiceRightLang)
     }
@@ -447,26 +488,49 @@ class VoiceOverlayView @JvmOverloads constructor(
     fun syncLanguages(leftLangCode: String, rightLangCode: String) {
         leftLang = leftLangCode
         rightLang = rightLangCode
-        rebuildGeometry(width.toFloat(), height.toFloat())
         applyLanguageLabels()
+        val w = width.takeIf { it > 0 } ?: pinnedWidthPx
+        val h = height.takeIf { it > 0 } ?: pinnedHeightPx
+        if (w > 0 && h > 0) {
+            rebuildGeometry(w.toFloat(), h.toFloat())
+        }
     }
 
     fun setCompactMode(compact: Boolean) {
         forceCompactMode = compact
-        rebuildGeometry(width.toFloat(), height.toFloat())
+        val w = width.takeIf { it > 0 } ?: pinnedWidthPx.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val h = height.takeIf { it > 0 } ?: pinnedHeightPx.takeIf { it > 0 } ?: dp(320)
+        rebuildGeometry(w.toFloat(), h.toFloat())
     }
 
-    fun showOverlay(minHeightPx: Int = 0, hostKeyboardHeightPx: Int = 0) {
+    fun showOverlay(minHeightPx: Int = 0, hostKeyboardHeightPx: Int = 0, hostWidthPx: Int = 0) {
+        val targetW = hostWidthPx.takeIf { it > 0 }
+            ?: width.takeIf { it > 0 }
+            ?: pinnedWidthPx.takeIf { it > 0 }
+            ?: resources.displayMetrics.widthPixels
+        val targetH = hostKeyboardHeightPx.takeIf { it > 0 }
+            ?: height.takeIf { it > 0 }
+            ?: pinnedHeightPx.takeIf { it > 0 }
+            ?: minHeightPx.takeIf { it > 0 }
+            ?: dp(320)
+        pinnedWidthPx = targetW
+        pinnedHeightPx = targetH
+        val lp = layoutParams
+        if (lp != null) {
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT
+            lp.height = targetH
+            if (lp is FrameLayout.LayoutParams) {
+                lp.gravity = Gravity.BOTTOM
+            }
+            layoutParams = lp
+        }
+        rebuildGeometry(targetW.toFloat(), targetH.toFloat())
         isOverlayOpen = true
         activeAction = null
         minimumHeight = 0
-        val lp = layoutParams
-        if (lp != null && lp.height != ViewGroup.LayoutParams.MATCH_PARENT) {
-            lp.height = ViewGroup.LayoutParams.MATCH_PARENT
-            layoutParams = lp
-        }
         visibility = View.VISIBLE
-        applyHighlight(null, leftZone = false)
+        applyHighlight(null, leftZone = false, force = true)
+        requestLayout()
         onOverlayStateChanged?.invoke(true)
     }
 
@@ -474,12 +538,12 @@ class VoiceOverlayView @JvmOverloads constructor(
         isOverlayOpen = false
         activeAction = null
         minimumHeight = 0
+        visibility = View.GONE
         val lp = layoutParams
-        if (lp != null && lp.height != ViewGroup.LayoutParams.MATCH_PARENT) {
-            lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+        if (lp != null && lp.height != 0) {
+            lp.height = 0
             layoutParams = lp
         }
-        visibility = View.GONE
         onOverlayStateChanged?.invoke(false)
     }
 
@@ -513,39 +577,58 @@ class VoiceOverlayView @JvmOverloads constructor(
         applyHighlight(action, leftZone = false)
     }
 
-    private fun rebuildGeometry(w: Float, h: Float) {
-        val safeW = if (w > 0f) w else resources.displayMetrics.widthPixels.toFloat()
-        val safeH = if (h > 0f) h else resources.displayMetrics.heightPixels.toFloat()
+    private fun rebuildGeometry(w: Float, h: Float): Boolean {
+        if (w <= 0f || h <= 0f) return false
         geometry = VoiceOrbGeometry.buildLayout(
-            widthPx = safeW,
-            heightPx = safeH,
+            widthPx = w,
+            heightPx = h,
             density = density,
             leftLang = leftLang,
             rightLang = rightLang,
             forceCompact = forceCompactMode,
         )
+        var changed = false
         isCompactRendered = geometry.layout.isCompactBar
-        arcContainer.visibility = if (isCompactRendered) View.GONE else View.VISIBLE
-        compactBar.visibility = if (isCompactRendered) View.VISIBLE else View.GONE
+        val arcVis = if (isCompactRendered) View.GONE else View.VISIBLE
+        val compactVis = if (isCompactRendered) View.VISIBLE else View.GONE
+        if (arcContainer.visibility != arcVis) {
+            arcContainer.visibility = arcVis
+            changed = true
+        }
+        if (releasePad.visibility != arcVis) {
+            releasePad.visibility = arcVis
+            changed = true
+        }
+        if (compactBar.visibility != compactVis) {
+            compactBar.visibility = compactVis
+            changed = true
+        }
 
         if (!isCompactRendered) {
             val arcHeightDp = VoiceOrbGeometry.DEFAULT_ARC_HEIGHT_DP.roundToInt()
-            val arcTop = (safeH - dp(arcHeightDp) - dp(98)).coerceAtLeast(dp(12).toFloat())
+            val arcTop = (h - dp(arcHeightDp) - dp(98)).coerceAtLeast(dp(12).toFloat())
             val arcLp = arcContainer.layoutParams as LayoutParams
             val arcTopPx = arcTop.roundToInt()
             if (arcLp.topMargin != arcTopPx) {
                 arcLp.topMargin = arcTopPx
                 arcContainer.layoutParams = arcLp
+                changed = true
             }
             val orbHalf = dp(VoiceOrbGeometry.ORB_DIAMETER_DP / 2)
             for (spec in geometry.layout.orbs) {
                 val container = orbContainers[spec.action] ?: continue
                 val lp = container.layoutParams as LayoutParams
-                lp.leftMargin = (spec.cx - orbHalf).roundToInt()
-                lp.topMargin = (spec.cy - arcTop - orbHalf).roundToInt()
-                container.layoutParams = lp
+                val targetLeft = (spec.cx - orbHalf).roundToInt()
+                val targetTop = (spec.cy - arcTop - orbHalf).roundToInt()
+                if (lp.leftMargin != targetLeft || lp.topMargin != targetTop) {
+                    lp.leftMargin = targetLeft
+                    lp.topMargin = targetTop
+                    container.layoutParams = lp
+                    changed = true
+                }
             }
         }
+        return changed
     }
 
     private fun applyLanguageLabels() {
@@ -569,43 +652,104 @@ class VoiceOverlayView @JvmOverloads constructor(
         }
     }
 
-    private fun applyHighlight(action: VoiceOrbAction?, leftZone: Boolean) {
-        val map = if (isCompactRendered) compactOrbContainers else orbContainers
-        val textMap = if (isCompactRendered) compactOrbViews else orbViews
-        for ((orbAction, container) in map) {
+    private fun applyHighlight(action: VoiceOrbAction?, leftZone: Boolean, force: Boolean = false) {
+        if (!force && !highlightDirty && action == lastHighlightAction && leftZone == lastHighlightLeftZone) {
+            return
+        }
+        lastHighlightAction = action
+        lastHighlightLeftZone = leftZone
+        highlightDirty = false
+
+        if (force) {
+            applyOrbSetHighlight(orbContainers, orbViews, action, isCompact = false)
+            applyOrbSetHighlight(compactOrbContainers, compactOrbViews, action, isCompact = true)
+        } else if (isCompactRendered) {
+            applyOrbSetHighlight(compactOrbContainers, compactOrbViews, action, isCompact = true)
+        } else {
+            applyOrbSetHighlight(orbContainers, orbViews, action, isCompact = false)
+        }
+        updateReleasePadStyle(action, leftZone)
+    }
+
+    private fun applyOrbSetHighlight(
+        containers: Map<VoiceOrbAction, LinearLayout>,
+        textMap: Map<VoiceOrbAction, Pair<TextView, TextView>>,
+        action: VoiceOrbAction?,
+        isCompact: Boolean,
+    ) {
+        val palette = currentPalette
+        for ((orbAction, container) in containers) {
             val isHot = orbAction == action
             val isCancel = orbAction == VoiceOrbAction.CANCEL
-            container.background = orbDrawable(isCancel = isCancel, isHot = isHot)
+            container.background = orbDrawable(isCancel = isCancel, isHot = isHot, isCompact = isCompact)
             container.scaleX = if (isHot) 1.18f else 1.0f
             container.scaleY = if (isHot) 1.18f else 1.0f
+            container.elevation = if (isHot) dp(7).toFloat() else dp(3).toFloat()
             val (mainTv, subTv) = textMap[orbAction] ?: continue
-            val textColor = when {
+            val mainColor = when {
                 isHot && isCancel -> Color.WHITE
-                isHot -> 0xFF181B20.toInt()
-                else -> Color.WHITE
+                isHot -> palette.orbActiveMainText
+                else -> palette.orbMainText
             }
-            mainTv.setTextColor(textColor)
-            subTv.setTextColor(textColor)
+            val subColor = when {
+                isHot && isCancel -> 0xEBFFFFFF.toInt()
+                isHot -> palette.orbActiveSubText
+                else -> palette.orbSubText
+            }
+            mainTv.setTextColor(mainColor)
+            subTv.setTextColor(subColor)
         }
     }
 
-    private fun createOrbView(spec: VoiceOrbSpec): Triple<LinearLayout, TextView, TextView> {
+    private fun updateReleasePadStyle(action: VoiceOrbAction?, leftZone: Boolean) {
+        val palette = currentPalette
+        val isCancelZone = leftZone || action == VoiceOrbAction.CANCEL
+        val fillColor = if (isCancelZone) palette.cancelPadBg else palette.releasePadBg
+        val borderColor = if (isCancelZone) palette.cancelPadBorder else palette.releasePadBorder
+        releasePad.background = GradientDrawable().apply {
+            setColor(fillColor)
+            setStroke(dp(1), borderColor)
+            cornerRadii = floatArrayOf(
+                dp(34).toFloat(), dp(34).toFloat(),
+                dp(34).toFloat(), dp(34).toFloat(),
+                0f, 0f, 0f, 0f,
+            )
+        }
+        val (hintText, hintColor) = when {
+            isCancelZone -> "松手取消语音输入" to palette.cancelPadText
+            action == VoiceOrbAction.POLISH -> "松手执行「智能润色」" to palette.accentText
+            action == VoiceOrbAction.TRANSLATE_LEFT ->
+                "松手执行「${VoiceLanguageMeta.resolve(leftLang).subLabel}」" to palette.accentText
+            action == VoiceOrbAction.TRANSLATE_RIGHT ->
+                "松手执行「${VoiceLanguageMeta.resolve(rightLang).subLabel}」" to palette.accentText
+            else -> DEFAULT_PAD_HINT to palette.releasePadText
+        }
+        releasePadLabel.text = hintText
+        releasePadLabel.setTextColor(hintColor)
+    }
+
+    private fun createOrbView(
+        spec: VoiceOrbSpec,
+        isCompact: Boolean = false,
+    ): Triple<LinearLayout, TextView, TextView> {
+        val palette = currentPalette
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            background = orbDrawable(isCancel = spec.isCancel, isHot = false)
+            background = orbDrawable(isCancel = spec.isCancel, isHot = false, isCompact = isCompact)
+            elevation = dp(3).toFloat()
         }
         val mainTv = TextView(context).apply {
             text = spec.mainLabel
             textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+            setTextColor(palette.orbMainText)
             gravity = Gravity.CENTER
         }
         val subTv = TextView(context).apply {
             text = spec.subLabel
             textSize = 10.5f
-            setTextColor(0xE0FFFFFF.toInt())
+            setTextColor(palette.orbSubText)
             gravity = Gravity.CENTER
         }
         container.addView(mainTv)
@@ -613,27 +757,51 @@ class VoiceOverlayView @JvmOverloads constructor(
         return Triple(container, mainTv, subTv)
     }
 
-    private fun orbDrawable(isCancel: Boolean, isHot: Boolean): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.OVAL
-        when {
-            isCancel && isHot -> {
-                setColor(0xFFE5484D.toInt())
-                setStroke(dp(1), 0xFFFF9C9F.toInt())
-            }
-            isCancel -> {
-                setColor(0x42E5484D.toInt())
-                setStroke(dp(1), 0x73FF8286.toInt())
-            }
-            isHot -> {
-                setColor(Color.WHITE)
-                setStroke(dp(1), Color.WHITE)
-            }
-            else -> {
-                setColor(0x29FFFFFF.toInt())
-                setStroke(dp(1), 0x3DFFFFFF.toInt())
+    private fun orbDrawable(
+        isCancel: Boolean,
+        isHot: Boolean,
+        isCompact: Boolean = false,
+    ): GradientDrawable {
+        val palette = currentPalette
+        val strokePx = (1.5f * density).roundToInt().coerceAtLeast(1)
+        val drawable = if (!isCancel && isHot && palette.orbActiveBg != palette.orbActiveBgEnd) {
+            GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(palette.orbActiveBg, palette.orbActiveBgEnd),
+            )
+        } else {
+            GradientDrawable().apply {
+                setColor(
+                    when {
+                        isCancel && isHot -> palette.cancelActiveBg
+                        isCancel -> palette.cancelBg
+                        isHot -> palette.orbActiveBg
+                        else -> palette.orbBg
+                    },
+                )
             }
         }
+        if (isCompact) {
+            drawable.shape = GradientDrawable.RECTANGLE
+            drawable.cornerRadius = dp(22).toFloat()
+        } else {
+            drawable.shape = GradientDrawable.OVAL
+        }
+        drawable.setStroke(
+            strokePx,
+            when {
+                isCancel && isHot -> palette.cancelActiveBorder
+                isCancel -> palette.cancelBorder
+                isHot -> palette.orbActiveBorder
+                else -> palette.orbBorder
+            },
+        )
+        return drawable
     }
 
     private fun dp(value: Int): Int = (value * density).roundToInt()
+
+    private companion object {
+        const val DEFAULT_PAD_HINT = "松手保留文字上屏（离开操作区自动取消）"
+    }
 }

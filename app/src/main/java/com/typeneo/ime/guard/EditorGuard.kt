@@ -304,6 +304,8 @@ class AndroidInputConnectionPort(
 data class ClearedTextSnapshot(
     val text: String,
     val cursorOffset: Int,
+    val postClearBefore: String? = null,
+    val postClearAfter: String? = null,
 )
 
 data class PendingOptimisticCommit(
@@ -805,6 +807,21 @@ class EditorGuard(
         return ReadResult.Ok(result.toString())
     }
 
+    fun getTextAfterCursor(target: InputTarget, maxChars: Int): ReadResult {
+        if (target == InputTarget.ASK_PANEL) {
+            val buf = askBuffer ?: return ReadResult.Unavailable
+            val text = buf.currentText()
+            val sel = buf.currentSelection()
+            val start = maxOf(sel.start, sel.end).coerceIn(0, text.length)
+            val end = (start + maxChars.coerceAtLeast(0)).coerceAtMost(text.length)
+            return ReadResult.Ok(text.substring(start, end))
+        }
+        if (!hostPolicy.allowContextRead) return ReadResult.ForbiddenByPolicy
+        val conn = hostConnection ?: return ReadResult.Unavailable
+        val result = conn.getTextAfterCursor(maxChars.coerceAtLeast(0), 0) ?: return ReadResult.Unavailable
+        return ReadResult.Ok(result.toString())
+    }
+
     override fun getSelectedText(target: InputTarget): ReadResult {
         if (target == InputTarget.ASK_PANEL) {
             val buf = askBuffer ?: return ReadResult.Unavailable
@@ -1029,7 +1046,11 @@ class EditorGuard(
             val cursor = buf.currentSelection().end.coerceIn(0, text.length)
             buf.clear()
             askEditVersion++
-            return if (text.isNotEmpty()) ClearedTextSnapshot(text, cursor) else null
+            return if (text.isNotEmpty()) {
+                ClearedTextSnapshot(text, cursor, postClearBefore = "", postClearAfter = "")
+            } else {
+                null
+            }
         }
         val conn = hostConnection ?: return null
         conn.finishComposingText()
@@ -1058,7 +1079,13 @@ class EditorGuard(
             }
         }
         hostSelection = Utf16Range(0, 0)
-        return if (fullText.isNotEmpty()) ClearedTextSnapshot(fullText, cursorPos) else null
+        val postBefore = conn.getTextBeforeCursor(1024, 0)?.toString()
+        val postAfter = conn.getTextAfterCursor(1024, 0)?.toString()
+        return if (fullText.isNotEmpty()) {
+            ClearedTextSnapshot(fullText, cursorPos, postClearBefore = postBefore, postClearAfter = postAfter)
+        } else {
+            null
+        }
     }
 
     /**

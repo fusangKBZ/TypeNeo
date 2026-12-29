@@ -51,6 +51,16 @@ class AiTextClient(
 
     private val activeCalls = ConcurrentHashMap<Long, Call>()
     private val cancelledIds = ConcurrentHashMap.newKeySet<Long>()
+    private val voicePostProcessHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
 
     override fun streamRewrite(
         txn: AiActionTxn,
@@ -344,7 +354,12 @@ class AiTextClient(
                 .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            val call = httpClient.newCall(request)
+            val client = if (scene == AiScene.VOICE_POST_PROCESS) {
+                voicePostProcessHttpClient
+            } else {
+                httpClient
+            }
+            val call = client.newCall(request)
             activeCalls[txnId] = call
             if (cancelledIds.contains(txnId)) {
                 activeCalls.remove(txnId, call)
@@ -400,13 +415,32 @@ class AiTextClient(
                         }
                         val accumulated = StringBuilder()
                         var emittedAny = false
+                        val maxBytes = if (scene == AiScene.VOICE_POST_PROCESS) {
+                            VOICE_POST_PROCESS_MAX_RESPONSE_BYTES
+                        } else {
+                            Long.MAX_VALUE
+                        }
+                        var bytesRead = 0L
                         try {
                             val source = resBody.source()
                             val contentType = res.header("Content-Type").orEmpty()
                             if (contentType.contains("event-stream", ignoreCase = true)) {
                                 while (!source.exhausted()) {
                                     if (call.isCanceled() || cancelledIds.contains(txnId)) return
-                                    val line = source.readUtf8Line() ?: break
+                                    val line = if (maxBytes < Long.MAX_VALUE) {
+                                        val remaining = maxBytes - bytesRead
+                                        if (remaining < 0L) {
+                                            throw IOException("VOICE_POST_PROCESS response exceeded $maxBytes bytes")
+                                        }
+                                        val (readLine, consumed) = readUtf8LineBounded(source, remaining) ?: break
+                                        bytesRead += consumed
+                                        if (bytesRead > maxBytes) {
+                                            throw IOException("VOICE_POST_PROCESS response exceeded $maxBytes bytes")
+                                        }
+                                        readLine
+                                    } else {
+                                        source.readUtf8Line() ?: break
+                                    }
                                     if (!line.startsWith("data:")) continue
                                     val payload = line.removePrefix("data:").trim()
                                     if (payload == "[DONE]") break
@@ -423,7 +457,16 @@ class AiTextClient(
                                     }
                                 }
                             } else {
-                                val text = ByokGateway.extractNonStreamContent(source.readUtf8())
+                                val raw = if (maxBytes < Long.MAX_VALUE) {
+                                    val peeked = source.request(maxBytes + 1L)
+                                    if (peeked && source.buffer.size > maxBytes) {
+                                        throw IOException("VOICE_POST_PROCESS response exceeded $maxBytes bytes")
+                                    }
+                                    source.readUtf8()
+                                } else {
+                                    source.readUtf8()
+                                }
+                                val text = ByokGateway.extractNonStreamContent(raw)
                                 if (text.isNotEmpty()) {
                                     accumulated.append(text)
                                     if (!hasFallback || text.isNotBlank()) {
@@ -468,6 +511,39 @@ class AiTextClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        const val VOICE_POST_PROCESS_MAX_RESPONSE_BYTES: Long = 32L * 1024L
+
+        internal fun readUtf8LineBounded(
+            source: okio.BufferedSource,
+            maxBytes: Long,
+        ): Pair<String, Long>? {
+            if (maxBytes < 0L) {
+                throw IOException("Response exceeded byte limit")
+            }
+            if (source.exhausted()) return null
+            val limit = if (maxBytes == Long.MAX_VALUE) Long.MAX_VALUE else maxBytes + 1L
+            val nl = source.indexOf('\n'.code.toByte(), 0L, limit)
+            if (nl >= 0L) {
+                val hasCr = nl > 0L && source.buffer[nl - 1L] == '\r'.code.toByte()
+                val textLen = if (hasCr) nl - 1L else nl
+                val line = source.readUtf8(textLen)
+                if (hasCr) source.skip(2L) else source.skip(1L)
+                val consumed = nl + 1L
+                return line to consumed
+            }
+            // No newline within [0, limit). If more bytes remain beyond maxBytes, reject without buffering them.
+            val hasMore = source.request(limit)
+            if (hasMore && source.buffer.size >= limit) {
+                throw IOException("Response line exceeded remaining $maxBytes bytes")
+            }
+            val avail = source.buffer.size
+            if (avail == 0L) return null
+            val hasCr = source.buffer[avail - 1L] == '\r'.code.toByte()
+            val textLen = if (hasCr) avail - 1L else avail
+            val line = source.readUtf8(textLen)
+            if (hasCr) source.skip(1L)
+            return line to avail
+        }
 
         fun defaultStreamHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)

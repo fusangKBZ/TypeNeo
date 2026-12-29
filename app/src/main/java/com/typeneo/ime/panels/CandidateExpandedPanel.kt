@@ -37,7 +37,7 @@ class CandidateExpandedPanelView(
         val d = resources.displayMetrics.density
         orientation = HORIZONTAL
         setPadding(PanelTheme.dp(6, d), PanelTheme.dp(4, d), PanelTheme.dp(6, d), PanelTheme.dp(4, d))
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
 
         railContainer = LinearLayout(context).apply {
             orientation = VERTICAL
@@ -47,7 +47,13 @@ class CandidateExpandedPanelView(
             isVerticalScrollBarEnabled = false
             clipChildren = true
             clipToPadding = true
-            background = PanelTheme.roundedBg(railBgColor(tokens), 8f, d)
+            background = PanelTheme.roundedBg(
+                railBgColor(tokens),
+                8f,
+                d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.6f,
+            )
             layoutParams = LayoutParams(PanelTheme.dp(52, d), LayoutParams.MATCH_PARENT).apply {
                 marginEnd = PanelTheme.dp(6, d)
             }
@@ -73,11 +79,17 @@ class CandidateExpandedPanelView(
         tokens = nextTokens
         showSyllableRail = showRail
         val d = resources.displayMetrics.density
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
 
         // Left syllable filter rail
         railScroll.visibility = if (showSyllableRail) View.VISIBLE else View.GONE
-        railScroll.background = PanelTheme.roundedBg(railBgColor(tokens), 8f, d)
+        railScroll.background = PanelTheme.roundedBg(
+            railBgColor(tokens),
+            8f,
+            d,
+            strokeColor = PanelTheme.border(tokens),
+            strokeWidthDp = 0.6f,
+        )
         railContainer.removeAllViews()
         val slot = state.activeSyllableSlot
         val opts = state.activeSyllableOptions
@@ -104,7 +116,7 @@ class CandidateExpandedPanelView(
                     textSize = 12f
                     gravity = Gravity.CENTER
                     typeface = if (opt.isLocked) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                    setTextColor(if (opt.isLocked) Color.WHITE else PanelTheme.text(tokens))
+                    setTextColor(if (opt.isLocked) PanelTheme.onAccent(tokens) else PanelTheme.text(tokens))
                     background = if (opt.isLocked) {
                         PanelTheme.roundedBg(PanelTheme.accent(tokens), 6f, d)
                     } else {
@@ -145,8 +157,14 @@ class CandidateExpandedPanelView(
                 gravity = if (span == 4) Gravity.CENTER_VERTICAL or Gravity.START else Gravity.CENTER
                 minHeight = PanelTheme.dp(38, d)
                 setPadding(PanelTheme.dp(8, d), PanelTheme.dp(6, d), PanelTheme.dp(8, d), PanelTheme.dp(6, d))
-                background = PanelTheme.roundedBg(PanelTheme.surface(tokens), 7f, d)
-                elevation = d
+                background = PanelTheme.roundedBg(
+                    PanelTheme.surface(tokens),
+                    7f,
+                    d,
+                    strokeColor = PanelTheme.border(tokens),
+                    strokeWidthDp = 0.6f,
+                )
+                elevation = if (Color.alpha(PanelTheme.surface(tokens)) == 255) d else 0f
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
                 setOnClickListener { onCandidateClick(cand.candidateId.toLong()) }
@@ -168,6 +186,5 @@ class CandidateExpandedPanelView(
         }
     }
 
-    private fun railBgColor(t: ThemeTokens): Int =
-        if (t.isDark) 0xFF1D212A.toInt() else 0xFFF4F6F8.toInt()
+    private fun railBgColor(t: ThemeTokens): Int = PanelTheme.railBg(t)
 }

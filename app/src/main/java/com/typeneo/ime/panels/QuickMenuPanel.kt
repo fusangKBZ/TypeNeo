@@ -9,6 +9,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.SoundPool
@@ -17,12 +18,16 @@ import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.text.TextUtils
 import android.util.Log
 import com.typeneo.ime.R
+import com.typeneo.ime.topbar.TopBarIconDrawable
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.GridLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -38,14 +43,15 @@ import com.typeneo.contracts.SubPanelHost
 import com.typeneo.contracts.SubPanelId
 import com.typeneo.contracts.ThemeTokens
 import com.typeneo.contracts.TypeNeoPrefs
+import com.typeneo.settings.KeyboardSkinCatalog
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
 enum class QuickMenuItemId(val label: String) {
-    DARK("夜间模式"),
+    SKINS("皮肤外观"),
     SIZE("键盘调节"),
-    SOUND("音效与振动"),
-    FONT("字体大小"),
+    SOUND("音效字体"),
+    DICT("词库管理"),
     TOOLBAR("定制工具栏"),
     SWITCH_IME("切换输入法"),
     VOICE_CFG("语音设置"),
@@ -362,7 +368,9 @@ class KeyFeedbackController(
 
 interface QuickMenuCallbacks {
     fun onOpenSettings() {}
+    fun onOpenDictSettings() {}
     fun onOpenByokSettings() {}
+    fun onOpenSkinSettings() {}
     fun onOpenQuickSub(itemId: QuickMenuItemId, label: String) {}
     fun onToggleFloatCapsule(desiredEnabled: Boolean) {}
     fun onSwitchInputMethod() {}
@@ -384,7 +392,6 @@ class QuickMenuController(
         val prefs = prefStore.prefs.value
         return QuickMenuItemId.entries.map { id ->
             val active = when (id) {
-                QuickMenuItemId.DARK -> prefs.darkMode
                 QuickMenuItemId.CAPSULE -> prefs.floatCapsuleOn
                 QuickMenuItemId.MODE -> prefs.handMode != HandModePref.OFF
                 else -> false
@@ -396,16 +403,14 @@ class QuickMenuController(
     fun onTileClick(id: QuickMenuItemId) {
         feedbackController.onKeyFeedback()
         when (id) {
-            QuickMenuItemId.DARK -> {
-                prefStore.update { it.copy(darkMode = !it.darkMode) }
-            }
-
             QuickMenuItemId.CAPSULE -> {
                 val next = !prefStore.prefs.value.floatCapsuleOn
                 callbacks.onToggleFloatCapsule(next)
             }
 
             QuickMenuItemId.SETTINGS -> callbacks.onOpenSettings()
+
+            QuickMenuItemId.DICT -> callbacks.onOpenDictSettings()
 
             QuickMenuItemId.BYOK -> callbacks.onOpenByokSettings()
 
@@ -440,7 +445,10 @@ class QuickMenuController(
         prefStore.update { it.copy(opacity = opacity.coerceIn(0.6f, 1.0f)) }
 
     fun updateKeyFontScale(scale: Float): TypeNeoPrefs =
-        prefStore.update { it.copy(keyFontScale = scale.coerceIn(0.8f, 1.3f)) }
+        prefStore.update {
+            val safe = if (scale.isFinite()) scale.coerceIn(0.8f, 1.3f) else 1.0f
+            it.copy(keyFontScale = safe)
+        }
 
     fun updateHandMode(mode: HandModePref): TypeNeoPrefs =
         prefStore.update { it.copy(handMode = mode) }
@@ -545,15 +553,23 @@ class QuickMenuIconDrawable(
         strokePaint.strokeWidth = 1.65f
 
         when (itemId) {
-            QuickMenuItemId.DARK -> {
+            QuickMenuItemId.SKINS -> {
+                // Artist palette outline with 3 small color dots and thumb hole
                 path.reset()
-                path.moveTo(19f, 13.5f)
-                path.cubicTo(17.5f, 18.5f, 11.5f, 20.5f, 7f, 17.5f)
-                path.cubicTo(3f, 14.5f, 3f, 8f, 7.5f, 5f)
-                path.cubicTo(9f, 4f, 10.5f, 3.5f, 12f, 3.5f)
-                path.cubicTo(9.8f, 7.5f, 11.8f, 13.2f, 16.5f, 13.8f)
-                path.lineTo(19f, 13.5f)
+                path.moveTo(12f, 3.5f)
+                path.cubicTo(7f, 3.5f, 3.5f, 7f, 3.5f, 11.8f)
+                path.cubicTo(3.5f, 16.5f, 7f, 20f, 11.5f, 20f)
+                path.cubicTo(13.6f, 20f, 14.2f, 18.8f, 14.2f, 17.5f)
+                path.cubicTo(14.2f, 16.3f, 15.1f, 15.5f, 16.3f, 15.5f)
+                path.lineTo(17.8f, 15.5f)
+                path.cubicTo(19.6f, 15.5f, 20.6f, 13.8f, 20.6f, 11.8f)
+                path.cubicTo(20.6f, 7f, 16.9f, 3.5f, 12f, 3.5f)
+                path.close()
                 canvas.drawPath(path, strokePaint)
+                canvas.drawCircle(8.4f, 10.6f, 1.15f, strokePaint)
+                canvas.drawCircle(11.4f, 7.8f, 1.15f, strokePaint)
+                canvas.drawCircle(15.2f, 8.6f, 1.15f, strokePaint)
+                canvas.drawCircle(16.8f, 12.1f, 1.15f, strokePaint)
             }
 
             QuickMenuItemId.SIZE -> {
@@ -584,11 +600,27 @@ class QuickMenuIconDrawable(
                 canvas.drawArc(rect, -55f, 110f, false, strokePaint)
             }
 
-            QuickMenuItemId.FONT -> {
-                rect.set(4f, 4f, 20f, 20f)
-                canvas.drawRoundRect(rect, 3f, 3f, strokePaint)
-                canvas.drawLine(8.5f, 9f, 15.5f, 9f, strokePaint)
-                canvas.drawLine(12f, 9f, 12f, 16f, strokePaint)
+            QuickMenuItemId.DICT -> {
+                // Crisp 24x24 outline open book / dictionary with center spine and text lines
+                path.reset()
+                // Left page
+                path.moveTo(12f, 6.2f)
+                path.cubicTo(10f, 4.7f, 6.8f, 4.5f, 3.8f, 5.4f)
+                path.lineTo(3.8f, 18.4f)
+                path.cubicTo(6.8f, 17.5f, 10f, 17.8f, 12f, 19.3f)
+                // Right page
+                path.cubicTo(14f, 17.8f, 17.2f, 17.5f, 20.2f, 18.4f)
+                path.lineTo(20.2f, 5.4f)
+                path.cubicTo(17.2f, 4.5f, 14f, 4.7f, 12f, 6.2f)
+                canvas.drawPath(path, strokePaint)
+                // Center spine
+                canvas.drawLine(12f, 6.2f, 12f, 19.3f, strokePaint)
+                // Left page text lines
+                canvas.drawLine(6.4f, 9.6f, 9.6f, 9.6f, strokePaint)
+                canvas.drawLine(6.4f, 13.0f, 9.6f, 13.0f, strokePaint)
+                // Right page text lines
+                canvas.drawLine(14.4f, 9.6f, 17.6f, 9.6f, strokePaint)
+                canvas.drawLine(14.4f, 13.0f, 17.6f, 13.0f, strokePaint)
             }
 
             QuickMenuItemId.TOOLBAR -> {
@@ -707,7 +739,7 @@ class QuickMenuPanelView(
 
     fun render() {
         val d = resources.displayMetrics.density
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
         removeAllViews()
         controller.items().forEachIndexed { idx, item ->
             val color = if (item.isActive) PanelTheme.accent(tokens) else PanelTheme.text(tokens)
@@ -726,8 +758,7 @@ class QuickMenuPanelView(
                 setPadding(PanelTheme.dp(2, d), PanelTheme.dp(4, d), PanelTheme.dp(2, d), PanelTheme.dp(4, d))
                 setOnClickListener {
                     controller.onTileClick(item.id)
-                    if (item.id == QuickMenuItemId.DARK || item.id == QuickMenuItemId.CAPSULE) {
-                        tokens = tokens.copy(isDark = controller.currentPrefs().darkMode)
+                    if (item.id == QuickMenuItemId.CAPSULE) {
                         render()
                     }
                 }
@@ -776,17 +807,19 @@ data class QuickByokProviderOption(
 class QuickPhrasesSubPanelView(
     context: Context,
     private val controller: QuickMenuController,
-    private val tokens: ThemeTokens,
+    private var tokens: ThemeTokens,
     private val systemClipboardProvider: (() -> String?)? = null,
     private val currentInputTextProvider: (() -> String?)? = null,
 ) : LinearLayout(context) {
 
     private val listContainer = LinearLayout(context).apply { orientation = VERTICAL }
+    private val addClipBtn: Button
+    private val addDraftBtn: Button
 
     init {
         val d = resources.displayMetrics.density
         orientation = VERTICAL
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
         val pad = PanelTheme.dp(8, d)
         setPadding(pad, PanelTheme.dp(6, d), pad, PanelTheme.dp(6, d))
 
@@ -796,7 +829,7 @@ class QuickPhrasesSubPanelView(
                 bottomMargin = PanelTheme.dp(6, d)
             }
         }
-        addRow.addView(PanelTheme.flatButton(
+        addClipBtn = PanelTheme.flatButton(
             context = context,
             label = "+ 从剪贴板添加",
             textColor = PanelTheme.accent(tokens),
@@ -818,8 +851,9 @@ class QuickPhrasesSubPanelView(
             layoutParams = LayoutParams(0, PanelTheme.dp(32, d), 1f).apply {
                 marginEnd = PanelTheme.dp(6, d)
             }
-        })
-        addRow.addView(PanelTheme.flatButton(
+        }
+        addRow.addView(addClipBtn)
+        addDraftBtn = PanelTheme.flatButton(
             context = context,
             label = "+ 从当前输入添加",
             textColor = PanelTheme.text(tokens),
@@ -841,7 +875,8 @@ class QuickPhrasesSubPanelView(
             }
         }.apply {
             layoutParams = LayoutParams(0, PanelTheme.dp(32, d), 1f)
-        })
+        }
+        addRow.addView(addDraftBtn)
         addView(addRow)
 
         val scroll = ScrollView(context).apply {
@@ -850,6 +885,27 @@ class QuickPhrasesSubPanelView(
             addView(listContainer)
         }
         addView(scroll)
+        render()
+    }
+
+    fun updateTokens(newTokens: ThemeTokens) {
+        tokens = newTokens
+        val d = resources.displayMetrics.density
+        background = PanelTheme.panelBackground(tokens)
+        addClipBtn.apply {
+            setTextColor(PanelTheme.accent(tokens))
+            background = PanelTheme.roundedBg(PanelTheme.accentSoft(tokens), 8f, d)
+        }
+        addDraftBtn.apply {
+            setTextColor(PanelTheme.text(tokens))
+            background = PanelTheme.roundedBg(
+                PanelTheme.surface(tokens),
+                8f,
+                d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.75f,
+            )
+        }
         render()
     }
 
@@ -932,16 +988,53 @@ class QuickSubPanelView(
     private val onSoundVolumeChanged: (Float) -> Unit = {},
     private val hapticStrengthProvider: () -> Float = { 0.32f },
     private val onHapticStrengthChanged: (Float) -> Unit = {},
+    private val keyOpacityProvider: (() -> Float)? = null,
+    private val onKeyOpacityChanged: ((Float) -> Unit)? = null,
+    private val activeSkinIdProvider: () -> String = { KeyboardSkinCatalog.ID_CLOUD_MIST },
+    private val onSelectSkin: (String) -> Unit = {},
+    private val onOpenSkinSettings: () -> Unit = {},
 ) : LinearLayout(context) {
 
     private val body = LinearLayout(context).apply { orientation = VERTICAL }
     private var phrasesView: QuickPhrasesSubPanelView? = null
     private var isDraggingSlider = false
+    internal data class SliderThemeKey(
+        val isDark: Boolean,
+        val bg: Int,
+        val surface: Int,
+        val border: Int,
+        val text: Int,
+        val accent: Int,
+        val accentSoft: Int,
+    )
+
+    companion object {
+        internal fun shouldReuseSoundSliders(
+            itemId: QuickMenuItemId,
+            cachedKey: SliderThemeKey?,
+            currentKey: SliderThemeKey,
+            hasAllSliders: Boolean,
+        ): Boolean = itemId == QuickMenuItemId.SOUND && cachedKey == currentKey && hasAllSliders
+    }
+
+    private fun currentSliderThemeKey(t: ThemeTokens = tokens): SliderThemeKey =
+        SliderThemeKey(
+            isDark = t.isDark,
+            bg = PanelTheme.bg(t),
+            surface = PanelTheme.surface(t),
+            border = PanelTheme.border(t),
+            text = PanelTheme.text(t),
+            accent = PanelTheme.accent(t),
+            accentSoft = PanelTheme.accentSoft(t),
+        )
+
     private var activeSoundSlider: SeekBar? = null
     private var activeSoundValueView: TextView? = null
     private var activeHapticSlider: SeekBar? = null
     private var activeHapticValueView: TextView? = null
-    private var lastSliderTokens: ThemeTokens? = null
+    private var activeFontSlider: SeekBar? = null
+    private var activeFontValueView: TextView? = null
+    private var lastSliderThemeKey: SliderThemeKey? = null
 
     override fun onDetachedFromWindow() {
         isDraggingSlider = false
@@ -951,7 +1044,7 @@ class QuickSubPanelView(
     init {
         val d = resources.displayMetrics.density
         orientation = VERTICAL
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
         if (itemId == QuickMenuItemId.PHRASES) {
             val pv = QuickPhrasesSubPanelView(
                 context = context,
@@ -975,6 +1068,23 @@ class QuickSubPanelView(
         }
     }
 
+    fun updateTokens(newTokens: ThemeTokens) {
+        val nextThemeKey = currentSliderThemeKey(newTokens)
+        val visualThemeChanged = lastSliderThemeKey != nextThemeKey
+        tokens = newTokens
+        if (visualThemeChanged || itemId != QuickMenuItemId.SOUND) {
+            background = PanelTheme.panelBackground(tokens)
+            if (visualThemeChanged) {
+                lastSliderThemeKey = null
+            }
+        }
+        phrasesView?.let {
+            it.updateTokens(newTokens)
+            return
+        }
+        render()
+    }
+
     fun render() {
         phrasesView?.let {
             it.render()
@@ -983,20 +1093,244 @@ class QuickSubPanelView(
         if (isDraggingSlider) return
         val d = resources.displayMetrics.density
         val prefs = controller.currentPrefs()
-        if (itemId != QuickMenuItemId.SOUND ||
-            lastSliderTokens != tokens ||
-            activeSoundSlider == null ||
-            activeHapticSlider == null
-        ) {
+        val themeKey = currentSliderThemeKey(tokens)
+        val hasAllSliders = activeSoundSlider != null &&
+            activeHapticSlider != null &&
+            activeFontSlider != null
+        if (!shouldReuseSoundSliders(itemId, lastSliderThemeKey, themeKey, hasAllSliders)) {
             body.removeAllViews()
             activeSoundSlider = null
             activeSoundValueView = null
             activeHapticSlider = null
             activeHapticValueView = null
-            lastSliderTokens = null
+            activeFontSlider = null
+            activeFontValueView = null
+            lastSliderThemeKey = null
         }
 
         when (itemId) {
+            QuickMenuItemId.SKINS -> {
+                val activeId = activeSkinIdProvider()
+                val grid = GridLayout(context).apply {
+                    columnCount = 3
+                    rowCount = 2
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+                }
+                val accentColor = PanelTheme.accent(tokens)
+                val borderColor = PanelTheme.border(tokens)
+                val textColor = PanelTheme.text(tokens)
+                val subColor = PanelTheme.sub(tokens)
+                val tileMargin = PanelTheme.dp(3, d)
+                val previewHeight = PanelTheme.dp(42, d)
+
+                KeyboardSkinCatalog.PRESETS.forEachIndexed { idx, spec ->
+                    val isCurrent = spec.id == activeId
+                    val card = LinearLayout(context).apply {
+                        orientation = VERTICAL
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        background = PanelTheme.roundedBg(
+                            if (isCurrent) PanelTheme.accentSoft(tokens) else PanelTheme.surface(tokens),
+                            11f,
+                            d,
+                            strokeColor = if (isCurrent) accentColor else borderColor,
+                            strokeWidthDp = if (isCurrent) 1.6f else 0.7f,
+                        )
+                        setPadding(PanelTheme.dp(6, d), PanelTheme.dp(6, d), PanelTheme.dp(6, d), PanelTheme.dp(6, d))
+                        setOnClickListener {
+                            onSelectSkin(spec.id)
+                            PanelTheme.syncSkin(
+                                skin = spec,
+                                customBgEnabled = false,
+                                effectiveIsDark = spec.isDark,
+                            )
+                            updateTokens(tokens.copy(isDark = spec.isDark))
+                        }
+                    }
+
+                    // Mini visual keyboard preview box
+                    val previewBox = FrameLayout(context).apply {
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            if (spec.bgColors.size >= 2) {
+                                orientation = android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM
+                                colors = spec.bgColors.copyOf()
+                            } else {
+                                setColor(spec.bgColors.firstOrNull() ?: 0xFFEEF1F5.toInt())
+                            }
+                            cornerRadius = 8f * d
+                            setStroke(PanelTheme.dp(1, d).coerceAtLeast(1), spec.topBarBorder)
+                        }
+                        layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, previewHeight).apply {
+                            bottomMargin = PanelTheme.dp(5, d)
+                        }
+                    }
+
+                    val keyRow = LinearLayout(context).apply {
+                        orientation = HORIZONTAL
+                        gravity = Gravity.CENTER
+                        setPadding(PanelTheme.dp(6, d), 0, PanelTheme.dp(6, d), PanelTheme.dp(6, d))
+                        layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+                        )
+                    }
+                    repeat(2) {
+                        keyRow.addView(
+                            View(context).apply {
+                                background = PanelTheme.roundedBg(
+                                    spec.keyNormal,
+                                    3f,
+                                    d,
+                                    strokeColor = spec.keyStroke.takeIf { it != 0 },
+                                    strokeWidthDp = 0.5f,
+                                )
+                                layoutParams = LinearLayout.LayoutParams(0, PanelTheme.dp(13, d), 1f).apply {
+                                    marginEnd = PanelTheme.dp(3, d)
+                                }
+                            },
+                        )
+                    }
+                    keyRow.addView(
+                        View(context).apply {
+                            background = PanelTheme.roundedBg(spec.accent, 3f, d)
+                            layoutParams = LinearLayout.LayoutParams(0, PanelTheme.dp(13, d), 1.15f)
+                        },
+                    )
+                    previewBox.addView(keyRow)
+
+                    if (isCurrent) {
+                        previewBox.addView(
+                            TextView(context).apply {
+                                text = "✓"
+                                textSize = 9f
+                                typeface = Typeface.DEFAULT_BOLD
+                                gravity = Gravity.CENTER
+                                setTextColor(0xFFFFFFFF.toInt())
+                                background = android.graphics.drawable.GradientDrawable().apply {
+                                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                                    setColor(accentColor)
+                                }
+                                layoutParams = FrameLayout.LayoutParams(
+                                    PanelTheme.dp(15, d),
+                                    PanelTheme.dp(15, d),
+                                    Gravity.TOP or Gravity.END,
+                                ).apply {
+                                    topMargin = PanelTheme.dp(3, d)
+                                    marginEnd = PanelTheme.dp(3, d)
+                                }
+                            },
+                        )
+                    }
+                    card.addView(previewBox)
+
+                    card.addView(TextView(context).apply {
+                        text = spec.name
+                        textSize = 11.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setTextColor(if (isCurrent) accentColor else textColor)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LayoutParams.MATCH_PARENT,
+                            LayoutParams.WRAP_CONTENT,
+                        )
+                    })
+                    card.addView(TextView(context).apply {
+                        text = if (isCurrent) "使用中" else if (spec.isDark) "暗色" else "浅色"
+                        textSize = 9.5f
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                        setTextColor(if (isCurrent) accentColor else subColor)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LayoutParams.MATCH_PARENT,
+                            LayoutParams.WRAP_CONTENT,
+                        ).apply { topMargin = PanelTheme.dp(1, d) }
+                    })
+
+                    val lp = GridLayout.LayoutParams(
+                        GridLayout.spec(idx / 3),
+                        GridLayout.spec(idx % 3, 1f),
+                    ).apply {
+                        width = 0
+                        height = LayoutParams.WRAP_CONTENT
+                        setMargins(tileMargin, tileMargin, tileMargin, tileMargin)
+                    }
+                    grid.addView(card, lp)
+                }
+
+                // 6th tile: Custom background / opacity settings
+                val customCard = LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    background = PanelTheme.roundedBg(
+                        PanelTheme.accentSoft(tokens),
+                        11f,
+                        d,
+                        strokeColor = KeyboardSkinCatalog.applyAlpha(accentColor, 0.45f),
+                        strokeWidthDp = 0.9f,
+                    )
+                    setPadding(PanelTheme.dp(6, d), PanelTheme.dp(6, d), PanelTheme.dp(6, d), PanelTheme.dp(6, d))
+                    setOnClickListener { onOpenSkinSettings() }
+                }
+                val customIconBox = FrameLayout(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, previewHeight).apply {
+                        bottomMargin = PanelTheme.dp(5, d)
+                    }
+                }
+                val paletteIcon = QuickMenuIconDrawable(QuickMenuItemId.SKINS, accentColor, density = d).apply {
+                    val sz = PanelTheme.dp(24, d)
+                    setBounds(0, 0, sz, sz)
+                }
+                customIconBox.addView(
+                    ImageView(context).apply {
+                        setImageDrawable(paletteIcon)
+                        layoutParams = FrameLayout.LayoutParams(
+                            PanelTheme.dp(24, d),
+                            PanelTheme.dp(24, d),
+                            Gravity.CENTER,
+                        )
+                    },
+                )
+                customCard.addView(customIconBox)
+                customCard.addView(TextView(context).apply {
+                    text = "自定义"
+                    textSize = 11.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    setTextColor(accentColor)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LayoutParams.MATCH_PARENT,
+                        LayoutParams.WRAP_CONTENT,
+                    )
+                })
+                customCard.addView(TextView(context).apply {
+                    text = "背景/透明度"
+                    textSize = 9.5f
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    setTextColor(subColor)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LayoutParams.MATCH_PARENT,
+                        LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = PanelTheme.dp(1, d) }
+                })
+                grid.addView(
+                    customCard,
+                    GridLayout.LayoutParams(
+                        GridLayout.spec(1),
+                        GridLayout.spec(2, 1f),
+                    ).apply {
+                        width = 0
+                        height = LayoutParams.WRAP_CONTENT
+                        setMargins(tileMargin, tileMargin, tileMargin, tileMargin)
+                    },
+                )
+
+                body.addView(grid)
+            }
+
             QuickMenuItemId.SIZE -> {
                 addCard(
                     "键盘高度",
@@ -1014,14 +1348,16 @@ class QuickSubPanelView(
                     },
                     d,
                 )
+                val currentOp = keyOpacityProvider?.invoke() ?: prefs.opacity
                 addCard(
                     "键盘透明度",
                     makeSegmented(
                         listOf(0.82f to "82%", 0.92f to "92%", 1.0f to "100%"),
-                        listOf(0.82f, 0.92f, 1.0f).minByOrNull { kotlin.math.abs(it - prefs.opacity) } ?: 1.0f,
+                        listOf(0.82f, 0.92f, 1.0f).minByOrNull { kotlin.math.abs(it - currentOp) } ?: 1.0f,
                         d,
                     ) {
                         controller.updateOpacity(it)
+                        onKeyOpacityChanged?.invoke(it)
                         render()
                     },
                     d,
@@ -1047,22 +1383,37 @@ class QuickSubPanelView(
                 val rawHaptic = hapticStrengthProvider()
                 val safeHaptic = if (rawHaptic.isNaN()) 0.32f else rawHaptic.coerceIn(0f, 1f)
                 val targetHapticPct = if (prefs.vibrateOn) (safeHaptic * 100f).roundToInt().coerceIn(0, 100) else 0
+                val rawFont = prefs.keyFontScale
+                val safeFont = if (rawFont.isFinite()) rawFont.coerceIn(0.80f, 1.30f) else 1.0f
+                val targetFontPct = (safeFont * 100f).roundToInt().coerceIn(80, 130)
+                val fontFormatter: (Int) -> String = { pct ->
+                    if (pct == 100) "100% · 标准" else "${pct}%"
+                }
 
                 val sBar = activeSoundSlider
                 val sVal = activeSoundValueView
                 val hBar = activeHapticSlider
                 val hVal = activeHapticValueView
-                if (lastSliderTokens == tokens && sBar != null && sVal != null && hBar != null && hVal != null) {
+                val fBar = activeFontSlider
+                val fVal = activeFontValueView
+                if (lastSliderThemeKey == themeKey &&
+                    sBar != null && sVal != null &&
+                    hBar != null && hVal != null &&
+                    fBar != null && fVal != null
+                ) {
                     if (sBar.progress != targetSoundPct) sBar.progress = targetSoundPct
                     sVal.text = if (targetSoundPct == 0) "关闭" else "${targetSoundPct}%"
                     if (hBar.progress != targetHapticPct) hBar.progress = targetHapticPct
                     hVal.text = if (targetHapticPct == 0) "关闭" else "${targetHapticPct}%"
+                    val fontProgress = targetFontPct - 80
+                    if (fBar.progress != fontProgress) fBar.progress = fontProgress
+                    fVal.text = fontFormatter(targetFontPct)
                     return
                 }
 
                 val (soundCard, soundBar, soundVal) = makeSliderCard(
                     title = "按键声音大小",
-                    initialPercent = targetSoundPct,
+                    initialValue = targetSoundPct,
                     d = d,
                     onProgressChanged = { pct ->
                         onSoundVolumeChanged(pct / 100f)
@@ -1081,7 +1432,7 @@ class QuickSubPanelView(
 
                 val (hapticCard, hapticBar, hapticVal) = makeSliderCard(
                     title = "震动强度",
-                    initialPercent = targetHapticPct,
+                    initialValue = targetHapticPct,
                     d = d,
                     onProgressChanged = { pct ->
                         onHapticStrengthChanged(pct / 100f)
@@ -1099,11 +1450,32 @@ class QuickSubPanelView(
                 )
                 body.addView(hapticCard)
 
+                val (fontCard, fontBar, fontVal) = makeSliderCard(
+                    title = "键面字体大小",
+                    initialValue = targetFontPct,
+                    d = d,
+                    minValue = 80,
+                    maxValue = 130,
+                    valueFormatter = fontFormatter,
+                    onProgressChanged = { pct ->
+                        controller.updateKeyFontScale(pct / 100f)
+                    },
+                    onStopTracking = { pct ->
+                        val targetScale = pct / 100f
+                        if (kotlin.math.abs(controller.currentPrefs().keyFontScale - targetScale) > 0.0005f) {
+                            controller.updateKeyFontScale(targetScale)
+                        }
+                    },
+                )
+                body.addView(fontCard)
+
                 activeSoundSlider = soundBar
                 activeSoundValueView = soundVal
                 activeHapticSlider = hapticBar
                 activeHapticValueView = hapticVal
-                lastSliderTokens = tokens
+                activeFontSlider = fontBar
+                activeFontValueView = fontVal
+                lastSliderThemeKey = themeKey
 
                 body.addView(PanelTheme.flatButton(
                     context = context,
@@ -1125,19 +1497,6 @@ class QuickSubPanelView(
                 })
             }
 
-            QuickMenuItemId.FONT -> {
-                val options = listOf(0.88f to "小", 1.0f to "标准", 1.12f to "大", 1.22f to "特大")
-                val nearest = options.minByOrNull { kotlin.math.abs(it.first - prefs.keyFontScale) }?.first ?: 1.0f
-                addCard(
-                    "键面字号",
-                    makeSegmented(options, nearest, d) {
-                        controller.updateKeyFontScale(it)
-                        render()
-                    },
-                    d,
-                )
-            }
-
             QuickMenuItemId.TOOLBAR -> {
                 val toggleable = listOf(
                     "emoji" to "表情",
@@ -1148,13 +1507,165 @@ class QuickSubPanelView(
                     "num" to "123 数字",
                     "sym" to "符号",
                 )
-                toggleable.forEach { (id, label) ->
-                    val enabled = prefs.toolbarItemIds.contains(id)
-                    addCard(label, makeSwitch(enabled, d) {
-                        controller.toggleToolbarItem(id, it)
-                        render()
-                    }, d)
+                val grid = GridLayout(context).apply {
+                    columnCount = 4
+                    rowCount = 2
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
                 }
+                val accentColor = PanelTheme.accent(tokens)
+                val borderColor = PanelTheme.border(tokens)
+                val subColor = PanelTheme.sub(tokens)
+                val tileMargin = PanelTheme.dp(3, d)
+                val tileHeight = PanelTheme.dp(70, d)
+
+                toggleable.forEachIndexed { idx, (id, label) ->
+                    val enabled = prefs.toolbarItemIds.contains(id)
+                    val contentColor = if (enabled) accentColor else subColor
+                    val contentAlpha = if (enabled) 1f else 0.75f
+
+                    val tile = FrameLayout(context).apply {
+                        background = PanelTheme.roundedBg(
+                            if (enabled) PanelTheme.accentSoft(tokens) else PanelTheme.surface(tokens),
+                            10f,
+                            d,
+                            strokeColor = if (enabled) accentColor else borderColor,
+                            strokeWidthDp = if (enabled) 1.3f else 0.7f,
+                        )
+                        setOnClickListener {
+                            controller.toggleToolbarItem(id, !enabled)
+                            render()
+                        }
+                    }
+
+                    // Top-right selection badge
+                    val badge = if (enabled) {
+                        TextView(context).apply {
+                            text = "✓"
+                            textSize = 8.5f
+                            typeface = Typeface.DEFAULT_BOLD
+                            gravity = Gravity.CENTER
+                            setTextColor(0xFFFFFFFF.toInt())
+                            background = android.graphics.drawable.GradientDrawable().apply {
+                                shape = android.graphics.drawable.GradientDrawable.OVAL
+                                setColor(accentColor)
+                            }
+                            layoutParams = FrameLayout.LayoutParams(
+                                PanelTheme.dp(14, d),
+                                PanelTheme.dp(14, d),
+                                Gravity.TOP or Gravity.END,
+                            ).apply {
+                                topMargin = PanelTheme.dp(5, d)
+                                marginEnd = PanelTheme.dp(5, d)
+                            }
+                        }
+                    } else {
+                        View(context).apply {
+                            background = android.graphics.drawable.GradientDrawable().apply {
+                                shape = android.graphics.drawable.GradientDrawable.OVAL
+                                setColor(0x00000000)
+                                setStroke(PanelTheme.dp(1, d).coerceAtLeast(1), borderColor)
+                            }
+                            layoutParams = FrameLayout.LayoutParams(
+                                PanelTheme.dp(12, d),
+                                PanelTheme.dp(12, d),
+                                Gravity.TOP or Gravity.END,
+                            ).apply {
+                                topMargin = PanelTheme.dp(6, d)
+                                marginEnd = PanelTheme.dp(6, d)
+                            }
+                        }
+                    }
+                    tile.addView(badge)
+
+                    val centerCol = LinearLayout(context).apply {
+                        orientation = VERTICAL
+                        gravity = Gravity.CENTER
+                        alpha = contentAlpha
+                        setPadding(PanelTheme.dp(4, d), PanelTheme.dp(6, d), PanelTheme.dp(4, d), PanelTheme.dp(4, d))
+                        layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                        )
+                    }
+                    val iconDrawable = TopBarIconDrawable(id, contentColor, d).apply {
+                        val sz = PanelTheme.dp(22, d)
+                        setBounds(0, 0, sz, sz)
+                    }
+                    centerCol.addView(
+                        ImageView(context).apply {
+                            setImageDrawable(iconDrawable)
+                            layoutParams = LinearLayout.LayoutParams(
+                                PanelTheme.dp(22, d),
+                                PanelTheme.dp(22, d),
+                            )
+                        },
+                    )
+                    centerCol.addView(
+                        TextView(context).apply {
+                            text = label
+                            textSize = 11f
+                            typeface = if (enabled) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                            gravity = Gravity.CENTER
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            setTextColor(contentColor)
+                            layoutParams = LinearLayout.LayoutParams(
+                                LayoutParams.MATCH_PARENT,
+                                LayoutParams.WRAP_CONTENT,
+                            ).apply { topMargin = PanelTheme.dp(5, d) }
+                        },
+                    )
+                    tile.addView(centerCol)
+
+                    val lp = GridLayout.LayoutParams(
+                        GridLayout.spec(idx / 4),
+                        GridLayout.spec(idx % 4, 1f),
+                    ).apply {
+                        width = 0
+                        height = tileHeight
+                        setMargins(tileMargin, tileMargin, tileMargin, tileMargin)
+                    }
+                    grid.addView(tile, lp)
+                }
+
+                // 8th slot: balanced non-clickable hint card
+                val hintTile = FrameLayout(context).apply {
+                    background = PanelTheme.roundedBg(
+                        PanelTheme.bg(tokens),
+                        10f,
+                        d,
+                        strokeColor = borderColor,
+                        strokeWidthDp = 0.6f,
+                    )
+                    isClickable = false
+                    isFocusable = false
+                }
+                hintTile.addView(
+                    TextView(context).apply {
+                        text = "点击图标\n开关顶栏"
+                        textSize = 10.5f
+                        gravity = Gravity.CENTER
+                        alpha = 0.75f
+                        setTextColor(subColor)
+                        layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                            Gravity.CENTER,
+                        )
+                    },
+                )
+                grid.addView(
+                    hintTile,
+                    GridLayout.LayoutParams(
+                        GridLayout.spec(1),
+                        GridLayout.spec(3, 1f),
+                    ).apply {
+                        width = 0
+                        height = tileHeight
+                        setMargins(tileMargin, tileMargin, tileMargin, tileMargin)
+                    },
+                )
+                body.addView(grid)
             }
 
             QuickMenuItemId.VOICE_CFG -> {
@@ -1300,12 +1811,16 @@ class QuickSubPanelView(
 
     private fun makeSliderCard(
         title: String,
-        initialPercent: Int,
+        initialValue: Int,
         d: Float,
+        minValue: Int = 0,
+        maxValue: Int = 100,
+        valueFormatter: (Int) -> String = { if (it == 0) "关闭" else "${it}%" },
         onProgressChanged: (Int) -> Unit,
-        onStopTracking: (Int) -> Unit,
+        onStopTracking: (Int) -> Unit = {},
     ): Triple<LinearLayout, SeekBar, TextView> {
-        val clampedInitial = initialPercent.coerceIn(0, 100)
+        val safeMax = maxValue.coerceAtLeast(minValue + 1)
+        val clampedInitial = initialValue.coerceIn(minValue, safeMax)
         val card = LinearLayout(context).apply {
             orientation = VERTICAL
             background = PanelTheme.roundedBg(
@@ -1328,7 +1843,7 @@ class QuickSubPanelView(
             }
         }
         val valueView = TextView(context).apply {
-            text = if (clampedInitial == 0) "关闭" else "${clampedInitial}%"
+            text = valueFormatter(clampedInitial)
             textSize = 12f
             gravity = Gravity.END
             setTextColor(PanelTheme.accent(tokens))
@@ -1348,8 +1863,8 @@ class QuickSubPanelView(
         val accentTint = ColorStateList.valueOf(PanelTheme.accent(tokens))
         val trackTint = ColorStateList.valueOf(PanelTheme.border(tokens))
         val seekBar = SeekBar(context).apply {
-            max = 100
-            progress = clampedInitial
+            max = safeMax - minValue
+            progress = clampedInitial - minValue
             progressTintList = accentTint
             thumbTintList = accentTint
             progressBackgroundTintList = trackTint
@@ -1358,10 +1873,10 @@ class QuickSubPanelView(
             setOnSeekBarChangeListener(
                 object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                        val pct = progress.coerceIn(0, 100)
-                        valueView.text = if (pct == 0) "关闭" else "${pct}%"
+                        val value = (minValue + progress).coerceIn(minValue, safeMax)
+                        valueView.text = valueFormatter(value)
                         if (fromUser) {
-                            onProgressChanged(pct)
+                            onProgressChanged(value)
                         }
                     }
 
@@ -1371,8 +1886,8 @@ class QuickSubPanelView(
 
                     override fun onStopTrackingTouch(seekBar: SeekBar?) {
                         isDraggingSlider = false
-                        val pct = (seekBar?.progress ?: 0).coerceIn(0, 100)
-                        onStopTracking(pct)
+                        val value = (minValue + (seekBar?.progress ?: 0)).coerceIn(minValue, safeMax)
+                        onStopTracking(value)
                     }
                 },
             )

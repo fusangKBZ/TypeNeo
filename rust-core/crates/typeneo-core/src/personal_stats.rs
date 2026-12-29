@@ -185,6 +185,36 @@ impl RollbackQueue {
             .collect()
     }
 
+    /// Returns candidate & segment texts of non-flushed committed records overlapping `deleted_range`,
+    /// used by `SessionTopicCache` to evict & suppress rolled-back words immediately on backspace.
+    pub fn texts_overlapping_range(&self, deleted_range: Utf16Range) -> Vec<String> {
+        let mut out = Vec::new();
+        for cid in self.order.iter().rev() {
+            let Some(rec) = self.records.get(cid) else {
+                continue;
+            };
+            if rec.final_result != Some(WriteResult::Committed)
+                || rec.learning_flushed
+                || rec.range_confidence == RangeConfidence::Unknown
+            {
+                continue;
+            }
+            let mut hit = false;
+            for cs in &rec.segments {
+                if let Some(hr) = cs.seg.host_utf16_range {
+                    if deleted_range.start < hr.end && deleted_range.end > hr.start {
+                        hit = true;
+                        out.push(cs.seg.text.clone());
+                    }
+                }
+            }
+            if hit {
+                out.push(rec.candidate.text.clone());
+            }
+        }
+        out
+    }
+
     pub fn reconcile_single(
         &mut self,
         commit_id: u64,

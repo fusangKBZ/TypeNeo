@@ -1033,8 +1033,9 @@ class PanelsBigBangAndAskTest {
         )
 
         assertEquals(12, menu.items().size)
-        menu.onTileClick(QuickMenuItemId.DARK)
-        assertTrue(prefStore.prefs.value.darkMode)
+        assertTrue(menu.items().any { it.id == QuickMenuItemId.SKINS && it.label == "皮肤外观" })
+        menu.onTileClick(QuickMenuItemId.SKINS)
+        assertEquals(SubPanelId.QUICK_SUB, host.openedPanels.last().first)
         assertEquals(1, soundCalls)
         assertEquals(1, hapticCalls)
 
@@ -1132,6 +1133,7 @@ class PanelsBigBangAndAskTest {
         val openedSubs = mutableListOf<Pair<QuickMenuItemId, String>>()
         var byokOpened = false
         var settingsOpened = false
+        var dictSettingsOpened = false
         var capsuleToggle: Boolean? = null
         var switchImeCalled = false
 
@@ -1153,6 +1155,10 @@ class PanelsBigBangAndAskTest {
                     settingsOpened = true
                 }
 
+                override fun onOpenDictSettings() {
+                    dictSettingsOpened = true
+                }
+
                 override fun onOpenByokSettings() {
                     byokOpened = true
                 }
@@ -1172,11 +1178,12 @@ class PanelsBigBangAndAskTest {
         )
 
         assertEquals(12, QuickMenuItemId.entries.size)
+        assertEquals("音效字体", QuickMenuItemId.SOUND.label)
+        assertEquals("词库管理", QuickMenuItemId.DICT.label)
         assertEquals("切换输入法", QuickMenuItemId.SWITCH_IME.label)
         val subItems = listOf(
             QuickMenuItemId.SIZE,
             QuickMenuItemId.SOUND,
-            QuickMenuItemId.FONT,
             QuickMenuItemId.TOOLBAR,
             QuickMenuItemId.VOICE_CFG,
             QuickMenuItemId.MODE,
@@ -1186,6 +1193,8 @@ class PanelsBigBangAndAskTest {
         assertEquals(subItems.map { it to it.label }, openedSubs)
         assertEquals(subItems.size, host.openedPanels.count { it.first == SubPanelId.QUICK_SUB && it.second })
 
+        menu.onTileClick(QuickMenuItemId.DICT)
+        assertTrue(dictSettingsOpened)
         menu.onTileClick(QuickMenuItemId.BYOK)
         assertTrue(byokOpened)
         menu.onTileClick(QuickMenuItemId.SETTINGS)
@@ -1195,6 +1204,35 @@ class PanelsBigBangAndAskTest {
         menu.onTileClick(QuickMenuItemId.SWITCH_IME)
         assertTrue(switchImeCalled)
         assertEquals(subItems.size, host.openedPanels.count { it.first == SubPanelId.QUICK_SUB && it.second })
+
+        // Verify continuous font scale update, bounds clamping (0.8..1.3), and non-finite fallback
+        menu.updateKeyFontScale(1.15f)
+        assertEquals(1.15f, prefStore.prefs.value.keyFontScale, 0.0001f)
+        menu.updateKeyFontScale(0.50f)
+        assertEquals(0.80f, prefStore.prefs.value.keyFontScale, 0.0001f)
+        menu.updateKeyFontScale(2.00f)
+        assertEquals(1.30f, prefStore.prefs.value.keyFontScale, 0.0001f)
+        menu.updateKeyFontScale(Float.NaN)
+        assertEquals(1.00f, prefStore.prefs.value.keyFontScale, 0.0001f)
+        menu.updateKeyFontScale(Float.POSITIVE_INFINITY)
+        assertEquals(1.00f, prefStore.prefs.value.keyFontScale, 0.0001f)
+
+        // Verify slider reuse key ignores non-visual ThemeTokens changes (e.g. font scale drag)
+        val lightKey = QuickSubPanelView.SliderThemeKey(
+            isDark = false,
+            bg = 0xFF111111.toInt(),
+            surface = 0xFF222222.toInt(),
+            border = 0xFF333333.toInt(),
+            text = 0xFF444444.toInt(),
+            accent = 0xFF555555.toInt(),
+            accentSoft = 0xFF666666.toInt(),
+        )
+        assertTrue(QuickSubPanelView.shouldReuseSoundSliders(QuickMenuItemId.SOUND, lightKey, lightKey, hasAllSliders = true))
+        assertFalse(QuickSubPanelView.shouldReuseSoundSliders(QuickMenuItemId.SOUND, lightKey, lightKey, hasAllSliders = false))
+        assertFalse(QuickSubPanelView.shouldReuseSoundSliders(QuickMenuItemId.SOUND, null, lightKey, hasAllSliders = true))
+        assertFalse(QuickSubPanelView.shouldReuseSoundSliders(QuickMenuItemId.SOUND, lightKey, lightKey.copy(accent = 0xFF777777.toInt()), hasAllSliders = true))
+        assertFalse(QuickSubPanelView.shouldReuseSoundSliders(QuickMenuItemId.SOUND, lightKey, lightKey.copy(isDark = true), hasAllSliders = true))
+        assertFalse(QuickSubPanelView.shouldReuseSoundSliders(QuickMenuItemId.SKINS, lightKey, lightKey, hasAllSliders = true))
     }
 
     @Test

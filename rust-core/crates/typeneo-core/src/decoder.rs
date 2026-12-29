@@ -28,13 +28,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const BEAM_WIDTH: usize = 48;
-pub const LONG_SENTENCE_BEAM_WIDTH: usize = 64;
+pub const TWO_SYLLABLE_BEAM_WIDTH: usize = 72;
+pub const LONG_SENTENCE_BEAM_WIDTH: usize = 40;
 pub const MAX_WORD_SYLS: usize = 16;
 pub const MAX_EDGES_PER_SPAN: usize = 24;
 pub const MAX_EDGES_PER_SPAN_LONG: usize = 16;
-pub const MAX_SINGLE_CHAR_EDGES_PER_SPAN: usize = 48;
+pub const MAX_SINGLE_CHAR_EDGES_PER_SPAN: usize = 64;
+pub const MAX_SINGLE_CHAR_EDGES_MID: usize = 24;
+pub const MAX_SINGLE_CHAR_EDGES_LONG: usize = 16;
+pub const MAX_SINGLE_CHAR_EDGES_XLONG: usize = 12;
 pub const MAX_LOCKED_EDGES_PER_SPAN: usize = 200;
 pub const MAX_CANDIDATES: usize = 64;
+pub const MAX_TWO_SYLLABLE_CANDIDATES: usize = 80;
 pub const MAX_LOCKED_CANDIDATES: usize = 160;
 pub const RERANK_POOL_TOP_K: usize = 8;
 
@@ -136,6 +141,10 @@ pub trait PersonalLookup {
     /// `(word_text, ext_bonus_ln, source_flags, allowed_flows)`.
     fn user_words_for_code(&self, code: &str) -> Vec<(String, f32, u32, u32)>;
     fn has_user_prefix(&self, prefix: &str) -> bool;
+    /// Optional pure-RAM session topic bonus (`ln`), strictly capped at `1.2` by the decoder.
+    fn topic_bonus_ln(&self, _word: &str) -> f64 {
+        0.0
+    }
 }
 
 /// Standalone helper for exact P0 score breakdown calculation over a segmented word path.
@@ -230,7 +239,7 @@ pub struct DecodeOutput {
 
 #[derive(Debug, Clone)]
 struct SlotOption {
-    code: String,
+    code: Arc<str>,
     touch_ln: f64,
 }
 
@@ -241,8 +250,9 @@ struct LatticeEdge {
     word_id: u32,
     text: Arc<str>,
     code: Arc<str>,
-    syllable_path: Vec<String>,
+    syllable_path: Vec<Arc<str>>,
     touch_ln: f64,
+    #[allow(dead_code)]
     base_log_prob_ln: f64,
     ext_bonus_ln: f64,
     source_flags: u32,
@@ -263,7 +273,7 @@ struct BeamState {
     history_ids: Vec<u32>,
     prev_word_text: Option<Arc<str>>,
     words: Vec<BeamWord>,
-    syllable_path: Vec<String>,
+    syllable_path: Vec<Arc<str>>,
     touch_ln: f64,
     ngram_ln: f64,
     user_unigram_ln: f64,
@@ -273,6 +283,7 @@ struct BeamState {
     raw_ext_ln: f64,
     source_flags: u32,
     allowed_flows: u32,
+    #[allow(dead_code)]
     total_score: f64,
     initialized_masks: bool,
 }
@@ -340,7 +351,7 @@ fn key_label(k: &KeyInput) -> String {
     }
 }
 
-fn detect_repeated_h_keys(layout_id: crate::xiaohe_table::LayoutId, keys: &[KeyInput]) -> Option<bool> {
+pub(crate) fn detect_repeated_h_keys(layout_id: crate::xiaohe_table::LayoutId, keys: &[KeyInput]) -> Option<bool> {
     if keys.len() < 2 {
         return None;
     }
@@ -467,6 +478,63 @@ fn single_letter_quick_chars(ch: char) -> &'static [&'static str] {
         'e' => &["而", "二", "儿", "尔", "额", "恶", "饿", "恩", "耳"],
         'o' => &["哦", "偶", "欧", "噢", "呕", "鸥"],
         _ => &[],
+    }
+}
+
+pub(crate) fn apply_en_whitelist_items(
+    config: &SessionConfig,
+    keys: &[KeyInput],
+    overlay: &OverlayTrie,
+    items: &mut Vec<CandidateItem>,
+    next_cand_id: &mut u64,
+) {
+    let total_keys = keys.len();
+    if !(config.allow_en_whitelist && total_keys >= 2) {
+        return;
+    }
+    if let Some(seq) = encode_keys_to_14key_seq(config.layout_id, keys) {
+        let mut en_items: Vec<CandidateItem> = Vec::new();
+        for en in overlay.lookup_en_whitelist(config.layout_id, &seq) {
+            let physical_ok = keys.iter().zip(en.lower.chars()).all(|(k, c)| match k {
+                KeyInput::PhysicalKey { ch, .. } => {
+                    ch.chars().next().map(|x| x.to_ascii_lowercase()) == Some(c)
+                }
+                KeyInput::SoftKeyTouch { .. } => {
+                    if let KeyInput::SoftKeyTouch { key_id, .. } = k {
+                        letters_for_key_id(config.layout_id, key_id).contains(&c)
+                    } else {
+                        false
+                    }
+                }
+            });
+            if !physical_ok {
+                continue;
+            }
+            let cid = *next_cand_id;
+            *next_cand_id += 1;
+            en_items.push(CandidateItem {
+                candidate_id: cid,
+                text: en.display.clone(),
+                syllable_path: Vec::new(),
+                alt_paths: Vec::new(),
+                consumed_keys: KeyRange {
+                    start: 0,
+                    end: total_keys as u32,
+                },
+                word_segments: Vec::new(),
+                is_full_coverage: true,
+                is_en_whitelist: true,
+                source_flags: SOURCE_CORE,
+                allowed_flows: FLOW_LOCAL_DECODE,
+                score: en.freq_prior_ln,
+            });
+        }
+        en_items.sort_by(|a, b| b.score.total_cmp(&a.score));
+        if total_keys >= 2 && !en_items.is_empty() && !items.is_empty() {
+            let top_en = en_items.remove(0);
+            items.insert(1, top_en);
+        }
+        items.extend(en_items);
     }
 }
 
@@ -635,7 +703,10 @@ pub fn decode_beam_with_fuzzy(
         }
         let mut opts: Vec<SlotOption> = best_by_code
             .into_iter()
-            .map(|(code, touch_ln)| SlotOption { code, touch_ln })
+            .map(|(code, touch_ln)| SlotOption {
+                code: Arc::from(code),
+                touch_ln,
+            })
             .collect();
         opts.sort_by(|a, b| b.touch_ln.total_cmp(&a.touch_ln));
         slot_options.push(opts);
@@ -654,7 +725,7 @@ pub fn decode_beam_with_fuzzy(
         for start in 0..num_slots {
             let max_end = (start + MAX_WORD_SYLS).min(num_slots);
             let mut code_buf = String::with_capacity((max_end - start) * 2);
-            let mut syl_buf: Vec<String> = Vec::with_capacity(max_end - start);
+            let mut syl_buf: Vec<Arc<str>> = Vec::with_capacity(max_end - start);
 
             #[allow(clippy::too_many_arguments)]
             fn expand(
@@ -664,7 +735,7 @@ pub fn decode_beam_with_fuzzy(
                 num_slots: usize,
                 touch_sum: f64,
                 code_buf: &mut String,
-                syl_buf: &mut Vec<String>,
+                syl_buf: &mut Vec<Arc<str>>,
                 slot_options: &[Vec<SlotOption>],
                 locked_syllables: &std::collections::BTreeMap<u32, String>,
                 config: &SessionConfig,
@@ -680,7 +751,7 @@ pub fn decode_beam_with_fuzzy(
                 for opt in &slot_options[pos] {
                     let prev_len = code_buf.len();
                     code_buf.push_str(&opt.code);
-                    syl_buf.push(opt.code.clone());
+                    syl_buf.push(Arc::clone(&opt.code));
                     let new_touch = touch_sum + opt.touch_ln;
 
                     let has_core_or_shard = overlay.has_prefix(code_buf, config.readable_source_mask);
@@ -699,73 +770,77 @@ pub fn decode_beam_with_fuzzy(
                             &user_words,
                         );
                         let end_slot = pos + 1;
-                        let mut span_edges = Vec::new();
                         if !entries.is_empty() {
-                            let span_code: Arc<str> = Arc::from(code_buf.as_str());
-                            for e in entries {
-                                if !edge_satisfies_pins(start, &e.text, pinned_chars) {
-                                    continue;
-                                }
-                                if e.text.chars().count() != (end_slot - start) {
-                                    continue;
-                                }
-                                span_edges.push(LatticeEdge {
-                                    start_slot: start,
-                                    end_slot,
-                                    word_id: e.word_id,
-                                    text: Arc::from(e.text),
-                                    code: Arc::clone(&span_code),
-                                    syllable_path: syl_buf.clone(),
-                                    touch_ln: new_touch,
-                                    base_log_prob_ln: e.base_log_prob_ln as f64,
-                                    ext_bonus_ln: e.ext_bonus_ln as f64,
-                                    source_flags: e.source_flags,
-                                    allowed_flows: e.allowed_flows,
-                                });
-                            }
-                        }
-                        if !span_edges.is_empty() {
-                            span_edges.sort_by(|a, b| {
-                                let ua = if config.allow_personal_rank {
-                                    personal.unigram_freq(&a.text)
-                                } else {
-                                    0.0
-                                };
-                                let ub = if config.allow_personal_rank {
-                                    personal.unigram_freq(&b.text)
-                                } else {
-                                    0.0
-                                };
-                                let sa = a.base_log_prob_ln
-                                    + a.ext_bonus_ln
-                                    + if ua > 0.0 {
-                                        (1.0 + ua).ln() * weights.user_unigram_scale_a
-                                    } else {
-                                        0.0
-                                    };
-                                let sb = b.base_log_prob_ln
-                                    + b.ext_bonus_ln
-                                    + if ub > 0.0 {
-                                        (1.0 + ub).ln() * weights.user_unigram_scale_a
-                                    } else {
-                                        0.0
-                                    };
-                                sb.total_cmp(&sa)
-                            });
                             let span_len = end_slot - start;
                             let span_all_locked =
                                 (start..end_slot).all(|sl| locked_syllables.contains_key(&(sl as u32)));
                             let edge_cap = if span_all_locked {
                                 MAX_LOCKED_EDGES_PER_SPAN
                             } else if span_len == 1 {
-                                MAX_SINGLE_CHAR_EDGES_PER_SPAN
+                                if num_slots <= 2 {
+                                    MAX_SINGLE_CHAR_EDGES_PER_SPAN
+                                } else if num_slots <= 4 {
+                                    MAX_SINGLE_CHAR_EDGES_MID
+                                } else if num_slots >= 6 {
+                                    MAX_SINGLE_CHAR_EDGES_XLONG
+                                } else {
+                                    MAX_SINGLE_CHAR_EDGES_LONG
+                                }
                             } else if num_slots >= 6 {
                                 MAX_EDGES_PER_SPAN_LONG
                             } else {
                                 MAX_EDGES_PER_SPAN
                             };
-                            span_edges.truncate(edge_cap);
-                            out_edges.extend(span_edges);
+                            // Filter + score + truncate BEFORE allocating Arc<str> or cloning syl_buf.
+                            let mut scored_entries = Vec::with_capacity(entries.len().min(64));
+                            for e in entries {
+                                if !edge_satisfies_pins(start, &e.text, pinned_chars) {
+                                    continue;
+                                }
+                                if e.text.chars().count() != span_len {
+                                    continue;
+                                }
+                                let u = if config.allow_personal_rank {
+                                    personal.unigram_freq(&e.text)
+                                } else {
+                                    0.0
+                                };
+                                let s = e.base_log_prob_ln as f64
+                                    + e.ext_bonus_ln as f64
+                                    + if u > 0.0 {
+                                        (1.0 + u).ln() * weights.user_unigram_scale_a
+                                    } else {
+                                        0.0
+                                    };
+                                scored_entries.push((e, s));
+                            }
+                            if !scored_entries.is_empty() {
+                                if scored_entries.len() > edge_cap {
+                                    scored_entries.select_nth_unstable_by(edge_cap, |a, b| {
+                                        b.1.total_cmp(&a.1)
+                                    });
+                                    scored_entries.truncate(edge_cap);
+                                }
+                                scored_entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+                                let span_code: Arc<str> = Arc::from(code_buf.as_str());
+                                let syl_arc: Vec<Arc<str>> = syl_buf.clone();
+                                out_edges.reserve(scored_entries.len());
+                                for (e, _) in scored_entries {
+                                    out_edges.push(LatticeEdge {
+                                        start_slot: start,
+                                        end_slot,
+                                        word_id: e.word_id,
+                                        text: Arc::from(e.text),
+                                        code: Arc::clone(&span_code),
+                                        syllable_path: syl_arc.clone(),
+                                        touch_ln: new_touch,
+                                        base_log_prob_ln: e.base_log_prob_ln as f64,
+                                        ext_bonus_ln: e.ext_bonus_ln as f64,
+                                        source_flags: e.source_flags,
+                                        allowed_flows: e.allowed_flows,
+                                    });
+                                }
+                            }
                         }
 
                         // Continue deeper along valid Trie prefix.
@@ -845,12 +920,55 @@ pub fn decode_beam_with_fuzzy(
         });
     }
 
-    for pos in 0..num_slots {
-        if beams[pos].is_empty() {
-            continue;
+    // Zero-allocation transition buffering: defer cloning `words` / `syllable_path` until
+    // AFTER sorting & pruning each `pos + 1` bucket to `beam_width`!
+    struct PendingTransition {
+        from_pos: usize,
+        from_beam_idx: usize,
+        edge_idx: usize,
+        step_lm_ln: f64,
+        step_bi: f64,
+        edge_u_bonus: f64,
+        edge_long_bonus: f64,
+        edge_pen: f64,
+        edge_ext_pos: f64,
+        #[allow(dead_code)]
+    total_score: f64,
+        next_word_count: usize,
+    }
+
+    let mut pending_by_pos: Vec<Vec<PendingTransition>> =
+        (0..=num_slots).map(|_| Vec::new()).collect();
+
+    #[derive(Hash, Eq, PartialEq)]
+    enum DedupHistKey {
+        Inline([u32; 4], u8),
+        Heap(Vec<u32>),
+    }
+    impl DedupHistKey {
+        #[inline]
+        fn from_parent_and_word(parent: &[u32], wid: u32, max_hist: usize) -> Self {
+            let start = (parent.len() + 1).saturating_sub(max_hist);
+            let tail = &parent[start..];
+            let total_len = tail.len() + 1;
+            if total_len <= 4 {
+                let mut buf = [0u32; 4];
+                buf[..tail.len()].copy_from_slice(tail);
+                buf[tail.len()] = wid;
+                Self::Inline(buf, total_len as u8)
+            } else {
+                let mut v = Vec::with_capacity(total_len);
+                v.extend_from_slice(tail);
+                v.push(wid);
+                Self::Heap(v)
+            }
         }
-        let current_beam = beams[pos].clone();
-        for edge in &edges_by_start[pos] {
+    }
+
+    for pos in 0..num_slots {
+        if !beams[pos].is_empty() {
+            let beam_len = beams[pos].len();
+            for (edge_idx, edge) in edges_by_start[pos].iter().enumerate() {
             let next_pos = edge.end_slot;
             let syl = (edge.end_slot - edge.start_slot) as u8;
             let (edge_u_bonus, edge_long_bonus, edge_pen) = if config.allow_personal_rank {
@@ -874,47 +992,54 @@ pub fn decode_beam_with_fuzzy(
             } else {
                 (0.0, 0.0, 0.0)
             };
+            let is_non_core_oov = edge.word_id == 0
+                && (edge.source_flags
+                    & (crate::engine::SOURCE_EXT
+                        | crate::engine::SOURCE_CONTACTS
+                        | crate::engine::SOURCE_APPS
+                        | crate::engine::SOURCE_USER))
+                    != 0;
+            let oov_floor = if is_non_core_oov {
+                let has_contact_or_app = (edge.source_flags
+                    & (crate::engine::SOURCE_CONTACTS | crate::engine::SOURCE_APPS))
+                    != 0;
+                if has_contact_or_app {
+                    match syl {
+                        1 => -7.5,
+                        2 => -6.2,
+                        3 => -5.8,
+                        _ => -5.5,
+                    }
+                } else if (edge.source_flags & crate::engine::SOURCE_USER) != 0 {
+                    match syl {
+                        1 => -10.0,
+                        2 => -9.8,
+                        3 => -9.8,
+                        _ => -10.0,
+                    }
+                } else {
+                    match syl {
+                        1 => -8.5,
+                        2 => -7.8,
+                        3 => -7.2,
+                        _ => -6.8,
+                    }
+                }
+            } else {
+                f64::NEG_INFINITY
+            };
+            let topic_b = if config.allow_personal_rank && syl >= 2 {
+                personal.topic_bonus_ln(&edge.text).clamp(0.0, 1.2)
+            } else {
+                0.0
+            };
+            let edge_ext_pos = edge.ext_bonus_ln.max(0.0) + topic_b;
 
-            for st in &current_beam {
+            let bucket = &mut pending_by_pos[next_pos];
+            for st_idx in 0..beam_len {
+                let st = &beams[pos][st_idx];
                 let raw_lm_ln = lm.score_ln(&st.history_ids, edge.word_id);
-                // Prevent OOV words from Contacts/Apps/Imported shards/UserDict (word_id == 0)
-                // from being crushed by the LM UNK penalty (-16..-18 ln) while keeping pure CORE
-                // exact parity untouched.
-                let is_non_core_oov = edge.word_id == 0
-                    && (edge.source_flags
-                        & (crate::engine::SOURCE_EXT
-                            | crate::engine::SOURCE_CONTACTS
-                            | crate::engine::SOURCE_APPS
-                            | crate::engine::SOURCE_USER))
-                        != 0;
                 let step_lm_ln = if is_non_core_oov {
-                    let has_contact_or_app = (edge.source_flags
-                        & (crate::engine::SOURCE_CONTACTS | crate::engine::SOURCE_APPS))
-                        != 0;
-                    let oov_floor = if has_contact_or_app {
-                        match syl {
-                            1 => -7.5,
-                            2 => -6.2,
-                            3 => -5.8,
-                            _ => -5.5,
-                        }
-                    } else if (edge.source_flags & crate::engine::SOURCE_USER) != 0 {
-                        // Pure SOURCE_USER OOV words already receive `user_unigram_ln`;
-                        // align floor with core lexical baseline to avoid 14-key hijacking.
-                        match syl {
-                            1 => -10.0,
-                            2 => -9.8,
-                            3 => -9.8,
-                            _ => -10.0,
-                        }
-                    } else {
-                        match syl {
-                            1 => -8.5,
-                            2 => -7.8,
-                            3 => -7.2,
-                            _ => -6.8,
-                        }
-                    };
                     raw_lm_ln.max(oov_floor)
                 } else {
                     raw_lm_ln
@@ -934,14 +1059,82 @@ pub fn decode_beam_with_fuzzy(
                     0.0
                 };
 
-                let mut next_hist = st.history_ids.clone();
-                next_hist.push(edge.word_id);
-                if next_hist.len() > max_hist {
-                    let excess = next_hist.len() - max_hist;
-                    next_hist.drain(0..excess);
-                }
+                let touch_ln = st.touch_ln + edge.touch_ln;
+                let ngram_ln = st.ngram_ln + step_lm_ln;
+                let user_unigram_ln = st.user_unigram_ln + edge_u_bonus;
+                let user_long_word_ln = st.user_long_word_ln + edge_long_bonus;
+                let raw_bigram_ln = st.raw_bigram_ln + step_bi;
+                let raw_penalty = st.raw_penalty + edge_pen;
+                let raw_ext_ln = st.raw_ext_ln + edge_ext_pos;
 
-                let mut next_words = st.words.clone();
+                let user_bi_capped = weights.user_bigram_sentence_cap_b_max.min(raw_bigram_ln);
+                let pen_capped = weights.penalty_scale_c * weights.penalty_cap_p_max.min(raw_penalty);
+                let ext_capped = weights.ext_bonus_sentence_cap.min(raw_ext_ln);
+                let total_score = weights.alpha_touch * touch_ln
+                    + weights.beta_ngram * ngram_ln
+                    + user_unigram_ln
+                    + user_long_word_ln
+                    + user_bi_capped
+                    - pen_capped
+                    + ext_capped;
+
+                bucket.push(PendingTransition {
+                    from_pos: pos,
+                    from_beam_idx: st_idx,
+                    edge_idx,
+                    step_lm_ln,
+                    step_bi,
+                    edge_u_bonus,
+                    edge_long_bonus,
+                    edge_pen,
+                    edge_ext_pos,
+                    total_score,
+                    next_word_count: st.words.len() + 1,
+                });
+            }
+        }
+        }
+
+        // Materialize strictly top `beam_width` unique states for `pos + 1`
+        // (ALWAYS run even when `beams[pos]` was empty, because earlier multi-slot edges jump into `pos + 1`!).
+        if pos < num_slots && !pending_by_pos[pos + 1].is_empty() {
+            let next_pos = pos + 1;
+            let beam_width = if num_slots >= 6 {
+                LONG_SENTENCE_BEAM_WIDTH
+            } else if num_slots == 2 {
+                TWO_SYLLABLE_BEAM_WIDTH
+            } else {
+                BEAM_WIDTH
+            };
+            let mut cands = std::mem::take(&mut pending_by_pos[next_pos]);
+            cands.sort_by(|a, b| {
+                b.total_score
+                    .total_cmp(&a.total_score)
+                    .then_with(|| a.next_word_count.cmp(&b.next_word_count))
+            });
+            let mut seen_key: HashSet<(String, DedupHistKey)> =
+                HashSet::with_capacity(beam_width * 2);
+            let mut kept = Vec::with_capacity(beam_width);
+            let mut txt_buf = String::with_capacity(next_pos * 3);
+            for tr in cands {
+                let st = &beams[tr.from_pos][tr.from_beam_idx];
+                let edge = &edges_by_start[tr.from_pos][tr.edge_idx];
+                txt_buf.clear();
+                for w in &st.words {
+                    txt_buf.push_str(&w.text);
+                }
+                txt_buf.push_str(&edge.text);
+                let hk = DedupHistKey::from_parent_and_word(&st.history_ids, edge.word_id, max_hist);
+                if !seen_key.insert((txt_buf.clone(), hk)) {
+                    continue;
+                }
+                let mut next_hist = Vec::with_capacity(max_hist.max(1));
+                let h_start = (st.history_ids.len() + 1).saturating_sub(max_hist);
+                next_hist.extend_from_slice(&st.history_ids[h_start..]);
+                next_hist.push(edge.word_id);
+
+                let mut next_words = Vec::with_capacity(st.words.len() + 1);
+                next_words.extend_from_slice(&st.words);
                 next_words.push(BeamWord {
                     slot_range: SlotRange {
                         start: edge.start_slot as u32,
@@ -953,7 +1146,9 @@ pub fn decode_beam_with_fuzzy(
                     allowed_flows: edge.allowed_flows,
                 });
 
-                let mut next_syls = st.syllable_path.clone();
+                let mut next_syls =
+                    Vec::with_capacity(st.syllable_path.len() + edge.syllable_path.len());
+                next_syls.extend_from_slice(&st.syllable_path);
                 next_syls.extend_from_slice(&edge.syllable_path);
 
                 let (sf, af) = if st.initialized_masks {
@@ -970,81 +1165,28 @@ pub fn decode_beam_with_fuzzy(
                     )
                 };
 
-                let touch_ln = st.touch_ln + edge.touch_ln;
-                let ngram_ln = st.ngram_ln + step_lm_ln;
-                let user_unigram_ln = st.user_unigram_ln + edge_u_bonus;
-                let user_long_word_ln = st.user_long_word_ln + edge_long_bonus;
-                let raw_bigram_ln = st.raw_bigram_ln + step_bi;
-                let raw_penalty = st.raw_penalty + edge_pen;
-                let raw_ext_ln = st.raw_ext_ln + edge.ext_bonus_ln.max(0.0);
-
-                let user_bi_capped = weights.user_bigram_sentence_cap_b_max.min(raw_bigram_ln);
-                let pen_capped = weights.penalty_scale_c * weights.penalty_cap_p_max.min(raw_penalty);
-                let ext_capped = weights.ext_bonus_sentence_cap.min(raw_ext_ln);
-                let total_score = weights.alpha_touch * touch_ln
-                    + weights.beta_ngram * ngram_ln
-                    + user_unigram_ln
-                    + user_long_word_ln
-                    + user_bi_capped
-                    - pen_capped
-                    + ext_capped;
-
-                beams[next_pos].push(BeamState {
+                kept.push(BeamState {
                     history_ids: next_hist,
                     prev_word_text: Some(Arc::clone(&edge.text)),
                     words: next_words,
                     syllable_path: next_syls,
-                    touch_ln,
-                    ngram_ln,
-                    user_unigram_ln,
-                    user_long_word_ln,
-                    raw_bigram_ln,
-                    raw_penalty,
-                    raw_ext_ln,
+                    touch_ln: st.touch_ln + edge.touch_ln,
+                    ngram_ln: st.ngram_ln + tr.step_lm_ln,
+                    user_unigram_ln: st.user_unigram_ln + tr.edge_u_bonus,
+                    user_long_word_ln: st.user_long_word_ln + tr.edge_long_bonus,
+                    raw_bigram_ln: st.raw_bigram_ln + tr.step_bi,
+                    raw_penalty: st.raw_penalty + tr.edge_pen,
+                    raw_ext_ln: st.raw_ext_ln + tr.edge_ext_pos,
                     source_flags: sf,
                     allowed_flows: af,
-                    total_score,
+                    total_score: tr.total_score,
                     initialized_masks: true,
                 });
-            }
-        }
-
-        // Prune beam at next slot positions only after all expansions into `pos` complete —
-        // since edges strictly advance `next_pos > pos`, prune `beams[pos + 1]` before moving on.
-        if pos < num_slots {
-            beams[pos + 1].sort_by(|a, b| {
-                b.total_score
-                    .total_cmp(&a.total_score)
-                    .then_with(|| a.words.len().cmp(&b.words.len()))
-            });
-            // Keep beam diversity by deduplicating identical (visible_text, history_ids) pairs.
-            #[derive(Hash, Eq, PartialEq)]
-            enum DedupHistKey {
-                Inline([u32; 4], u8),
-                Heap(Vec<u32>),
-            }
-            impl DedupHistKey {
-                #[inline]
-                fn from_slice(ids: &[u32]) -> Self {
-                    if ids.len() <= 4 {
-                        let mut buf = [0u32; 4];
-                        buf[..ids.len()].copy_from_slice(ids);
-                        Self::Inline(buf, ids.len() as u8)
-                    } else {
-                        Self::Heap(ids.to_vec())
-                    }
+                if kept.len() >= beam_width {
+                    break;
                 }
             }
-            let mut seen_key: HashSet<(String, DedupHistKey)> = HashSet::new();
-            beams[pos + 1].retain(|st| {
-                seen_key.insert((st.visible_text(), DedupHistKey::from_slice(&st.history_ids)))
-            });
-            let beam_width = if num_slots >= 5 {
-                LONG_SENTENCE_BEAM_WIDTH
-            } else {
-                BEAM_WIDTH
-            };
-            beams[pos + 1].truncate(beam_width);
+            beams[next_pos] = kept;
         }
     }
 
@@ -1054,6 +1196,13 @@ pub fn decode_beam_with_fuzzy(
     let mut breakdowns: HashMap<u64, ScoreBreakdown> = HashMap::new();
     let mut dedup_idx: HashMap<(String, u32), usize> = HashMap::new();
     let mut next_cand_id = 1u64;
+
+    let syl_paths_equal = |a: &[String], b: &[Arc<str>]| -> bool {
+        a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.as_str() == y.as_ref())
+    };
+    let syl_path_to_strings = |b: &[Arc<str>]| -> Vec<String> {
+        b.iter().map(|s| s.to_string()).collect()
+    };
 
     let mut push_state = |st: &BeamState, consumed_end: u32, is_full: bool| {
         let text = st.visible_text();
@@ -1070,17 +1219,19 @@ pub fn decode_beam_with_fuzzy(
             existing.source_flags = sf;
             existing.allowed_flows = af;
             if bd.total_score as f32 > existing.score {
-                let old_path = std::mem::replace(&mut existing.syllable_path, st.syllable_path.clone());
+                let st_path = syl_path_to_strings(&st.syllable_path);
+                let old_path = std::mem::replace(&mut existing.syllable_path, st_path);
                 if old_path != existing.syllable_path && !existing.alt_paths.contains(&old_path) {
                     existing.alt_paths.push(old_path);
                 }
                 existing.score = bd.total_score as f32;
                 existing.word_segments = st.build_word_segments();
                 breakdowns.insert(existing.candidate_id, bd);
-            } else if st.syllable_path != existing.syllable_path
-                && !existing.alt_paths.contains(&st.syllable_path)
-            {
-                existing.alt_paths.push(st.syllable_path.clone());
+            } else if !syl_paths_equal(&existing.syllable_path, &st.syllable_path) {
+                let st_path = syl_path_to_strings(&st.syllable_path);
+                if !existing.alt_paths.contains(&st_path) {
+                    existing.alt_paths.push(st_path);
+                }
             }
             return;
         }
@@ -1090,7 +1241,7 @@ pub fn decode_beam_with_fuzzy(
         items.push(CandidateItem {
             candidate_id: cid,
             text,
-            syllable_path: st.syllable_path.clone(),
+            syllable_path: syl_path_to_strings(&st.syllable_path),
             alt_paths: Vec::new(),
             consumed_keys: KeyRange {
                 start: 0,
@@ -1115,6 +1266,48 @@ pub fn decode_beam_with_fuzzy(
             for st in beams[pos].iter().take(8) {
                 push_state(st, (pos * 2) as u32, false);
             }
+        }
+    }
+
+    // Apply session topic bonus for multi-segment full-coverage candidates (e.g. `疏`+`理` = `疏理`)
+    // that did not exist as a single dictionary edge during beam search.
+    if config.allow_personal_rank && num_slots >= 2 {
+        let mut boosted_any = false;
+        for c in &mut items {
+            if !c.is_full_coverage
+                || c.is_en_whitelist
+                || c.word_segments.len() < 2
+                || !c.word_segments.iter().all(|s| s.text.chars().count() == 1)
+            {
+                continue;
+            }
+            let topic_b = personal.topic_bonus_ln(&c.text).clamp(0.0, 1.2);
+            if topic_b > 0.0 {
+                if let Some(bd) = breakdowns.get_mut(&c.candidate_id) {
+                    let prev_ext = bd.ext_bonus_ln;
+                    let new_ext = weights.ext_bonus_sentence_cap.min(prev_ext + topic_b);
+                    if new_ext > prev_ext {
+                        bd.ext_bonus_ln = new_ext;
+                        bd.recompute_total(weights);
+                        c.score = bd.total_score as f32;
+                        boosted_any = true;
+                    }
+                }
+            }
+        }
+        if boosted_any {
+            let mut full: Vec<CandidateItem> = Vec::with_capacity(items.len());
+            let mut rest: Vec<CandidateItem> = Vec::new();
+            for c in items.drain(..) {
+                if c.is_full_coverage && !c.is_en_whitelist {
+                    full.push(c);
+                } else {
+                    rest.push(c);
+                }
+            }
+            full.sort_by(|a, b| b.score.total_cmp(&a.score));
+            items.extend(full);
+            items.extend(rest);
         }
     }
 
@@ -1415,59 +1608,19 @@ pub fn decode_beam_with_fuzzy(
             items = merged;
         }
         items.truncate(MAX_LOCKED_CANDIDATES);
+    } else if num_slots == 2 {
+        items.truncate(MAX_TWO_SYLLABLE_CANDIDATES);
     } else {
+        if pinned_chars.is_empty() && num_slots >= 3 {
+            diversify_l1_top_pool(&mut items, num_slots);
+        }
         items.truncate(MAX_CANDIDATES);
     }
 
     // 5. Collect TNENW1 English whitelist secondary candidates (NEVER pollutes default_candidate_id).
     // Policy (`en_whitelist_slot2_policy`): when total_keys >= 2 and an exact hit exists,
     // pin top-scoring EN match strictly at Slot-2 (index 1) while keeping ZH Top-1 untouched.
-    if config.allow_en_whitelist && total_keys >= 2 {
-        if let Some(seq) = encode_keys_to_14key_seq(config.layout_id, keys) {
-            let mut en_items: Vec<CandidateItem> = Vec::new();
-            for en in overlay.lookup_en_whitelist(config.layout_id, &seq) {
-                let physical_ok = keys.iter().zip(en.lower.chars()).all(|(k, c)| match k {
-                    KeyInput::PhysicalKey { ch, .. } => {
-                        ch.chars().next().map(|x| x.to_ascii_lowercase()) == Some(c)
-                    }
-                    KeyInput::SoftKeyTouch { .. } => {
-                        if let KeyInput::SoftKeyTouch { key_id, .. } = k {
-                            letters_for_key_id(config.layout_id, key_id).contains(&c)
-                        } else {
-                            false
-                        }
-                    }
-                });
-                if !physical_ok {
-                    continue;
-                }
-                let cid = next_cand_id;
-                next_cand_id += 1;
-                en_items.push(CandidateItem {
-                    candidate_id: cid,
-                    text: en.display.clone(),
-                    syllable_path: Vec::new(),
-                    alt_paths: Vec::new(),
-                    consumed_keys: KeyRange {
-                        start: 0,
-                        end: total_keys as u32,
-                    },
-                    word_segments: Vec::new(),
-                    is_full_coverage: true,
-                    is_en_whitelist: true,
-                    source_flags: SOURCE_CORE,
-                    allowed_flows: FLOW_LOCAL_DECODE,
-                    score: en.freq_prior_ln,
-                });
-            }
-            en_items.sort_by(|a, b| b.score.total_cmp(&a.score));
-            if total_keys >= 2 && !en_items.is_empty() && !items.is_empty() {
-                let top_en = en_items.remove(0);
-                items.insert(1, top_en);
-            }
-            items.extend(en_items);
-        }
-    }
+    apply_en_whitelist_items(config, keys, overlay, &mut items, &mut next_cand_id);
 
     // Special case (strictly 'h'-only): repeated `h` keys synthesize exact-length "哈..."
     // (`hh` / left-biased soft taps -> Slot-2; `hhh`+ physical or center/right soft taps -> Top-1).
@@ -1502,12 +1655,12 @@ pub fn decode_beam_with_fuzzy(
     }
 
     // Default candidate invariant: MUST be full-coverage non-English Chinese, else None.
-    let default_candidate_id = items
+    let mut default_candidate_id = items
         .iter()
         .find(|c| c.is_full_coverage && !c.is_en_whitelist)
         .map(|c| c.candidate_id);
 
-    let active_display_path = default_candidate_id
+    let mut active_display_path = default_candidate_id
         .and_then(|def_id| items.iter().find(|c| c.candidate_id == def_id))
         .filter(|c| !c.syllable_path.is_empty())
         .map(|c| {
@@ -1534,6 +1687,32 @@ pub fn decode_beam_with_fuzzy(
             }
         });
 
+    let max_cap = if !locked_syllables.is_empty() {
+        MAX_LOCKED_CANDIDATES
+    } else if num_slots == 2 {
+        MAX_TWO_SYLLABLE_CANDIDATES
+    } else {
+        MAX_CANDIDATES
+    };
+    apply_odd_tail_initial_lookahead(
+        keys,
+        config,
+        locked_syllables,
+        pinned_chars,
+        prev_word,
+        overlay,
+        lm,
+        touch_model,
+        personal,
+        weights,
+        &mut items,
+        &mut breakdowns,
+        &mut next_cand_id,
+        &mut active_display_path,
+        &mut default_candidate_id,
+        max_cap,
+    );
+
     DecodeOutput {
         items,
         default_candidate_id,
@@ -1542,6 +1721,569 @@ pub fn decode_beam_with_fuzzy(
         odd_tail_display,
         breakdowns,
     }
+}
+
+/// Fast (< 0.3 ms) O(1)-Trie odd-tail initial lookahead for 14-key / physical Xiaohe Shuangpin.
+///
+/// When `keys.len() >= 3` and odd (e.g. `ulp`, `hzhvyzq`, `wzmduip`), the unpaired final key is
+/// treated as the next syllable's initial letter to surface matching multi-syllable words and
+/// sentence tail completions immediately (Scheme B: high-confidence Top-1 promotion when no EN
+/// whitelist hit exists; keeps Slot-1 ZH + Slot-2 EN untouched on EN whitelist hits).
+///
+/// `active_display_path` strictly keeps length `num_slots = keys.len() / 2` so `TopBarStateMachine`
+/// tracks `totalKeys = num_slots * 2 + 1 == consumed_keys.end` cleanly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_odd_tail_initial_lookahead(
+    keys: &[KeyInput],
+    config: &SessionConfig,
+    locked_syllables: &std::collections::BTreeMap<u32, String>,
+    pinned_chars: &std::collections::BTreeMap<u32, String>,
+    prev_word: Option<&str>,
+    overlay: &OverlayTrie,
+    lm: &TngmLm,
+    touch_model: &TouchModel,
+    personal: &dyn PersonalLookup,
+    weights: &ScoringWeights,
+    items: &mut Vec<CandidateItem>,
+    breakdowns: &mut HashMap<u64, ScoreBreakdown>,
+    next_cand_id: &mut u64,
+    active_display_path: &mut Vec<String>,
+    default_candidate_id: &mut Option<u64>,
+    max_cap: usize,
+) {
+    let total_keys = keys.len();
+    if total_keys < 3 || total_keys % 2 == 0 {
+        return;
+    }
+    if !pinned_chars.is_empty() {
+        return;
+    }
+    if locked_syllables.is_empty() && detect_repeated_h_keys(config.layout_id, keys).is_some() {
+        return;
+    }
+    let num_slots = total_keys / 2;
+    let tail_key = &keys[total_keys - 1];
+    let tail_letters = letters_for_key_id(config.layout_id, &key_label(tail_key));
+    if tail_letters.is_empty() {
+        return;
+    }
+
+    let scene = TouchSceneKey {
+        layout_id: config.layout_id,
+        hand_mode: config.hand_mode,
+        keyboard_width_px: config.keyboard_width_px,
+    };
+    let use_soft_floor = num_slots >= 3;
+    let floor_lp = |k: &KeyInput, lp: f64| -> f64 {
+        if use_soft_floor && matches!(k, KeyInput::SoftKeyTouch { .. }) && lp.is_finite() {
+            lp.max(-2.0)
+        } else {
+            lp
+        }
+    };
+
+    let init_prev_text = prev_word.filter(|s| !s.is_empty());
+    let init_prev_wid = init_prev_text
+        .and_then(|pw| overlay.core().word_id_for_text(pw))
+        .unwrap_or_else(|| lm.bos_word_id());
+    let init_hist = [init_prev_wid];
+
+    let has_en_hit = items
+        .iter()
+        .any(|c| c.is_en_whitelist && c.consumed_keys.end == total_keys as u32);
+    let existing_texts: HashSet<String> = items.iter().map(|c| c.text.clone()).collect();
+
+    let oov_floor_for = |word_id: u32, sf: u32, syl: u8| -> Option<f64> {
+        let is_non_core_oov = word_id == 0
+            && (sf
+                & (crate::engine::SOURCE_EXT
+                    | crate::engine::SOURCE_CONTACTS
+                    | crate::engine::SOURCE_APPS
+                    | crate::engine::SOURCE_USER))
+                != 0;
+        if !is_non_core_oov {
+            return None;
+        }
+        let f = if (sf & (crate::engine::SOURCE_CONTACTS | crate::engine::SOURCE_APPS)) != 0 {
+            match syl {
+                1 => -7.5,
+                2 => -6.2,
+                3 => -5.8,
+                _ => -5.5,
+            }
+        } else if (sf & crate::engine::SOURCE_USER) != 0 {
+            match syl {
+                1 => -10.0,
+                2 => -9.8,
+                3 => -9.8,
+                _ => -10.0,
+            }
+        } else {
+            match syl {
+                1 => -8.5,
+                2 => -7.8,
+                3 => -7.2,
+                _ => -6.8,
+            }
+        };
+        Some(f)
+    };
+
+    let compute_user_bonus = |text: &str, syl: u8, pw_opt: Option<&str>| -> (f64, f64, f64, f64) {
+        if !config.allow_personal_rank {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let f_uni = personal.unigram_freq(text);
+        let (u_b, l_b) = if f_uni > 0.0 {
+            let per_syl = weights
+                .user_unigram_per_syl_cap_u_max
+                .min(weights.user_unigram_scale_a * (1.0 + f_uni).ln());
+            let long_b = if syl >= 3 {
+                weights.user_long_word_bonus_ge3
+            } else {
+                0.0
+            };
+            ((syl as f64) * per_syl, long_b)
+        } else if !weights.user_long_word_bonus_requires_learned && syl >= 3 {
+            (0.0, weights.user_long_word_bonus_ge3)
+        } else {
+            (0.0, 0.0)
+        };
+        let bi_b = pw_opt
+            .map(|pw| {
+                let f_bi = personal.bigram_freq(pw, text);
+                if f_bi > 0.0 {
+                    weights.user_bigram_scale_b * (1.0 + f_bi).ln()
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        let pen = personal.penalty_count(text);
+        (u_b, l_b, bi_b, pen)
+    };
+
+    let mut lookahead_by_text: HashMap<String, (CandidateItem, ScoreBreakdown)> = HashMap::new();
+    let mut ext_entries = Vec::new();
+    let mut insert_cand = |item: CandidateItem, bd: ScoreBreakdown| {
+        if existing_texts.contains(&item.text) {
+            return;
+        }
+        match lookahead_by_text.get(&item.text) {
+            Some((_, prev_bd)) if prev_bd.total_score >= bd.total_score => {}
+            _ => {
+                lookahead_by_text.insert(item.text.clone(), (item, bd));
+            }
+        }
+    };
+
+    // Case A: Whole-word lookahead (up to 6 syllables total).
+    if num_slots + 1 <= 6 {
+        let mut seen_prefixes: HashSet<Vec<String>> = HashSet::new();
+        let mut prefixes: Vec<Vec<String>> = Vec::new();
+        for c in items.iter() {
+            if !c.is_full_coverage || c.is_en_whitelist || c.syllable_path.len() != num_slots {
+                continue;
+            }
+            let lock_ok = locked_syllables
+                .iter()
+                .all(|(&slot, code)| c.syllable_path.get(slot as usize).map(String::as_str) == Some(code.as_str()));
+            if !lock_ok {
+                continue;
+            }
+            if seen_prefixes.insert(c.syllable_path.clone()) {
+                prefixes.push(c.syllable_path.clone());
+                if prefixes.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        let min_core_lp = if num_slots == 1 { -13.5 } else { -15.5 };
+        for prefix_path in &prefixes {
+            let mut prefix_touch_ln = 0.0f64;
+            let mut prefix_code = String::with_capacity(num_slots * 2);
+            for (slot, syl) in prefix_path.iter().enumerate() {
+                prefix_code.push_str(syl);
+                if syl.len() == 2 {
+                    let b = syl.as_bytes();
+                    let k1 = &keys[slot * 2];
+                    let k2 = &keys[slot * 2 + 1];
+                    prefix_touch_ln += floor_lp(k1, touch_model.touch_log_prob_f64(scene, k1, b[0] as char));
+                    prefix_touch_ln += floor_lp(k2, touch_model.touch_log_prob_f64(scene, k2, b[1] as char));
+                }
+            }
+            for &c1 in &tail_letters {
+                let tail_touch_ln = floor_lp(tail_key, touch_model.touch_log_prob_f64(scene, tail_key, c1));
+                overlay.lookup_initial_extensions(
+                    &prefix_code,
+                    c1,
+                    config.readable_source_mask,
+                    personal,
+                    &mut ext_entries,
+                );
+                let total_syls = (num_slots + 1) as u8;
+                for entry in &ext_entries {
+                    let user_freq = if config.allow_personal_rank {
+                        personal.unigram_freq(&entry.text)
+                    } else {
+                        0.0
+                    };
+                    let has_non_core = (entry.source_flags & !SOURCE_CORE) != 0;
+                    if user_freq <= 0.0 && !has_non_core && (entry.base_log_prob_ln as f64) < min_core_lp {
+                        continue;
+                    }
+                    let last_syl = if entry.code.len() >= 2 {
+                        entry.code[entry.code.len() - 2..].to_string()
+                    } else {
+                        continue;
+                    };
+                    let raw_lm_ln = lm.score_ln(&init_hist, entry.word_id);
+                    let ngram_ln = match oov_floor_for(entry.word_id, entry.source_flags, total_syls) {
+                        Some(fl) => raw_lm_ln.max(fl),
+                        None => raw_lm_ln,
+                    };
+                    let (u_b, l_b, bi_raw, pen_raw) = compute_user_bonus(&entry.text, total_syls, init_prev_text);
+                    let topic_b = if config.allow_personal_rank && total_syls >= 2 {
+                        personal.topic_bonus_ln(&entry.text).clamp(0.0, 1.2)
+                    } else {
+                        0.0
+                    };
+                    let mut bd = ScoreBreakdown {
+                        touch_ln: prefix_touch_ln + tail_touch_ln,
+                        ngram_ln,
+                        neural_ln: 0.0,
+                        user_unigram_ln: u_b,
+                        user_long_word_ln: l_b,
+                        user_bigram_ln: weights.user_bigram_sentence_cap_b_max.min(bi_raw),
+                        penalty_ln: weights.penalty_cap_p_max.min(weights.penalty_scale_c * pen_raw),
+                        user_bonus_ln: 0.0,
+                        ext_bonus_ln: weights
+                            .ext_bonus_sentence_cap
+                            .min(entry.ext_bonus_ln.max(0.0) as f64 + topic_b),
+                        total_score: 0.0,
+                    };
+                    bd.recompute_total(weights);
+
+                    let mut full_path = prefix_path.clone();
+                    full_path.push(last_syl);
+                    let len_u16 = entry.text.encode_utf16().count() as u32;
+                    let item = CandidateItem {
+                        candidate_id: 0,
+                        text: entry.text.clone(),
+                        syllable_path: full_path,
+                        alt_paths: Vec::new(),
+                        consumed_keys: KeyRange {
+                            start: 0,
+                            end: total_keys as u32,
+                        },
+                        word_segments: vec![WordSeg {
+                            seg_idx: 0,
+                            slot_range: SlotRange {
+                                start: 0,
+                                end: total_syls as u32,
+                            },
+                            cand_utf16_range: Utf16Range { start: 0, end: len_u16 },
+                            host_utf16_range: None,
+                            text: entry.text.clone(),
+                            code: entry.code.clone(),
+                            source_flags: entry.source_flags,
+                            allowed_flows: entry.allowed_flows,
+                        }],
+                        is_full_coverage: true,
+                        is_en_whitelist: false,
+                        source_flags: entry.source_flags,
+                        allowed_flows: entry.allowed_flows,
+                        score: bd.total_score as f32,
+                    };
+                    insert_cand(item, bd);
+                }
+            }
+        }
+    }
+
+    // Case B: Multi-word sentence tail lookahead (`num_slots >= 2`).
+    if num_slots >= 2 {
+        let base_sentences: Vec<CandidateItem> = items
+            .iter()
+            .filter(|c| c.is_full_coverage && !c.is_en_whitelist && c.syllable_path.len() == num_slots)
+            .take(2)
+            .cloned()
+            .collect();
+        for base in &base_sentences {
+            let base_bd = breakdowns.get(&base.candidate_id).cloned().unwrap_or_default();
+            for tail_syls in [1usize, 2usize] {
+                if num_slots <= tail_syls {
+                    continue;
+                }
+                let split_slot = num_slots - tail_syls;
+                let Some(boundary_seg_idx) = base
+                    .word_segments
+                    .iter()
+                    .position(|s| s.slot_range.end == split_slot as u32)
+                else {
+                    continue;
+                };
+                let head_segs = &base.word_segments[..=boundary_seg_idx];
+                let Some(last_head_seg) = head_segs.last() else {
+                    continue;
+                };
+                let tail_prefix_code: String = base.syllable_path[split_slot..num_slots].concat();
+                let mut head_text = String::new();
+                let mut head_sf = 0u32;
+                let mut head_af = 0x0Fu32;
+                for hs in head_segs {
+                    head_text.push_str(&hs.text);
+                    head_sf |= hs.source_flags;
+                    head_af &= hs.allowed_flows;
+                }
+                let head_utf16 = head_text.encode_utf16().count() as u32;
+                let head_last_wid = overlay
+                    .core()
+                    .word_id_for_text(&last_head_seg.text)
+                    .unwrap_or_else(|| lm.bos_word_id());
+                let head_hist = [head_last_wid];
+
+                for &c1 in &tail_letters {
+                    let tail_touch_ln = floor_lp(tail_key, touch_model.touch_log_prob_f64(scene, tail_key, c1));
+                    overlay.lookup_initial_extensions(
+                        &tail_prefix_code,
+                        c1,
+                        config.readable_source_mask,
+                        personal,
+                        &mut ext_entries,
+                    );
+                    let ext_word_syls = (tail_syls + 1) as u8;
+                    for entry in &ext_entries {
+                        let user_freq = if config.allow_personal_rank {
+                            personal.unigram_freq(&entry.text)
+                        } else {
+                            0.0
+                        };
+                        let has_non_core = (entry.source_flags & !SOURCE_CORE) != 0;
+                        if user_freq <= 0.0 && !has_non_core && (entry.base_log_prob_ln as f64) < -13.5 {
+                            continue;
+                        }
+                        let last_syl = if entry.code.len() >= 2 {
+                            entry.code[entry.code.len() - 2..].to_string()
+                        } else {
+                            continue;
+                        };
+                        let raw_lm_ln = lm.score_ln(&head_hist, entry.word_id);
+                        let step_lm_ln = match oov_floor_for(entry.word_id, entry.source_flags, ext_word_syls) {
+                            Some(fl) => raw_lm_ln.max(fl),
+                            None => raw_lm_ln,
+                        };
+                        let (u_b, l_b, bi_raw, pen_raw) =
+                            compute_user_bonus(&entry.text, ext_word_syls, Some(last_head_seg.text.as_str()));
+                        let topic_b = if config.allow_personal_rank && ext_word_syls >= 2 {
+                            personal.topic_bonus_ln(&entry.text).clamp(0.0, 1.2)
+                        } else {
+                            0.0
+                        };
+                        let mut bd = ScoreBreakdown {
+                            touch_ln: base_bd.touch_ln + tail_touch_ln,
+                            ngram_ln: base_bd.ngram_ln + step_lm_ln,
+                            neural_ln: 0.0,
+                            user_unigram_ln: base_bd.user_unigram_ln + u_b,
+                            user_long_word_ln: base_bd.user_long_word_ln + l_b,
+                            user_bigram_ln: weights
+                                .user_bigram_sentence_cap_b_max
+                                .min(base_bd.user_bigram_ln + bi_raw),
+                            penalty_ln: weights
+                                .penalty_cap_p_max
+                                .min(base_bd.penalty_ln + weights.penalty_scale_c * pen_raw),
+                            user_bonus_ln: 0.0,
+                            ext_bonus_ln: weights
+                                .ext_bonus_sentence_cap
+                                .min(base_bd.ext_bonus_ln + entry.ext_bonus_ln.max(0.0) as f64 + topic_b),
+                            total_score: 0.0,
+                        };
+                        bd.recompute_total(weights);
+
+                        let mut full_text = head_text.clone();
+                        full_text.push_str(&entry.text);
+                        let mut full_path = base.syllable_path[..num_slots].to_vec();
+                        full_path.push(last_syl);
+                        let mut segs = head_segs.to_vec();
+                        let entry_u16 = entry.text.encode_utf16().count() as u32;
+                        segs.push(WordSeg {
+                            seg_idx: segs.len() as u32,
+                            slot_range: SlotRange {
+                                start: split_slot as u32,
+                                end: (num_slots + 1) as u32,
+                            },
+                            cand_utf16_range: Utf16Range {
+                                start: head_utf16,
+                                end: head_utf16 + entry_u16,
+                            },
+                            host_utf16_range: None,
+                            text: entry.text.clone(),
+                            code: entry.code.clone(),
+                            source_flags: entry.source_flags,
+                            allowed_flows: entry.allowed_flows,
+                        });
+                        let (sf, af) = merge_entry_masks(head_sf, head_af, entry.source_flags, entry.allowed_flows);
+                        let item = CandidateItem {
+                            candidate_id: 0,
+                            text: full_text,
+                            syllable_path: full_path,
+                            alt_paths: Vec::new(),
+                            consumed_keys: KeyRange {
+                                start: 0,
+                                end: total_keys as u32,
+                            },
+                            word_segments: segs,
+                            is_full_coverage: true,
+                            is_en_whitelist: false,
+                            source_flags: sf,
+                            allowed_flows: sanitize_entry_flows(sf, af),
+                            score: bd.total_score as f32,
+                        };
+                        insert_cand(item, bd);
+                    }
+                }
+            }
+        }
+    }
+
+    if lookahead_by_text.is_empty() {
+        return;
+    }
+    let mut ranked: Vec<(CandidateItem, ScoreBreakdown)> = lookahead_by_text.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.1.total_score
+            .total_cmp(&a.1.total_score)
+            .then_with(|| a.0.text.cmp(&b.0.text))
+    });
+    ranked.truncate(4);
+
+    let insert_at = if has_en_hit { 2.min(items.len()) } else { 0 };
+    let mut new_items = Vec::with_capacity(ranked.len());
+    for (mut item, bd) in ranked {
+        let cid = *next_cand_id;
+        *next_cand_id += 1;
+        item.candidate_id = cid;
+        breakdowns.insert(cid, bd);
+        new_items.push(item);
+    }
+    items.splice(insert_at..insert_at, new_items);
+    items.truncate(max_cap);
+
+    if !has_en_hit {
+        if let Some(top) = items.first() {
+            *default_candidate_id = Some(top.candidate_id);
+            if top.syllable_path.len() >= num_slots {
+                *active_display_path = top.syllable_path[..num_slots]
+                    .iter()
+                    .map(|code| display_pinyin(code).unwrap_or(code).to_string())
+                    .collect();
+            }
+        }
+    }
+}
+
+/// Softly diversifies the Top-8 full-coverage L1 Chinese pool (`num_slots >= 3`, unlocked)
+/// so homogeneous single-character variants (e.g. `术法根据/湿法根据/师法根据` or `市发改局/是发改局/...`)
+/// never monopolize all 8 slots fed to the TopBar & P3.5 neural reranker.
+///
+/// Guarantees:
+/// - `full[0]` (L1 Top-1) is ALWAYS kept strictly at index 0.
+/// - ZERO candidates are dropped; deferred variants are simply moved behind diverse picks.
+fn diversify_l1_top_pool(items: &mut Vec<CandidateItem>, num_slots: usize) {
+    const DIVERSITY_WINDOW: usize = RERANK_POOL_TOP_K;
+    const MAX_SAME_TAIL_SUFFIX: usize = 2;
+    const MAX_SAME_HEAD_PREFIX: usize = 2;
+    const MAX_SAME_LAST_MULTI_WORD: usize = 3;
+
+    if num_slots < 3 || items.len() <= 3 {
+        return;
+    }
+    let mut full: Vec<CandidateItem> = Vec::with_capacity(items.len());
+    let mut other: Vec<CandidateItem> = Vec::new();
+    for item in items.drain(..) {
+        if item.is_full_coverage && !item.is_en_whitelist {
+            full.push(item);
+        } else {
+            other.push(item);
+        }
+    }
+    if full.len() <= 3 {
+        items.extend(full);
+        items.extend(other);
+        return;
+    }
+
+    fn family_keys(c: &CandidateItem) -> (Option<String>, Option<String>, Option<String>) {
+        let chars: Vec<char> = c.text.chars().collect();
+        let (tail_suffix, head_prefix) = if chars.len() >= 3 {
+            let tail: String = chars[1..].iter().collect();
+            let head: String = chars[..chars.len() - 1].iter().collect();
+            (Some(tail), Some(head))
+        } else {
+            (None, None)
+        };
+        let last_multi = if c.word_segments.len() >= 2 {
+            c.word_segments.last().and_then(|seg| {
+                if seg.text.chars().count() >= 2 {
+                    Some(seg.text.clone())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        (tail_suffix, head_prefix, last_multi)
+    }
+
+    let mut tail_counts: HashMap<String, usize> = HashMap::new();
+    let mut head_counts: HashMap<String, usize> = HashMap::new();
+    let mut last_word_counts: HashMap<String, usize> = HashMap::new();
+
+    let mut selected: Vec<CandidateItem> = Vec::with_capacity(DIVERSITY_WINDOW);
+    let mut deferred: Vec<CandidateItem> = Vec::with_capacity(full.len());
+
+    let mut iter = full.into_iter();
+    if let Some(first) = iter.next() {
+        let (t, h, lw) = family_keys(&first);
+        if let Some(k) = t { *tail_counts.entry(k).or_insert(0) += 1; }
+        if let Some(k) = h { *head_counts.entry(k).or_insert(0) += 1; }
+        if let Some(k) = lw { *last_word_counts.entry(k).or_insert(0) += 1; }
+        selected.push(first);
+    }
+
+    for cand in iter {
+        if selected.len() >= DIVERSITY_WINDOW {
+            deferred.push(cand);
+            continue;
+        }
+        let (t, h, lw) = family_keys(&cand);
+        let tail_ok = t.as_ref().map(|k| tail_counts.get(k).copied().unwrap_or(0) < MAX_SAME_TAIL_SUFFIX).unwrap_or(true);
+        let head_ok = h.as_ref().map(|k| head_counts.get(k).copied().unwrap_or(0) < MAX_SAME_HEAD_PREFIX).unwrap_or(true);
+        let lw_ok = lw.as_ref().map(|k| last_word_counts.get(k).copied().unwrap_or(0) < MAX_SAME_LAST_MULTI_WORD).unwrap_or(true);
+        if tail_ok && head_ok && lw_ok {
+            if let Some(k) = t { *tail_counts.entry(k).or_insert(0) += 1; }
+            if let Some(k) = h { *head_counts.entry(k).or_insert(0) += 1; }
+            if let Some(k) = lw { *last_word_counts.entry(k).or_insert(0) += 1; }
+            selected.push(cand);
+        } else {
+            deferred.push(cand);
+        }
+    }
+
+    // Backfill to keep Top-8 full without dropping any candidate.
+    let mut still_deferred: Vec<CandidateItem> = Vec::new();
+    for cand in deferred {
+        if selected.len() < DIVERSITY_WINDOW {
+            selected.push(cand);
+        } else {
+            still_deferred.push(cand);
+        }
+    }
+
+    items.extend(selected);
+    items.extend(still_deferred);
+    items.extend(other);
 }
 
 /// Applies neural rerank scores strictly inside the Top-8 full-coverage-only Chinese candidate pool.
@@ -2222,6 +2964,58 @@ mod tests {
                 "{name}: expected single char '市' in top 30, got {pos_shi:?}"
             );
         }
+    }
+
+    #[test]
+    fn real_core_assets_uuli_includes_shuli_variants() {
+        use std::collections::BTreeMap;
+        use crate::overlay_trie::CoreDict;
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/src/main/assets/core_assets");
+        let core_path = base.join("core.tndat1");
+        let lm_path = base.join("lm.tngm1");
+        if !core_path.is_file() || !lm_path.is_file() {
+            return;
+        }
+        let core_dict = CoreDict::from_bytes(&std::fs::read(&core_path).unwrap()).unwrap();
+        let overlay = OverlayTrie::new(core_dict, None);
+        let lm = TngmLm::from_bytes(&std::fs::read(&lm_path).unwrap()).unwrap();
+        let touch = TouchModel::default();
+        let weights = ScoringWeights::default();
+        let config = SessionConfig::default();
+
+        struct NoPersonal;
+        impl PersonalLookup for NoPersonal {
+            fn unigram_freq(&self, _: &str) -> f64 { 0.0 }
+            fn bigram_freq(&self, _: &str, _: &str) -> f64 { 0.0 }
+            fn penalty_count(&self, _: &str) -> f64 { 0.0 }
+            fn user_words_for_code(&self, _: &str) -> Vec<(String, f32, u32, u32)> { Vec::new() }
+            fn has_user_prefix(&self, _: &str) -> bool { false }
+        }
+
+        let phys_keys: Vec<KeyInput> = "uuli"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| KeyInput::PhysicalKey {
+                ch: c.to_string(),
+                monotonic_ts_ms: (i + 1) as u64,
+            })
+            .collect();
+        let out = decode_beam(
+            &phys_keys, &config, &BTreeMap::new(), &BTreeMap::new(), None,
+            &overlay, &lm, &touch, &NoPersonal, &weights,
+        );
+        let pos_shuli1 = out.items.iter().position(|c| c.text == "梳理");
+        let pos_shuli2 = out.items.iter().position(|c| c.text == "疏理");
+        println!(
+            "uuli phys: total={} pos_梳理={:?} pos_疏理={:?} top10={:?}",
+            out.items.len(),
+            pos_shuli1,
+            pos_shuli2,
+            out.items.iter().take(10).map(|c| c.text.as_str()).collect::<Vec<_>>()
+        );
+        assert!(pos_shuli1.is_some(), "expected '梳理' in uuli candidates");
+        assert!(pos_shuli2.is_some(), "expected '疏理' in uuli candidates");
     }
 
     #[test]

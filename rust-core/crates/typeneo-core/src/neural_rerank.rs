@@ -8,7 +8,7 @@ use crate::decoder::{apply_fusion_rerank_scores, apply_rerank_scores, ScoreBreak
 use crate::engine::{CandidateBatch, CandidateItem, ImeCoreError, InputTarget, RerankCallback};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,222 @@ pub const DEFAULT_RERANK_INPUT_DIM: usize = 5;
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 64;
 pub const DEFAULT_MAX_PREV_CTX_CHARS: usize = 8;
 pub const P35_FEATURE_COUNT: usize = 15;
+pub const NO_HOPE_L1_MARGIN: f64 = 8.0;
+pub const NO_HOPE_L1_MIN_KEEP: usize = 4;
+pub const NO_HOPE_COND_MARGIN: f64 = 6.0;
+pub const NO_HOPE_COND_MIN_KEEP: usize = 3;
+pub const RERANK_STATS_WINDOW: usize = 50;
+
+/// Zero-privacy snapshot of rerank scheduler execution telemetry (never contains user text).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RerankStatsSnapshot {
+    pub calls: u64,
+    pub applied: u64,
+    pub guard_tripped: u64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+}
+
+#[derive(Default)]
+struct RerankStatsInner {
+    calls: u64,
+    applied: u64,
+    guard_tripped: u64,
+    window_ms: VecDeque<f64>,
+}
+
+/// Thread-safe zero-privacy latency and outcome tracker for neural rerank calls.
+#[derive(Default)]
+pub struct RerankStats {
+    inner: Mutex<RerankStatsInner>,
+}
+
+impl RerankStats {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn quantile(sorted: &[f64], q: f64) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let pos = ((sorted.len() - 1) as f64 * q).round() as usize;
+        sorted[pos.min(sorted.len() - 1)]
+    }
+
+    fn snapshot_locked(inner: &RerankStatsInner) -> RerankStatsSnapshot {
+        let mut sorted: Vec<f64> = inner.window_ms.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        RerankStatsSnapshot {
+            calls: inner.calls,
+            applied: inner.applied,
+            guard_tripped: inner.guard_tripped,
+            p50_ms: Self::quantile(&sorted, 0.50),
+            p95_ms: Self::quantile(&sorted, 0.95),
+        }
+    }
+
+    /// Records one rerank call. Returns `Some(snapshot)` on the first 3 calls and every 50 calls.
+    pub fn record(
+        &self,
+        applied: bool,
+        guard_tripped: bool,
+        elapsed_ms: f64,
+    ) -> Option<RerankStatsSnapshot> {
+        let mut inner = self.inner.lock().ok()?;
+        inner.calls += 1;
+        if applied {
+            inner.applied += 1;
+        }
+        if guard_tripped {
+            inner.guard_tripped += 1;
+        }
+        if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+            if inner.window_ms.len() >= RERANK_STATS_WINDOW {
+                inner.window_ms.pop_front();
+            }
+            inner.window_ms.push_back(elapsed_ms);
+        }
+        if inner.calls <= 3 || inner.calls % (RERANK_STATS_WINDOW as u64) == 0 {
+            Some(Self::snapshot_locked(&inner))
+        } else {
+            None
+        }
+    }
+
+    pub fn snapshot(&self) -> RerankStatsSnapshot {
+        let Ok(inner) = self.inner.lock() else {
+            return RerankStatsSnapshot {
+                calls: 0,
+                applied: 0,
+                guard_tripped: 0,
+                p50_ms: 0.0,
+                p95_ms: 0.0,
+            };
+        };
+        Self::snapshot_locked(&inner)
+    }
+}
+
+fn emit_rerank_stats_log(snap: RerankStatsSnapshot) {
+    let msg = format!(
+        "rerank stats: calls={} applied={} guard_tripped={} p50={:.2}ms p95={:.2}ms",
+        snap.calls, snap.applied, snap.guard_tripped, snap.p50_ms, snap.p95_ms
+    );
+    #[cfg(target_os = "android")]
+    {
+        #[link(name = "log")]
+        extern "C" {
+            fn __android_log_print(
+                prio: std::os::raw::c_int,
+                tag: *const std::os::raw::c_char,
+                fmt: *const std::os::raw::c_char,
+                ...
+            ) -> std::os::raw::c_int;
+        }
+        const ANDROID_LOG_INFO: std::os::raw::c_int = 4;
+        if let (Ok(c_tag), Ok(c_fmt), Ok(c_msg)) = (
+            std::ffi::CString::new("TypeNeoRerank"),
+            std::ffi::CString::new("%s"),
+            std::ffi::CString::new(msg),
+        ) {
+            unsafe {
+                __android_log_print(ANDROID_LOG_INFO, c_tag.as_ptr(), c_fmt.as_ptr(), c_msg.as_ptr());
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        eprintln!("[TypeNeoRerank] {msg}");
+    }
+}
+
+/// Reads optional Android debug property `debug.typeneo.rerank_budget` clamped to `10..=5000` ms.
+#[cfg(target_os = "android")]
+pub fn read_android_rerank_budget_override_ms() -> Option<f64> {
+    extern "C" {
+        fn __system_property_get(
+            name: *const std::os::raw::c_char,
+            value: *mut std::os::raw::c_char,
+        ) -> std::os::raw::c_int;
+    }
+    const PROP: &[u8] = b"debug.typeneo.rerank_budget\0";
+    let mut buf = [0u8; 92];
+    let len = unsafe { __system_property_get(PROP.as_ptr().cast(), buf.as_mut_ptr().cast()) };
+    if len <= 0 {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf[..len as usize]).ok()?.trim();
+    let val: f64 = s.parse().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    Some(val.clamp(10.0, 5000.0))
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn read_android_rerank_budget_override_ms() -> Option<f64> {
+    None
+}
+
+/// Stage-1 L1 NoHope pruning: keeps candidates with `score >= top1_l1 - 8.0`,
+/// always preserving at least the top 4 candidates (or all if `pool.len() <= 4`).
+pub(crate) fn select_l1_active_indices(pool: &[CandidateItem]) -> Vec<usize> {
+    let n = pool.len();
+    if n <= NO_HOPE_L1_MIN_KEEP {
+        return (0..n).collect();
+    }
+    let top1_l1 = pool
+        .iter()
+        .map(|c| c.score as f64)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let cutoff = top1_l1 - NO_HOPE_L1_MARGIN;
+    let mut keep = vec![false; n];
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| (pool[b].score as f64).total_cmp(&(pool[a].score as f64)).then_with(|| a.cmp(&b)));
+    for &idx in order.iter().take(NO_HOPE_L1_MIN_KEEP) {
+        keep[idx] = true;
+    }
+    for (idx, c) in pool.iter().enumerate() {
+        if (c.score as f64) >= cutoff {
+            keep[idx] = true;
+        }
+    }
+    (0..n).filter(|&i| keep[i]).collect()
+}
+
+/// Stage-2 cond NoHope(6.0) pruning before running `uncond_ln`:
+/// keeps indices with `cond_ln[i] >= best_cond - 6.0`, always keeping index `0`
+/// and the top 3 indices by `cond_ln`.
+pub(crate) fn select_cond_active_indices(cond_ln: &[f64]) -> Vec<usize> {
+    let n = cond_ln.len();
+    if n <= NO_HOPE_COND_MIN_KEEP {
+        return (0..n).collect();
+    }
+    let best_cond = cond_ln.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let cutoff = best_cond - NO_HOPE_COND_MARGIN;
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| cond_ln[b].total_cmp(&cond_ln[a]).then_with(|| a.cmp(&b)));
+    for &idx in order.iter().take(NO_HOPE_COND_MIN_KEEP) {
+        keep[idx] = true;
+    }
+    for (idx, &v) in cond_ln.iter().enumerate() {
+        if v >= cutoff {
+            keep[idx] = true;
+        }
+    }
+    (0..n).filter(|&i| keep[i]).collect()
+}
+
+/// Minimal synthetic 2-candidate warmup to fault ONNX/mmap pages without mutating caches or sessions.
+pub(crate) fn warm_up_char_lm(lm: &CharLmOnnxBackend) -> Result<(), ImeCoreError> {
+    let enc0 = lm.vocab.encode_candidate_masked_ctx("你", None);
+    let enc1 = lm.vocab.encode_candidate_masked_ctx("好", None);
+    let _ = lm.run_encoded_batch_uncached(&[enc0, enc1])?;
+    Ok(())
+}
 
 /// Head artifact specification inside `p35_unified_fusion`.
 #[derive(Debug, Clone, Deserialize)]
@@ -1296,44 +1512,71 @@ pub fn run_rerank_job(job: RerankJob) -> RerankJobOutcome {
 
     let t0 = Instant::now();
     let items_opt = if let Some(ref rt) = job.p35_runtime {
-        let pool_texts: Vec<&str> = pool.iter().map(|c| c.text.as_str()).collect();
         let prev_opt = job.req.prev_word.as_deref().filter(|s| !s.is_empty());
         let has_prev = prev_opt.is_some();
 
-        match rt.lm.score_candidates_masked(&pool_texts, prev_opt) {
+        // Stage-1 NoHope pruning on L1 scores (always keeps top 4 and index 0..4).
+        let active_l1 = select_l1_active_indices(&pool);
+        let active_pool: Vec<CandidateItem> = active_l1.iter().map(|&i| pool[i].clone()).collect();
+        let active_texts: Vec<&str> = active_pool.iter().map(|c| c.text.as_str()).collect();
+
+        match rt.lm.score_candidates_masked(&active_texts, prev_opt) {
             Ok(cond_ln) => {
                 let uncond_res = if !has_prev {
                     Ok(cond_ln.clone())
                 } else {
-                    let cached = rt.lm.lookup_cached_masked_scores(&pool_texts, None);
+                    // Stage-2 NoHope(6.0) pruning before uncond_ln forward pass:
+                    // always keep index 0 and top 3 by cond_ln; tail synthesizes uncond_ln = cond_ln.
+                    let active_cond_local = select_cond_active_indices(&cond_ln);
+                    let mut uncond_out = cond_ln.clone();
+                    let pass2_texts: Vec<&str> =
+                        active_cond_local.iter().map(|&k| active_texts[k]).collect();
+                    let cached = rt.lm.lookup_cached_masked_scores(&pass2_texts, None);
                     let has_miss = cached.iter().any(|v| v.is_none());
                     if !has_miss {
-                        Ok(cached.into_iter().map(|v| v.unwrap_or(0.0)).collect())
+                        for (pos, &k) in active_cond_local.iter().enumerate() {
+                            if let Some(val) = cached[pos] {
+                                uncond_out[k] = val;
+                            }
+                        }
+                        Ok(uncond_out)
                     } else if t0.elapsed().as_secs_f64() * 1000.0 > job.latency_guard_ms * 0.55 {
-                        // Protect the 50 ms global latency guard: reuse cached uncond_ln if any,
-                        // otherwise set uncond_ln = cond_ln (pmi = 0.0) and skip uncached pass 2.
-                        Ok(cached
-                            .into_iter()
-                            .zip(cond_ln.iter())
-                            .map(|(c, &ci)| c.unwrap_or(ci))
-                            .collect())
+                        // Protect global latency guard: reuse cached uncond_ln if any,
+                        // otherwise keep uncond_ln = cond_ln (pmi = 0.0) and skip uncached pass 2.
+                        for (pos, &k) in active_cond_local.iter().enumerate() {
+                            if let Some(val) = cached[pos] {
+                                uncond_out[k] = val;
+                            }
+                        }
+                        Ok(uncond_out)
                     } else {
-                        rt.lm.score_candidates_masked(&pool_texts, None)
+                        rt.lm
+                            .score_candidates_masked(&pass2_texts, None)
+                            .map(|vals| {
+                                for (pos, &k) in active_cond_local.iter().enumerate() {
+                                    uncond_out[k] = vals[pos];
+                                }
+                                uncond_out
+                            })
                     }
                 };
                 match uncond_res {
                     Ok(uncond_ln) => {
                         let feats = extract_unified_pmi_features(
-                            &pool,
+                            &active_pool,
                             &job.req.first_pass_breakdowns,
                             &cond_ln,
                             &uncond_ln,
                             has_prev,
                         );
-                        rt.head.score_features(&feats).ok().map(|fused_scores| {
+                        rt.head.score_features(&feats).ok().map(|active_fused| {
+                            let mut fused_full = vec![-1e6_f64; pool.len()];
+                            for (k, &orig_idx) in active_l1.iter().enumerate() {
+                                fused_full[orig_idx] = active_fused[k];
+                            }
                             apply_fusion_rerank_scores(
                                 &first_pass_batch.items,
-                                &fused_scores,
+                                &fused_full,
                                 has_prev,
                                 rt.head.tau_iso_short(),
                                 rt.head.tau_ctx_short(),
@@ -1419,10 +1662,12 @@ pub struct RerankScheduler {
     gamma_neural: f64,
     max_pool_size: usize,
     latency_guard_ms: f64,
+    latency_guard_override_ms: Option<f64>,
     max_prev_ctx_chars: usize,
     skip_iso_short: bool,
     paused_for_latency: bool,
     last_latency_ms: f64,
+    stats: RerankStats,
     pending_by_target: HashMap<InputTarget, RerankRequest>,
 }
 
@@ -1441,21 +1686,46 @@ impl RerankScheduler {
             gamma_neural: 1.0,
             max_pool_size: RERANK_POOL_TOP_K,
             latency_guard_ms: DEFAULT_LATENCY_GUARD_MS,
+            latency_guard_override_ms: None,
             max_prev_ctx_chars: DEFAULT_MAX_PREV_CTX_CHARS,
             skip_iso_short: false,
             paused_for_latency: false,
             last_latency_ms: 0.0,
+            stats: RerankStats::new(),
             pending_by_target: HashMap::new(),
         }
+    }
+
+    pub fn set_latency_guard_override_ms(&mut self, override_ms: Option<f64>) {
+        self.latency_guard_override_ms = override_ms
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(10.0, 5000.0));
+    }
+
+    pub fn effective_latency_guard_ms(&self) -> f64 {
+        self.latency_guard_override_ms
+            .or_else(read_android_rerank_budget_override_ms)
+            .unwrap_or(self.latency_guard_ms)
+    }
+
+    pub fn stats_snapshot(&self) -> RerankStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Runs a minimal synthetic 2-candidate warmup on the loaded `char_lm` without mutating user state.
+    pub fn warm_up_once(&self) -> bool {
+        let Some(ref lm) = self.char_lm else {
+            return false;
+        };
+        warm_up_char_lm(lm).is_ok()
     }
 
     pub fn char_lm_backend(&self) -> Option<(Arc<CharLmOnnxBackend>, f64)> {
         if self.paused_for_latency {
             return None;
         }
-        self.char_lm
-            .as_ref()
-            .map(|lm| (lm.clone(), self.latency_guard_ms))
+        let guard_ms = self.effective_latency_guard_ms();
+        self.char_lm.as_ref().map(|lm| (lm.clone(), guard_ms))
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -1726,15 +1996,22 @@ impl RerankScheduler {
             p35_runtime: self.p35_runtime.clone(),
             gamma_neural: self.gamma_neural,
             max_pool_size: self.max_pool_size,
-            latency_guard_ms: self.latency_guard_ms,
+            latency_guard_ms: self.effective_latency_guard_ms(),
             skip_iso_short: self.skip_iso_short,
         })
     }
 
     /// Records the measured latency and triggers the global latency guard if tripped.
     pub fn record_job_outcome(&mut self, outcome: &RerankJobOutcome) {
+        let applied = outcome.items.is_some() && !outcome.tripped_guard;
         if outcome.elapsed_ms > 0.0 || outcome.items.is_some() || outcome.tripped_guard {
             self.last_latency_ms = outcome.elapsed_ms;
+            if let Some(snap) = self
+                .stats
+                .record(applied, outcome.tripped_guard, outcome.elapsed_ms)
+            {
+                emit_rerank_stats_log(snap);
+            }
         }
         if outcome.tripped_guard {
             self.paused_for_latency = true;
@@ -2177,14 +2454,14 @@ mod tests {
     }
 
     #[test]
-    fn isolated_v5_ctx24_both_profiles_load_and_rerank_under_tract() {
+    fn isolated_v5_ctx24_loads_and_reranks_under_tract() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir
             .parent()
             .and_then(|p| p.parent())
             .and_then(|p| p.parent())
             .expect("typeneo repo root");
-        for dir_name in ["rerank_v5_ctx24", "rerank_v5_4x384_ctx24"] {
+        for dir_name in ["rerank_v5_ctx24"] {
             let src_dir = repo_root.join("assets-prebuilt").join(dir_name);
             let manifest_path = src_dir.join("rerank_manifest.json");
             if !manifest_path.is_file() {
@@ -2248,5 +2525,192 @@ mod tests {
             assert_eq!(out_items.len(), 3);
             assert!(out_items.iter().all(|c| c.score.is_finite()));
         }
+    }
+
+    #[test]
+    fn no_hope_l1_and_cond_pruning_rules() {
+        // <= 4 items: keep all even with huge L1 gaps.
+        let small = vec![
+            mk_cand(1, "a", 0.0),
+            mk_cand(2, "b", -20.0),
+            mk_cand(3, "c", -30.0),
+            mk_cand(4, "d", -40.0),
+        ];
+        assert_eq!(select_l1_active_indices(&small), vec![0, 1, 2, 3]);
+
+        // 7 items: top 4 by L1 score kept unconditionally; item 4 (-7.9) kept (>= -8.0);
+        // item 5 (-8.1) & item 6 (-15.0) pruned.
+        let pool = vec![
+            mk_cand(1, "a", 0.0),
+            mk_cand(2, "b", -1.0),
+            mk_cand(3, "c", -2.0),
+            mk_cand(4, "d", -3.0),
+            mk_cand(5, "e", -7.9),  // >= -8.0
+            mk_cand(6, "f", -8.1),  // pruned (< -8.0 and outside top 4)
+            mk_cand(7, "g", -15.0), // pruned
+        ];
+        assert_eq!(select_l1_active_indices(&pool), vec![0, 1, 2, 3, 4]);
+
+        // Unsorted pool where 4th-best L1 is at index 4 (-3.0) while index 3 is -12.0:
+        // top 4 by L1 score are [0, 1, 2, 4]; index 3 (-12.0) is pruned.
+        let unsorted = vec![
+            mk_cand(1, "a", 0.0),
+            mk_cand(2, "b", -1.0),
+            mk_cand(3, "c", -2.0),
+            mk_cand(4, "d", -12.0),
+            mk_cand(5, "e", -3.0),
+            mk_cand(6, "f", -9.0),
+        ];
+        assert_eq!(select_l1_active_indices(&unsorted), vec![0, 1, 2, 4]);
+
+        // Stage-2 cond NoHope(6.0): index 0 is worst (-20.0), MUST still be kept;
+        // top 3 by cond_ln are indices 1 (-1.0), 3 (-2.0), 4 (-3.0);
+        // index 2 (-7.0) == best - 6.0 -> kept; index 5 (-7.1) -> pruned.
+        let cond = vec![-20.0, -1.0, -7.0, -2.0, -3.0, -7.1];
+        assert_eq!(select_cond_active_indices(&cond), vec![0, 1, 2, 3, 4]);
+
+        // When <= 3 items: keep all.
+        assert_eq!(select_cond_active_indices(&[-50.0, 0.0, -100.0]), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn rerank_stats_quantiles_window_and_triggers() {
+        let stats = RerankStats::new();
+        assert!(stats.record(true, false, 10.0).is_some()); // call 1
+        assert!(stats.record(true, false, 20.0).is_some()); // call 2
+        assert!(stats.record(false, true, 100.0).is_some()); // call 3
+        assert!(stats.record(true, false, 30.0).is_none()); // call 4
+        for i in 5..50 {
+            assert!(stats.record(true, false, i as f64).is_none());
+        }
+        let snap50 = stats
+            .record(true, false, 50.0)
+            .expect("call 50 must emit stats snapshot");
+        assert_eq!(snap50.calls, 50);
+        assert_eq!(snap50.applied, 49);
+        assert_eq!(snap50.guard_tripped, 1);
+        assert!(snap50.p50_ms >= 20.0 && snap50.p50_ms <= 30.0, "p50={}", snap50.p50_ms);
+        assert!(snap50.p95_ms >= 46.0 && snap50.p95_ms <= 100.0, "p95={}", snap50.p95_ms);
+
+        // Push 50 more fast values (1.0ms): old 100.0ms drops out of the sliding window.
+        for _ in 0..50 {
+            let _ = stats.record(true, false, 1.0);
+        }
+        let snap100 = stats.snapshot();
+        assert_eq!(snap100.calls, 100);
+        assert!((snap100.p50_ms - 1.0).abs() < 1e-9);
+        assert!((snap100.p95_ms - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rerank_scheduler_warmup_and_budget_override_clamping() {
+        let mut sched = RerankScheduler::new();
+        assert!(!sched.warm_up_once());
+        assert_eq!(sched.effective_latency_guard_ms(), DEFAULT_LATENCY_GUARD_MS);
+
+        sched.set_latency_guard_override_ms(Some(1.0));
+        assert_eq!(sched.effective_latency_guard_ms(), 10.0);
+        sched.set_latency_guard_override_ms(Some(99_999.0));
+        assert_eq!(sched.effective_latency_guard_ms(), 5000.0);
+        sched.set_latency_guard_override_ms(Some(120.0));
+        assert_eq!(sched.effective_latency_guard_ms(), 120.0);
+        sched.set_latency_guard_override_ms(Some(f64::NAN));
+        assert_eq!(sched.effective_latency_guard_ms(), DEFAULT_LATENCY_GUARD_MS);
+    }
+
+    #[test]
+    fn p35_no_hope_l1_pruning_keeps_tail_unscored_and_never_promotes() {
+        let fusion_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../assets-prebuilt/rerank_v2_fusion");
+        let manifest_path = fusion_dir.join("rerank_manifest.json");
+        if !manifest_path.is_file() {
+            return;
+        }
+        let raw = std::fs::read_to_string(&manifest_path).unwrap();
+        let manifest: RerankModelManifest = serde_json::from_str(&raw).unwrap();
+        let model_path = fusion_dir.join(manifest.onnx_model_file.as_deref().unwrap());
+        if !model_path.is_file() {
+            return;
+        }
+        let tok = manifest.tokenizer.as_ref().unwrap();
+        let vocab_path = fusion_dir.join(&tok.file);
+        let p35 = manifest.p35_unified_fusion.as_ref().unwrap();
+        let lin_spec = p35.fusion_head_unified_pmi_linear.as_ref().unwrap();
+        let lin_path = fusion_dir.join(&lin_spec.file);
+
+        let lm = Arc::new(
+            CharLmOnnxBackend::from_files(
+                &model_path,
+                manifest.sha256.as_deref(),
+                &vocab_path,
+                tok.sha256.as_deref(),
+                manifest.max_context_tokens,
+            )
+            .unwrap(),
+        );
+        let head = Arc::new(
+            P35FusionHead::from_linear_file(
+                &lin_path,
+                lin_spec.sha256.as_deref(),
+                lin_spec.tau_iso_short,
+                lin_spec.tau_ctx_short,
+            )
+            .unwrap(),
+        );
+
+        lm.release_cache();
+        assert!(warm_up_char_lm(&lm).is_ok());
+        assert_eq!(lm.cache_len(), 0, "warmup must not pollute score_cache");
+
+        let items = vec![
+            mk_cand(1, "电脑", -1.0),
+            mk_cand(2, "电报", -1.5),
+            mk_cand(3, "电话", -2.0),
+            mk_cand(4, "电视", -2.5),
+            mk_cand(5, "电线", -20.0), // L1 pruned (< -1.0 - 8.0)
+        ];
+        let mut sched = RerankScheduler::new();
+        sched.backend = Some(lm.clone());
+        sched.char_lm = Some(lm.clone());
+        sched.p35_runtime = Some(P35Runtime { lm: lm.clone(), head });
+        sched.latency_guard_ms = 60_000.0;
+        assert!(sched.warm_up_once());
+        assert_eq!(lm.cache_len(), 0);
+
+        sched.submit(RerankRequest {
+            target: InputTarget::HostEditor,
+            session_id: 1,
+            input_rev: 1,
+            prev_word: Some("我想买".into()),
+            first_pass_batch: CandidateBatch {
+                target: InputTarget::HostEditor,
+                session_id: 1,
+                input_rev: 1,
+                batch_id: 1,
+                is_reranked: false,
+                default_candidate_id: Some(1),
+                items,
+                active_display_path: vec!["dm".into(), "nc".into()],
+                has_odd_tail_key: false,
+                odd_tail_display: None,
+            },
+            first_pass_breakdowns: HashMap::new(),
+        });
+        let batch = sched.execute_next(InputTarget::HostEditor, 2, None).expect("rerank batch");
+        assert_eq!(batch.items.last().unwrap().text, "电线", "pruned tail must remain at bottom");
+        assert_eq!(
+            lm.lookup_cached_masked_scores(&["电线"], Some("我想买"))[0],
+            None,
+            "L1-pruned candidate must skip cond_ln inference"
+        );
+        assert_eq!(
+            lm.lookup_cached_masked_scores(&["电线"], None)[0],
+            None,
+            "L1-pruned candidate must skip uncond_ln inference"
+        );
+        assert_eq!(sched.stats_snapshot().calls, 1);
+        assert_eq!(sched.stats_snapshot().applied, 1);
+        sched.set_latency_guard_override_ms(Some(250.0));
+        assert_eq!(sched.char_lm_backend().unwrap().1, 250.0);
     }
 }

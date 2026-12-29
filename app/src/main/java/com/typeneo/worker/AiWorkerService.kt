@@ -49,7 +49,130 @@ interface WorkerAsrBackend {
         hotwords: List<String>,
         droppedFramesAck: Long,
     ): String
+    fun cancelSession(voiceTxnId: Long, captureId: Long) = Unit
     fun release() = Unit
+}
+
+/**
+ * Two-Pass worker ASR backend combining:
+ * - Plan A: true ~100 ms word-by-word streaming via [streamingProvider] (Zipformer-14M INT8)
+ * - Plan B: fallback to [senseVoiceBackend]'s 600 ms rolling preview when streaming pack is absent
+ * - Finalization: runs [senseVoiceBackend] second-pass refinement guarded by [SecondPassGuard],
+ *   or returns streaming output directly when only the streaming pack is installed.
+ */
+class TwoPassWorkerAsrBackend(
+    private val streamingProvider: StreamingAsrProvider,
+    private val senseVoiceBackend: WorkerAsrBackend,
+) : WorkerAsrBackend {
+
+    private class SessionState(
+        val session: StreamingAsrSession?,
+        @Volatile var lastPartial: String = "",
+    )
+
+    private val sessions = ConcurrentHashMap<String, SessionState>()
+
+    override val isReady: Boolean
+        get() = senseVoiceBackend.isReady || streamingProvider.isAvailable
+
+    override fun onAudioChunk(
+        voiceTxnId: Long,
+        captureId: Long,
+        chunk: ByteArray,
+        length: Int,
+        hotwords: List<String>,
+    ): String? {
+        if (length <= 0) return null
+        val key = sessionKey(voiceTxnId, captureId)
+        if (!streamingProvider.isAvailable) {
+            closeAndRemoveSession(key)
+            return if (senseVoiceBackend.isReady) {
+                senseVoiceBackend.onAudioChunk(voiceTxnId, captureId, chunk, length, hotwords)
+            } else {
+                null
+            }
+        }
+
+        val state = sessions[key] ?: run {
+            val created = runCatching { streamingProvider.createSession() }.getOrNull()
+            val candidate = SessionState(session = created)
+            val existing = sessions.putIfAbsent(key, candidate)
+            if (existing != null) {
+                runCatching { created?.close() }
+                existing
+            } else {
+                candidate
+            }
+        }
+
+        val session = state.session ?: return if (senseVoiceBackend.isReady) {
+            senseVoiceBackend.onAudioChunk(voiceTxnId, captureId, chunk, length, hotwords)
+        } else {
+            null
+        }
+
+        val partial = runCatching { session.acceptPcm16Le(chunk, 0, length) }.getOrNull()?.trim().orEmpty()
+        if (partial.isEmpty()) return null
+        val prev = state.lastPartial
+        state.lastPartial = partial
+        return if (partial != prev) partial else null
+    }
+
+    override fun finalizeSession(
+        voiceTxnId: Long,
+        captureId: Long,
+        pcmBytes: ByteArray,
+        hotwords: List<String>,
+        droppedFramesAck: Long,
+    ): String {
+        val key = sessionKey(voiceTxnId, captureId)
+        val state = sessions.remove(key)
+        val session = state?.session
+        val prevPartial = state?.lastPartial.orEmpty()
+        val streamText = if (session != null) {
+            try {
+                runCatching { session.finish() }.getOrDefault("").trim().ifEmpty { prevPartial }
+            } finally {
+                runCatching { session.close() }
+            }
+        } else {
+            prevPartial
+        }
+
+        return if (senseVoiceBackend.isReady) {
+            val refined = senseVoiceBackend.finalizeSession(
+                voiceTxnId = voiceTxnId,
+                captureId = captureId,
+                pcmBytes = pcmBytes,
+                hotwords = hotwords,
+                droppedFramesAck = droppedFramesAck,
+            )
+            SecondPassGuard.chooseFinal(streamText, refined)
+        } else {
+            streamText
+        }
+    }
+
+    override fun cancelSession(voiceTxnId: Long, captureId: Long) {
+        closeAndRemoveSession(sessionKey(voiceTxnId, captureId))
+        senseVoiceBackend.cancelSession(voiceTxnId, captureId)
+    }
+
+    override fun release() {
+        val keys = sessions.keys.toList()
+        for (key in keys) {
+            closeAndRemoveSession(key)
+        }
+        streamingProvider.release()
+        senseVoiceBackend.release()
+    }
+
+    private fun closeAndRemoveSession(key: String) {
+        val removed = sessions.remove(key) ?: return
+        runCatching { removed.session?.close() }
+    }
+
+    private fun sessionKey(voiceTxnId: Long, captureId: Long): String = "$voiceTxnId:$captureId"
 }
 
 interface WorkerPolishBackend {
@@ -232,6 +355,7 @@ class AiWorkerEngine(
             } catch (e: IOException) {
                 if (session.finished.compareAndSet(false, true)) {
                     session.deadlineFuture?.cancel(false)
+                    runCatching { asrBackend.cancelSession(voiceTxnId, captureId) }
                     session.callback.onAsrError(
                         voiceTxnId,
                         captureId,
@@ -243,6 +367,7 @@ class AiWorkerEngine(
             } catch (e: Throwable) {
                 if (session.finished.compareAndSet(false, true)) {
                     session.deadlineFuture?.cancel(false)
+                    runCatching { asrBackend.cancelSession(voiceTxnId, captureId) }
                     session.callback.onAsrError(
                         voiceTxnId,
                         captureId,
@@ -278,6 +403,7 @@ class AiWorkerEngine(
         session.deadlineFuture = scheduler.schedule(
             {
                 if (session.finished.compareAndSet(false, true)) {
+                    runCatching { asrBackend.cancelSession(voiceTxnId, captureId) }
                     session.callback.onAsrError(
                         voiceTxnId,
                         captureId,
@@ -307,6 +433,7 @@ class AiWorkerEngine(
         }
         if (active.finished.compareAndSet(false, true)) {
             active.deadlineFuture?.cancel(false)
+            runCatching { asrBackend.cancelSession(voiceTxnId, captureId) }
             closeQuietly(active.closeable)
             closeQuietly(active.stream)
             active.ioFuture?.cancel(true)
@@ -363,7 +490,18 @@ class AiWorkerEngine(
     }
 
     fun updateConfig(config: Map<String, Any?>) {
-        workerConfig = config.toMap()
+        val shouldReleaseIdle = config[CONFIG_RELEASE_IDLE_ASR] == true
+        val persistedConfig = if (config.containsKey(CONFIG_RELEASE_IDLE_ASR)) {
+            config.filterKeys { it != CONFIG_RELEASE_IDLE_ASR }
+        } else {
+            config
+        }
+        if (persistedConfig.isNotEmpty() || !shouldReleaseIdle) {
+            workerConfig = persistedConfig.toMap()
+        }
+        if (shouldReleaseIdle) {
+            reclaimIfIdle()
+        }
     }
 
     fun getConfig(): Map<String, Any?> = workerConfig
@@ -402,6 +540,7 @@ class AiWorkerEngine(
         activeAsrSessions.values.toList().forEach { session ->
             if (session.finished.compareAndSet(false, true)) {
                 session.deadlineFuture?.cancel(false)
+                runCatching { asrBackend.cancelSession(session.voiceTxnId, session.captureId) }
                 closeQuietly(session.closeable)
                 closeQuietly(session.stream)
                 session.ioFuture?.cancel(true)
@@ -442,6 +581,7 @@ class AiWorkerEngine(
         const val ERR_IO = -3
         const val ERR_SHUTDOWN = -4
         const val ERR_INTERNAL = -5
+        const val CONFIG_RELEASE_IDLE_ASR = "release_idle_asr"
     }
 }
 
@@ -459,13 +599,18 @@ class AiWorkerService : Service() {
         val modelsDir = File(filesDir, "models")
         val registry = ModelPackRegistry(modelsDir)
         val spec = OfflineModelCatalog.senseVoiceAsrSpec()
-        val asrBackend = ManifestCheckedAsrBackend(registry, spec) { modelFile ->
+        val senseVoiceBackend = ManifestCheckedAsrBackend(registry, spec) { modelFile ->
             SherpaSenseVoiceAsrBackend(
                 modelsDir = modelsDir,
                 modelFile = modelFile,
                 tokensFile = File(modelsDir, OfflineModelCatalog.SENSEVOICE_TOKENS_FILE),
             )
         }
+        val streamingEngine = SherpaStreamingAsrEngine(registry)
+        val asrBackend = TwoPassWorkerAsrBackend(
+            streamingProvider = streamingEngine,
+            senseVoiceBackend = senseVoiceBackend,
+        )
         engine = AiWorkerEngine(asrBackend = asrBackend)
     }
 

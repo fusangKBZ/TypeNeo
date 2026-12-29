@@ -1,3 +1,5 @@
+import java.io.ByteArrayOutputStream
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -72,8 +74,6 @@ val syncDebugRerankAssets by tasks.registering(Sync::class) {
     into(debugRerankAssetsOutDir)
     val v5FullFp16 = rootProject.file("assets-prebuilt/rerank_v5_ctx24/rerank_fp16.onnx")
     val v5FullManifest = rootProject.file("assets-prebuilt/rerank_v5_ctx24/rerank_manifest.json")
-    val v5FastFp16 = rootProject.file("assets-prebuilt/rerank_v5_4x384_ctx24/rerank_fp16.onnx")
-    val v5FastManifest = rootProject.file("assets-prebuilt/rerank_v5_4x384_ctx24/rerank_manifest.json")
     val v2Fp16 = rootProject.file("assets-prebuilt/rerank_v2_500k/rerank_fp16.onnx")
     val v2FusionManifest = rootProject.file("assets-prebuilt/rerank_v2_fusion/rerank_manifest.json")
     if (v5FullFp16.isFile && v5FullManifest.isFile) {
@@ -87,22 +87,7 @@ val syncDebugRerankAssets by tasks.registering(Sync::class) {
             )
             into("models/rerank_v5_ctx24")
         }
-    }
-    if (v5FastFp16.isFile && v5FastManifest.isFile) {
-        from(rootProject.file("assets-prebuilt/rerank_v5_4x384_ctx24")) {
-            include(
-                "rerank_fp16.onnx",
-                "char_vocab.json",
-                "rerank_manifest.json",
-                "fusion_head_unified_pmi_mlp.onnx",
-                "fusion_head_unified_pmi_linear.json",
-            )
-            into("models/rerank_v5_4x384_ctx24")
-        }
-    }
-    if (!(v5FullFp16.isFile && v5FullManifest.isFile) && !(v5FastFp16.isFile && v5FastManifest.isFile) &&
-        v2Fp16.isFile && v2FusionManifest.isFile
-    ) {
+    } else if (v2Fp16.isFile && v2FusionManifest.isFile) {
         from(rootProject.file("assets-prebuilt/rerank_v2_500k")) {
             include("rerank_fp16.onnx", "char_vocab.json")
             into("models/rerank_v2_500k")
@@ -115,6 +100,37 @@ val syncDebugRerankAssets by tasks.registering(Sync::class) {
             )
             into("models/rerank_v2_fusion")
         }
+    }
+    doLast {
+        // Normalize CRLF -> LF on staged JSON copies only (never touching assets-prebuilt/)
+        // so Rust SHA-256 verification matches the LF-hashed manifest entries.
+        val outDir = debugRerankAssetsOutDir.get().asFile
+        outDir.walkTopDown()
+            .filter { it.isFile && it.extension.equals("json", ignoreCase = true) }
+            .forEach { file ->
+                val bytes = file.readBytes()
+                var hasCrLf = false
+                for (i in 0 until bytes.size - 1) {
+                    if (bytes[i] == '\r'.code.toByte() && bytes[i + 1] == '\n'.code.toByte()) {
+                        hasCrLf = true
+                        break
+                    }
+                }
+                if (hasCrLf) {
+                    val out = ByteArrayOutputStream(bytes.size)
+                    var i = 0
+                    while (i < bytes.size) {
+                        if (bytes[i] == '\r'.code.toByte() && i + 1 < bytes.size && bytes[i + 1] == '\n'.code.toByte()) {
+                            out.write('\n'.code)
+                            i += 2
+                        } else {
+                            out.write(bytes[i].toInt())
+                            i += 1
+                        }
+                    }
+                    file.writeBytes(out.toByteArray())
+                }
+            }
     }
 }
 

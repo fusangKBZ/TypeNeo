@@ -465,49 +465,4 @@ class ExtraImePrefsAndClipboardTest {
         val reloaded = ExtraImePrefsStore(prefs = prefs, fuzzyFile = null)
         assertTrue(reloaded.whisperPickupOn.value)
     }
-
-    @Test
-    fun rerankModelProfileDefaultsToFull6x384AndPersists() {
-        val backing = mutableMapOf<String, Any?>()
-        val editor = object : android.content.SharedPreferences.Editor {
-            override fun putString(key: String?, value: String?) = apply { if (key != null) backing[key] = value }
-            override fun putStringSet(key: String?, values: MutableSet<String>?) = apply { if (key != null) backing[key] = values }
-            override fun putInt(key: String?, value: Int) = apply { if (key != null) backing[key] = value }
-            override fun putLong(key: String?, value: Long) = apply { if (key != null) backing[key] = value }
-            override fun putFloat(key: String?, value: Float) = apply { if (key != null) backing[key] = value }
-            override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) backing[key] = value }
-            override fun remove(key: String?) = apply { if (key != null) backing.remove(key) }
-            override fun clear() = apply { backing.clear() }
-            override fun commit() = true
-            override fun apply() = Unit
-        }
-        val prefs = object : android.content.SharedPreferences {
-            override fun getAll(): MutableMap<String, *> = backing.toMutableMap()
-            override fun getString(key: String?, defValue: String?) = backing[key] as? String ?: defValue
-            @Suppress("UNCHECKED_CAST")
-            override fun getStringSet(key: String?, defValues: MutableSet<String>?) = backing[key] as? MutableSet<String> ?: defValues
-            override fun getInt(key: String?, defValue: Int) = backing[key] as? Int ?: defValue
-            override fun getLong(key: String?, defValue: Long) = backing[key] as? Long ?: defValue
-            override fun getFloat(key: String?, defValue: Float) = backing[key] as? Float ?: defValue
-            override fun getBoolean(key: String?, defValue: Boolean) = backing[key] as? Boolean ?: defValue
-            override fun contains(key: String?) = backing.containsKey(key)
-            override fun edit() = editor
-            override fun registerOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
-            override fun unregisterOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
-        }
-
-        val store = ExtraImePrefsStore(prefs = prefs, fuzzyFile = null)
-        assertEquals(RerankModelProfile.FULL_6X384, store.rerankModelProfile.value)
-
-        store.setRerankModelProfile(RerankModelProfile.FAST_4X384)
-        assertEquals(RerankModelProfile.FAST_4X384, store.rerankModelProfile.value)
-        assertEquals("fast_4x384", backing[ExtraImePrefsStore.KEY_RERANK_MODEL_PROFILE])
-
-        val reloaded = ExtraImePrefsStore(prefs = prefs, fuzzyFile = null)
-        assertEquals(RerankModelProfile.FAST_4X384, reloaded.rerankModelProfile.value)
-
-        backing[ExtraImePrefsStore.KEY_RERANK_MODEL_PROFILE] = "unknown_garbage"
-        val fallback = ExtraImePrefsStore(prefs = prefs, fuzzyFile = null)
-        assertEquals(RerankModelProfile.FULL_6X384, fallback.rerankModelProfile.value)
-    }
 }

@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 enum class ModelPackKind {
     OFFLINE_ASR,
+    OFFLINE_STREAMING_ASR,
     OFFLINE_SLM,
     OFFLINE_SPEAKER_ID,
 }
@@ -71,9 +72,33 @@ object OfflineModelCatalog {
     const val CAMPPLUS_MODEL_SHA256 = "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25"
     const val CAMPPLUS_MODEL_BYTES = 28_281_139L
 
+    const val STREAMING_ZH_14M_PACK_ID = "zipformer_zh_14m_int8_2023_02_23"
+    const val STREAMING_ZH_14M_VERSION = "2023-02-23"
+    const val STREAMING_ENCODER_FILE = "streaming_zipformer_encoder.int8.onnx"
+    const val STREAMING_ENCODER_REMOTE = "encoder-epoch-99-avg-1.int8.onnx"
+    const val STREAMING_ENCODER_SHA256 = "1c556ea57cec304e55ec4b72e52c1cc098bb01476ed7d90f3de939fe126487b1"
+    const val STREAMING_ENCODER_BYTES = 21_621_684L
+    const val STREAMING_DECODER_FILE = "streaming_zipformer_decoder.int8.onnx"
+    const val STREAMING_DECODER_REMOTE = "decoder-epoch-99-avg-1.int8.onnx"
+    const val STREAMING_DECODER_SHA256 = "22f123bb8cba9b38974b3df18a3f45e7081f4985ebb2e075d9f21f618c468bbf"
+    const val STREAMING_DECODER_BYTES = 1_888_682L
+    const val STREAMING_JOINER_FILE = "streaming_zipformer_joiner.int8.onnx"
+    const val STREAMING_JOINER_REMOTE = "joiner-epoch-99-avg-1.int8.onnx"
+    const val STREAMING_JOINER_SHA256 = "a7cf9d82757bdcf786059454495a9ca95e4bd7347f72473fc08d794475c36169"
+    const val STREAMING_JOINER_BYTES = 1_795_562L
+    const val STREAMING_TOKENS_FILE = "streaming_zipformer_tokens.txt"
+    const val STREAMING_TOKENS_REMOTE = "tokens.txt"
+    const val STREAMING_TOKENS_SHA256 = "8b294db9045d6e5f94647f4c1eec1af4da143a75053c399611444b378ff966ac"
+    const val STREAMING_TOKENS_BYTES = 48_697L
+
     val DEFAULT_MIRROR_BASES: List<String> = listOf(
         "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
         "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
+    )
+
+    val DEFAULT_STREAMING_MIRROR_BASES: List<String> = listOf(
+        "https://hf-mirror.com/csukuangfj/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/resolve/main",
+        "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/resolve/main",
     )
 
     val DEFAULT_SPEAKER_MIRROR_URLS: List<String> = listOf(
@@ -134,6 +159,53 @@ object OfflineModelCatalog {
                     fallbackUrls = bases.drop(1).map { "$it/tokens.txt" },
                     expectedSha256Hex = SENSEVOICE_TOKENS_SHA256,
                     expectedBytes = SENSEVOICE_TOKENS_BYTES,
+                ),
+            ),
+        )
+    }
+
+    fun streamingZipformerZh14mSpec(customMirrorBaseUrl: String? = null): ModelPackSpec {
+        val custom = customMirrorBaseUrl
+            ?.trim()
+            ?.trimEnd('/')
+            ?.takeIf { it.isNotEmpty() }
+        val bases = buildList {
+            if (custom != null) add(custom)
+            for (base in DEFAULT_STREAMING_MIRROR_BASES) {
+                add(base.trimEnd('/'))
+            }
+        }.distinct()
+
+        return ModelPackSpec(
+            packId = STREAMING_ZH_14M_PACK_ID,
+            kind = ModelPackKind.OFFLINE_STREAMING_ASR,
+            version = STREAMING_ZH_14M_VERSION,
+            downloadUrl = "${bases[0]}/$STREAMING_ENCODER_REMOTE",
+            fallbackUrls = bases.drop(1).map { "$it/$STREAMING_ENCODER_REMOTE" },
+            fileName = STREAMING_ENCODER_FILE,
+            expectedSha256Hex = STREAMING_ENCODER_SHA256,
+            expectedBytes = STREAMING_ENCODER_BYTES,
+            companionFiles = listOf(
+                ModelPackCompanionFile(
+                    fileName = STREAMING_DECODER_FILE,
+                    downloadUrl = "${bases[0]}/$STREAMING_DECODER_REMOTE",
+                    fallbackUrls = bases.drop(1).map { "$it/$STREAMING_DECODER_REMOTE" },
+                    expectedSha256Hex = STREAMING_DECODER_SHA256,
+                    expectedBytes = STREAMING_DECODER_BYTES,
+                ),
+                ModelPackCompanionFile(
+                    fileName = STREAMING_JOINER_FILE,
+                    downloadUrl = "${bases[0]}/$STREAMING_JOINER_REMOTE",
+                    fallbackUrls = bases.drop(1).map { "$it/$STREAMING_JOINER_REMOTE" },
+                    expectedSha256Hex = STREAMING_JOINER_SHA256,
+                    expectedBytes = STREAMING_JOINER_BYTES,
+                ),
+                ModelPackCompanionFile(
+                    fileName = STREAMING_TOKENS_FILE,
+                    downloadUrl = "${bases[0]}/$STREAMING_TOKENS_REMOTE",
+                    fallbackUrls = bases.drop(1).map { "$it/$STREAMING_TOKENS_REMOTE" },
+                    expectedSha256Hex = STREAMING_TOKENS_SHA256,
+                    expectedBytes = STREAMING_TOKENS_BYTES,
                 ),
             ),
         )
@@ -745,6 +817,11 @@ class ManifestCheckedAsrBackend(
         val backend = getOrCreateDelegate()
             ?: throw IllegalStateException("MODEL_PACK_NOT_READY: ${spec.packId}")
         return backend.finalizeSession(voiceTxnId, captureId, pcmBytes, hotwords, droppedFramesAck)
+    }
+
+    override fun cancelSession(voiceTxnId: Long, captureId: Long) {
+        val current = synchronized(lock) { delegate }
+        current?.cancelSession(voiceTxnId, captureId)
     }
 
     override fun release() {

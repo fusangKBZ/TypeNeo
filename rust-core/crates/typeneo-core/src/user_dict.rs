@@ -418,6 +418,24 @@ impl UserDict {
             self.unindex_word(&removed.code, word);
         }
         self.unigram_weights.remove(word);
+        // Cascade-remove any user bigrams referencing `word` as prev or next.
+        let to_remove: Vec<String> = self
+            .bigrams
+            .keys()
+            .filter(|k| match k.split_once('→') {
+                Some((prev, next)) => prev == word || next == word,
+                None => false,
+            })
+            .cloned()
+            .collect();
+        for key in to_remove {
+            self.bigrams.remove(&key);
+            self.bigram_weights.remove(&key);
+        }
+        self.bigram_weights.retain(|k, _| match k.split_once('→') {
+            Some((prev, next)) => prev != word && next != word,
+            None => true,
+        });
     }
 
     pub fn delete_bigram(&mut self, key: &str) {
@@ -749,7 +767,7 @@ impl PersonalLookup for UserDict {
             return !self.code_to_words.is_empty();
         }
         self.code_to_words
-            .range(prefix.to_string()..)
+            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
             .next()
             .map(|(k, _)| k.starts_with(prefix))
             .unwrap_or(false)
@@ -769,4 +787,36 @@ fn paginate_map(
         .cloned()
         .collect();
     UserEntryPage { total_count, items }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_unigram_cascades_associated_bigrams_only() {
+        let mut dict = UserDict::default();
+        assert!(dict.add_manual_word("保密".into(), Some("bcmi".into())));
+        assert!(dict.add_manual_word("工作".into(), Some("gszo".into())));
+        assert!(dict.add_manual_word("今天".into(), Some("jmtm".into())));
+        dict.seed_bigram("保密", "工作", 3);
+        dict.seed_bigram("今天", "保密", 2);
+        dict.seed_bigram("今天", "工作", 4);
+        dict.seed_bigram("保密局", "保密工作", 1);
+
+        dict.delete_unigram("保密");
+
+        assert!(dict.unigram_weight("保密") == 0.0);
+        assert!(dict.unigram_weight("工作") > 0.0);
+        assert!(dict.unigram_weight("今天") > 0.0);
+        assert!(dict.bigram_weight("保密", "工作") == 0.0);
+        assert!(dict.bigram_weight("今天", "保密") == 0.0);
+        assert!(!dict.bigrams.contains_key("保密→工作"));
+        assert!(!dict.bigrams.contains_key("今天→保密"));
+        // Unrelated bigrams (including substring-only matches) MUST remain intact.
+        assert_eq!(dict.bigram_weight("今天", "工作"), 4.0);
+        assert_eq!(dict.bigram_weight("保密局", "保密工作"), 1.0);
+        assert!(dict.bigrams.contains_key("今天→工作"));
+        assert!(dict.bigrams.contains_key("保密局→保密工作"));
+    }
 }

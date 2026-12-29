@@ -852,6 +852,21 @@ class VoiceSessionAndOverlayTest {
     }
 
     @Test
+    fun voiceInsetsHelper_fullImeColumnHeightPreventsHostEditorDropUnderOverlay() {
+        // When onComputeInsets passes the FULL IME panel height (columnView = pySlot + topBar + keys),
+        // top insets stay strictly at 0 (top edge of IME window), leaving 0px overlap with live text!
+        val fullIme = VoiceInsetsHelper.compute(
+            windowWidth = 1080,
+            windowHeight = 960,
+            keyboardHeight = 960,
+            overlayOpen = true,
+        )
+        assertEquals(0, fullIme.contentTopInsets)
+        assertEquals(0, fullIme.visibleTopInsets)
+        assertEquals(VoiceRect(0, 0, 1080, 960), fullIme.touchableBounds)
+    }
+
+    @Test
     fun voiceOrbGeometry_bubbleBottomMarginClearsArcAndCompactBarAt340dp() {
         val fullMargin = VoiceOrbGeometry.bubbleBottomMarginDp(isCompact = false)
         assertEquals(
@@ -984,6 +999,74 @@ class VoiceSessionAndOverlayTest {
         assertTrue("200dp overlay must fall back to compact bar", compactGeom.layout.isCompactBar)
         assertEquals(3, compactGeom.layout.orbs.size)
         assertTrue(compactGeom.layout.orbs.none { it.action == VoiceOrbAction.CANCEL })
+    }
+
+    @Test
+    fun voiceOrbGeometry_dockedKeyboardHeightsStayWithinBoundsAndCompactInLandscape() {
+        val densities = listOf(1f, 3f)
+        val orbHalfDp = VoiceOrbGeometry.ORB_DIAMETER_DP / 2f
+        val compactHalfDp = VoiceOrbGeometry.COMPACT_ORB_HEIGHT_DP / 2f
+
+        for (density in densities) {
+            val widthPx = 393f * density
+            for (heightDp in listOf(250f, 253f, 260f, 268f, 280f)) {
+                val heightPx = heightDp * density
+                val geom = VoiceOrbGeometry.buildLayout(
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    density = density,
+                    leftLang = "EN",
+                    rightLang = "JA",
+                )
+                assertFalse("${heightDp}dp should use 3-orb arc layout", geom.layout.isCompactBar)
+                assertEquals(3, geom.layout.orbs.size)
+                val releasePadTop = heightPx - VoiceOrbGeometry.DEFAULT_RELEASE_PAD_HEIGHT_DP * density
+                for (orb in geom.layout.orbs) {
+                    val topEdge = orb.cy - orbHalfDp * density
+                    val bottomEdge = orb.cy + orbHalfDp * density
+                    assertTrue(
+                        "Orb ${orb.action} top edge ($topEdge) must be >= 0 at ${heightDp}dp (d=$density)",
+                        topEdge >= 0f,
+                    )
+                    assertTrue(
+                        "Orb ${orb.action} bottom edge ($bottomEdge) must be <= $heightPx at ${heightDp}dp (d=$density)",
+                        bottomEdge <= heightPx,
+                    )
+                    assertTrue(
+                        "Orb ${orb.action} bottom edge ($bottomEdge) must clear release pad ($releasePadTop) at ${heightDp}dp (d=$density)",
+                        bottomEdge <= releasePadTop,
+                    )
+                    assertEquals(orb.action, geom.hitTestAction(orb.cx, orb.cy))
+                }
+            }
+
+            for (shortHeightDp in listOf(110f, 160f, 197f, 200f, 225f, 229f)) {
+                val heightPx = shortHeightDp * density
+                val geom = VoiceOrbGeometry.buildLayout(
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    density = density,
+                    leftLang = "EN",
+                    rightLang = "JA",
+                )
+                assertTrue("${shortHeightDp}dp (<230dp) must switch to compact bar", geom.layout.isCompactBar)
+                assertEquals(3, geom.layout.orbs.size)
+                for (orb in geom.layout.orbs) {
+                    val topEdge = orb.cy - compactHalfDp * density
+                    val bottomEdge = orb.cy + compactHalfDp * density
+                    assertEquals(heightPx * 0.5f, orb.cy, 0.01f)
+                    assertTrue(
+                        "Compact orb ${orb.action} top edge ($topEdge) must be >= 0 at ${shortHeightDp}dp (d=$density)",
+                        topEdge >= 0f,
+                    )
+                    assertTrue(
+                        "Compact orb ${orb.action} bottom edge ($bottomEdge) must be <= $heightPx at ${shortHeightDp}dp (d=$density)",
+                        bottomEdge <= heightPx,
+                    )
+                    assertEquals(orb.action, geom.hitTestAction(orb.cx, orb.cy))
+                }
+            }
+        }
     }
 
     @Test

@@ -15,6 +15,9 @@ import com.typeneo.contracts.ProviderConfig
 import com.typeneo.contracts.worker.IAiWorkerService
 import com.typeneo.contracts.worker.IAsrWorkerCallback
 import com.typeneo.ime.voice.PcmAudioPreProcessor
+import com.typeneo.ime.voice.SpeechLift
+import com.typeneo.worker.StreamingAsrProvider
+import com.typeneo.worker.StreamingAsrSession
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -309,6 +312,7 @@ class AndroidAsrSessionTransport(
     private val whisperModeProvider: () -> Boolean = { false },
     private val audioCompressor: AudioUploadCompressor? = AndroidAacAudioCompressor,
     private val normalizeQuietPcm: Boolean = true,
+    private val streamingPreviewProvider: StreamingAsrProvider? = null,
 ) : AsrSessionTransport {
 
     private data class SystemSession(
@@ -574,6 +578,9 @@ class AndroidAsrSessionTransport(
             val pcmBuffer = ByteArrayOutputStream()
             val chunk = ByteArray(PIPE_READ_BUFFER_SIZE)
             var stream: InputStream? = null
+            var previewSession: StreamingAsrSession? = null
+            var previewInitFailed = false
+            var lastPreviewText = ""
             try {
                 stream = pipeStreamOpener(readPipeFd)
                 session.inputStream = stream
@@ -582,7 +589,35 @@ class AndroidAsrSessionTransport(
                     if (read == -1) break
                     if (read > 0) {
                         pcmBuffer.write(chunk, 0, read)
+                        val provider = streamingPreviewProvider
+                        if (!previewInitFailed && provider?.isAvailable == true && !session.terminated.get()) {
+                            val activePreview = previewSession ?: runCatching {
+                                provider.createSession()
+                            }.getOrNull().also {
+                                if (it == null) {
+                                    previewInitFailed = true
+                                } else {
+                                    previewSession = it
+                                }
+                            }
+                            if (activePreview != null) {
+                                val partial = runCatching {
+                                    activePreview.acceptPcm16Le(chunk, 0, read)
+                                }.getOrNull()?.trim().orEmpty()
+                                if (partial.isNotEmpty() &&
+                                    partial != lastPreviewText &&
+                                    !session.terminated.get()
+                                ) {
+                                    lastPreviewText = partial
+                                    listener.onPartial(voiceTxnId, captureId, partial)
+                                }
+                            }
+                        }
                     }
+                }
+                previewSession?.let {
+                    previewSession = null
+                    runCatching { it.close() }
                 }
                 if (session.terminated.get()) return@submit
 
@@ -594,6 +629,19 @@ class AndroidAsrSessionTransport(
                         listener.onIncompleteOrFailed(voiceTxnId, captureId, null, "EMPTY_AUDIO")
                     }
                     return@submit
+                }
+
+                if (!whisperModeProvider() && pcmBytes.size >= MIN_SILENCE_GATE_PCM_BYTES) {
+                    val rms = PcmAudioPreProcessor.computeNormalizedRms(pcmBytes)
+                    val hasAudibleLift = rms >= MIN_AUDIBLE_RMS_THRESHOLD && SpeechLift.hasSpeechLift(pcmBytes)
+                    if (rms < SILENCE_GATE_RMS_THRESHOLD && !hasAudibleLift) {
+                        if (session.terminated.compareAndSet(false, true)) {
+                            cloudSessions.remove(key, session)
+                            bufferedPcmBySession.remove(key)
+                            listener.onIncompleteOrFailed(voiceTxnId, captureId, null, "EMPTY_AUDIO")
+                        }
+                        return@submit
+                    }
                 }
 
                 if (pcmBytes.size <= MAX_FALLBACK_PCM_BYTES) {
@@ -630,6 +678,10 @@ class AndroidAsrSessionTransport(
                     )
                 }
             } finally {
+                previewSession?.let {
+                    previewSession = null
+                    runCatching { it.close() }
+                }
                 try {
                     stream?.close()
                 } catch (_: Throwable) {
@@ -1186,6 +1238,9 @@ class AndroidAsrSessionTransport(
         const val WAV_HEADER_SIZE_BYTES = 44
         const val DEEPSEEK_MAX_AUDIO_BYTES = 8 * 1024 * 1024
         const val MAX_FALLBACK_PCM_BYTES = 16 * 1024 * 1024
+        internal const val MIN_SILENCE_GATE_PCM_BYTES = SAMPLE_RATE_HZ * 2 * 3 / 10 // 0.3s
+        internal const val SILENCE_GATE_RMS_THRESHOLD = 0.002f
+        internal const val MIN_AUDIBLE_RMS_THRESHOLD = 0.0003f
         private const val PIPE_READ_BUFFER_SIZE = 4096
         private val WAV_MEDIA_TYPE = "audio/wav".toMediaType()
         private val MP4_MEDIA_TYPE = "audio/mp4".toMediaType()

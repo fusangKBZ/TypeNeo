@@ -9,6 +9,9 @@ import com.typeneo.contracts.InputTarget
 import com.typeneo.contracts.Utf16Range
 import com.typeneo.contracts.VoicePostAction
 import com.typeneo.contracts.VoiceTerminalState
+import com.typeneo.ime.scene.AppSceneKind
+import com.typeneo.ime.scene.AppSceneProfile
+import com.typeneo.ime.scene.AppSceneProfileResolver
 import com.typeneo.contracts.WriteOutcome
 import com.typeneo.contracts.WriteResult
 import java.util.concurrent.Executors
@@ -159,6 +162,9 @@ class VoiceSessionController(
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val asrFinishDeadlineMs: Long = DEFAULT_ASR_FINISH_DEADLINE_MS,
     private val postProcessTimeoutMs: Long = DEFAULT_POST_PROCESS_TIMEOUT_MS,
+    private val sceneProfileProvider: () -> AppSceneProfile = {
+        AppSceneProfileResolver.profileForKind(AppSceneKind.GENERAL)
+    },
 ) {
     private val lock = Any()
     // Disjoint numeric domains so a swapped sessionId / voiceTxnId / captureId can never collide.
@@ -775,16 +781,26 @@ class VoiceSessionController(
                 )
             }
 
+            val profile = sceneProfileProvider()
+            val finalCommittedText = if (
+                profile.stripTrailingPeriodInVoice &&
+                (txn.selectedAction == VoicePostAction.DIRECT_RAW || txn.selectedAction == VoicePostAction.POLISH)
+            ) {
+                AppSceneProfileResolver.stripTrailingChinesePeriod(textToCommit)
+            } else {
+                textToCommit
+            }
+
             var writeIncrement = 0
             if (txn.hostSupportsComposing && txn.wroteComposing) {
-                val replaceOutcome = dispatcher.setComposingText(txn.target, textToCommit)
+                val replaceOutcome = dispatcher.setComposingText(txn.target, finalCommittedText)
                 if (replaceOutcome.result == WriteResult.COMMITTED) {
                     writeIncrement += 1
                     dispatcher.finishComposingText(txn.target)
                 }
             } else {
                 // Non-composing hosts (or composing hosts that never wrote partials) write EXACTLY ONCE.
-                val commitOutcome = dispatcher.commitText(txn.target, textToCommit, 1)
+                val commitOutcome = dispatcher.commitText(txn.target, finalCommittedText, 1)
                 if (commitOutcome.result == WriteResult.COMMITTED) {
                     writeIncrement += 1
                 }

@@ -221,4 +221,245 @@ class DailyHotwordsUpdaterTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun extractsDouyinWordListAtRootAndNestedData() {
+        val douyinRoot = """
+            {
+              "status_code": 0,
+              "word_list": [
+                {"word": "眩晕瘫坐", "hot_value": 999999},
+                {"word": "小孩姐"}
+              ]
+            }
+        """.trimIndent()
+        val douyinNested = """
+            {
+              "data": {
+                "word_list": [
+                  {"word": "终末地"},
+                  {"word": "新闻"}
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val rootTerms = DailyHotwordsUpdater.extractHotTermsFromJson(douyinRoot)
+        val nestedTerms = DailyHotwordsUpdater.extractHotTermsFromJson(douyinNested)
+
+        assertEquals(listOf("眩晕瘫坐", "小孩姐"), rootTerms)
+        assertEquals(listOf("终末地"), nestedTerms)
+    }
+
+    @Test
+    fun extractsTermsFromRimeDictYamlAndSkipsHeaderAndMetadata() {
+        val rimeYaml = """
+            # Rime dictionary
+            ---
+            name: hot_memes
+            version: "2026.12"
+            sort: by_weight
+            use_preset_vocabulary: false
+            头部标题词
+            ...
+            # section comment
+            眩晕瘫坐	xr yy tj zo	1200
+            何意味	he yi ww	1100
+            哈基米
+            name: should_ignore
+        """.trimIndent()
+
+        val terms = DailyHotwordsUpdater.extractHotTermsFromJson(rimeYaml)
+        assertEquals(listOf("眩晕瘫坐", "何意味", "哈基米"), terms)
+        assertFalse(terms.contains("头部标题词"))
+
+        // UTF-8 BOM-prefixed Rime YAML and JSON payloads must still parse cleanly
+        val bomYamlTerms = DailyHotwordsUpdater.extractHotTermsFromJson("\uFEFF" + rimeYaml)
+        assertEquals(listOf("眩晕瘫坐", "何意味", "哈基米"), bomYamlTerms)
+        val bomJsonTerms = DailyHotwordsUpdater.extractHotTermsFromJson("\uFEFF" + """{"word_list":[{"word":"终末地"}]}""")
+        assertEquals(listOf("终末地"), bomJsonTerms)
+    }
+
+    @Test
+    fun noiseFilterRejectsHeadlineFragmentsAndKeepsLegitimateHotwords() {
+        val rejectedNoise = listOf(
+            "大爷开",
+            "的动能",
+            "年才知是鸡毛",
+            "双腿出现这",
+            "特朗普需一场",
+            "元旦要",
+            "照片吗",
+            "因毛巾递晚",
+            "股退市盘点",
+            "歌手赵照败诉",
+            "鲁比奥被传唤",
+        )
+        for (noise in rejectedNoise) {
+            assertFalse("Expected noise term rejected: $noise", DailyHotwordsUpdater.isAllowedTerm(noise))
+            assertTrue("Expected segmented noise empty: $noise", DailyHotwordsUpdater.cleanAndSegmentHotTerm(noise).isEmpty())
+        }
+
+        val allowedHotwords = listOf(
+            "春节档",
+            "哪吒",
+            "票房破亿",
+            "小孩姐",
+            "终末地",
+            "眩晕瘫坐",
+            "何意味",
+            "哈基米",
+        )
+        for (word in allowedHotwords) {
+            assertTrue("Expected legitimate hotword allowed: $word", DailyHotwordsUpdater.isAllowedTerm(word))
+            assertEquals(listOf(word), DailyHotwordsUpdater.cleanAndSegmentHotTerm(word))
+        }
+    }
+
+    @Test
+    fun rollingPoolAccumulatesBoostsExpiresAndEvictsLegacyNoise() {
+        val dayMs = 24L * 3600L * 1000L
+        val now = 1_800_000_000_000L
+        val existing = listOf(
+            // Fresh survivor seen 2 days ago (will get hit boost when seen again)
+            DailyHotwordsUpdater.RollingHotwordEntry("哈基米", now - 2L * dayMs, hits = 2),
+            // Survivor seen 10 days ago (not in fresh batch, must remain)
+            DailyHotwordsUpdater.RollingHotwordEntry("终末地", now - 10L * dayMs, hits = 1),
+            // Boundary survivor (exactly 30 days old, must remain)
+            DailyHotwordsUpdater.RollingHotwordEntry("奶龙", now - 30L * dayMs, hits = 1),
+            // Expired entry (30 days + 1 ms old, must drop)
+            DailyHotwordsUpdater.RollingHotwordEntry("春节档", now - 30L * dayMs - 1L, hits = 5),
+            // Legacy noisy entries (recent, must still be evicted by noise filter)
+            DailyHotwordsUpdater.RollingHotwordEntry("大爷开", now - dayMs, hits = 3),
+            DailyHotwordsUpdater.RollingHotwordEntry("的动能", now - dayMs, hits = 3),
+        )
+        val fresh = listOf("眩晕瘫坐", "哈基米", "何意味", "照片吗")
+
+        val merged = DailyHotwordsUpdater.mergeRollingPool(existing, fresh, nowMs = now)
+        val byWord = merged.associateBy { it.word }
+
+        // Hit-boosted & recency updated
+        assertEquals(3, byWord["哈基米"]?.hits)
+        assertEquals(now, byWord["哈基米"]?.lastSeenMs)
+        // New valid terms added
+        assertEquals(1, byWord["眩晕瘫坐"]?.hits)
+        assertEquals(1, byWord["何意味"]?.hits)
+        // Recent-bucket hit ordering puts 哈基米 (hits=3) ahead of hits=1 terms on same day
+        assertEquals("哈基米", merged.first().word)
+        // 10-day-old valid term and exact 30-day boundary term preserved
+        assertTrue(byWord.containsKey("终末地"))
+        assertTrue(byWord.containsKey("奶龙"))
+        // Expired & noisy terms evicted
+        assertFalse(byWord.containsKey("春节档"))
+        assertFalse(byWord.containsKey("大爷开"))
+        assertFalse(byWord.containsKey("的动能"))
+        assertFalse(byWord.containsKey("照片吗"))
+
+        // maxPoolSize cap respected
+        val capped = DailyHotwordsUpdater.mergeRollingPool(existing, fresh, nowMs = now, maxPoolSize = 2)
+        assertEquals(2, capped.size)
+        assertEquals("哈基米", capped.first().word)
+
+        // Round-trip serialization (including BOM-prefixed file) and malformed input safety
+        val json = DailyHotwordsUpdater.serializeRollingPool(merged)
+        val parsed = DailyHotwordsUpdater.parseRollingPool(json)
+        assertEquals(merged, parsed)
+        assertEquals(merged, DailyHotwordsUpdater.parseRollingPool("\uFEFF" + json))
+        assertTrue(DailyHotwordsUpdater.parseRollingPool("not json").isEmpty())
+    }
+
+    @Test
+    fun defaultSourcesMatchPrioritizedFourBoards() {
+        val names = DailyHotwordsUpdater.DEFAULT_SOURCES.map { it.name }
+        val urls = DailyHotwordsUpdater.DEFAULT_SOURCES.map { it.url }
+        assertEquals(listOf("B站热搜", "抖音热榜", "百度热搜", "头条热榜"), names)
+        assertEquals(
+            listOf(
+                "https://s.search.bilibili.com/main/hotword",
+                "https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/",
+                "https://top.baidu.com/api/board?platform=wise&tab=realtime",
+                "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc",
+            ),
+            urls,
+        )
+        assertEquals(600, DailyHotwordsUpdater.MAX_TERMS)
+        assertEquals(800, DailyHotwordsUpdater.MAX_POOL_TERMS)
+        assertEquals(30L * 24L * 3600L * 1000L, DailyHotwordsUpdater.POOL_TTL_MS)
+    }
+
+    @Test
+    fun builtinHotMemesDictIntegrityAndRequiredEntries() {
+        val syllableTableFile = File("../contracts/xiaohe_syllable_table.json")
+            .takeIf { it.isFile }
+            ?: File("contracts/xiaohe_syllable_table.json")
+        assertTrue("Missing xiaohe_syllable_table.json", syllableTableFile.isFile)
+        val tableJson = syllableTableFile.readText(Charsets.UTF_8)
+        val byInitStart = tableJson.indexOf("\"canonical_syllables_by_initial\"")
+        val blockStart = tableJson.indexOf('{', byInitStart)
+        var depth = 0
+        var blockEnd = -1
+        for (i in blockStart until tableJson.length) {
+            when (tableJson[i]) {
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) {
+                        blockEnd = i
+                        break
+                    }
+                }
+            }
+        }
+        val byInitBlock = tableJson.substring(blockStart, blockEnd + 1)
+        val validSyllables = Regex("\\[([^\\]]*)\\]")
+            .findAll(byInitBlock)
+            .flatMap { arr -> Regex("\"([a-z]{2})\"").findAll(arr.groupValues[1]).map { it.groupValues[1] } }
+            .toSet()
+        assertEquals("Expected 410 canonical Xiaohe syllables", 410, validSyllables.size)
+
+        val dictFile = File("src/main/assets/builtin_dicts/builtin_hot_memes_ent.txt")
+            .takeIf { it.isFile }
+            ?: File("app/src/main/assets/builtin_dicts/builtin_hot_memes_ent.txt")
+        assertTrue("Missing builtin_hot_memes_ent.txt", dictFile.isFile)
+
+        val lines = dictFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
+        assertTrue("Expected >= 1050 entries, got ${lines.size}", lines.size >= 1050)
+
+        val byWord = LinkedHashMap<String, String>()
+        val asciiLower = Regex("^[a-z]+$")
+        for ((idx, line) in lines.withIndex()) {
+            val cols = line.split('\t')
+            assertEquals("Line ${idx + 1} must have 3 tab-separated columns: $line", 3, cols.size)
+            val (word, code, freqStr) = cols
+            assertFalse("Duplicate word '${word}' at line ${idx + 1}", byWord.containsKey(word))
+            assertTrue("Non-lowercase code '${code}' at line ${idx + 1}", asciiLower.matches(code))
+            assertEquals("Code length mismatch for '${word}' -> '${code}'", word.length * 2, code.length)
+            for (pos in 0 until code.length step 2) {
+                val syl = code.substring(pos, pos + 2)
+                assertTrue("Invalid Xiaohe syllable '${syl}' in '${word}' -> '${code}'", syl in validSyllables)
+            }
+            val freq = freqStr.toIntOrNull()
+            assertTrue("Invalid freq '${freqStr}' at line ${idx + 1}", freq != null && freq > 0)
+            byWord[word] = code
+        }
+
+        assertEquals("xryytjzo", byWord["眩晕瘫坐"])
+        assertEquals("heyiww", byWord["何意味"])
+        assertEquals("hajimi", byWord["哈基米"])
+        assertEquals("mjbo", byWord["曼波"])
+        assertTrue("Missing 爱你老己", byWord.containsKey("爱你老己"))
+        assertTrue("Missing 豆包型人格", byWord.containsKey("豆包型人格"))
+        assertTrue("Missing 不吃压力", byWord.containsKey("不吃压力"))
+        assertTrue("Missing 我要验牌", byWord.containsKey("我要验牌"))
+        assertEquals("vsmodi", byWord["终末地"])
+        assertEquals("tnxq", byWord["调休"])
+        assertEquals("vhccqi", byWord["长草期"])
+        assertEquals("vehelima", byWord["这合理吗"])
+        assertEquals("hjjbllhdzduhug", byWord["含金量还在上升"])
+        assertEquals("bgbuvule", byWord["蚌埠住了"])
+        assertEquals("nevanchd", byWord["哪吒闹海"])
+        assertEquals("hoxini", byWord["和稀泥"])
+        assertEquals("nmrfjk", byWord["粘人精"])
+        assertEquals("bczhxnig", byWord["宝藏小城"])
+    }
 }

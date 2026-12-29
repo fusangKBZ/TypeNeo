@@ -153,4 +153,29 @@ class PcmAudioPreProcessorTest {
         }
         return peak
     }
+
+    @Test
+    fun speechLiftDetectsBurstAboveFloorAndIgnoresFlatNoiseOrSingleClick() {
+        // 1) Constant low noise floor -> lift ~ 0 dB
+        val flatNoise = constantRmsFrame(samples = 512 * 20, amplitude = 200)
+        assertTrue("flat noise should have ~0 dB lift", SpeechLift.measureLiftDb(flatNoise) < 3f)
+        assertFalse(SpeechLift.hasSpeechLift(flatNoise))
+
+        // 2) Single 32ms click spike in 20 frames -> smoothed over 9-frame window stays below threshold
+        val click = ShortArray(512 * 20) { 100 }
+        for (i in 0 until 512) click[512 * 10 + i] = 2000
+        assertFalse(SpeechLift.hasSpeechLift(pcmFromSamples(click)))
+
+        // 3) 9-frame (~0.3s) speech burst 35+ dB above floor -> detected cleanly!
+        val burst = ShortArray(512 * 24) { if (it % 2 == 0) 60 else -60 }
+        for (i in (512 * 10) until (512 * 19)) {
+            burst[i] = if (i % 2 == 0) 6000 else -6000
+        }
+        val liftDb = SpeechLift.measureLiftDb(pcmFromSamples(burst))
+        assertTrue("expected speech burst lift >= 27 dB, got $liftDb", liftDb >= SpeechLift.SPEECH_LIFT_DB)
+        assertTrue(SpeechLift.hasSpeechLift(pcmFromSamples(burst)))
+
+        // 4) Too-short buffer returns 0 dB safely
+        assertEquals(0f, SpeechLift.measureLiftDb(ByteArray(100)), 1e-4f)
+    }
 }

@@ -1,10 +1,15 @@
 package com.typeneo.ime.meeting
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -18,16 +23,22 @@ import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.typeneo.contracts.RouteBinding
 import com.typeneo.ime.panels.PanelTheme
+import com.typeneo.settings.KeyboardSkinCatalog
+import com.typeneo.settings.KeyboardSkinSpec
+import com.typeneo.settings.MeetingCardSkinPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -41,6 +52,8 @@ class MeetingOverlayPanel(
     private val controller: MeetingRecorderController,
     private val onMinimize: () -> Unit = {},
     private val onExpandChanged: (expanded: Boolean) -> Unit = {},
+    private val skinProvider: () -> KeyboardSkinSpec = { KeyboardSkinCatalog.CLOUD_MIST },
+    private val skinIdFlow: StateFlow<String>? = null,
 ) {
     private val appCtx = context.applicationContext ?: context
     private val windowManager = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
@@ -49,6 +62,9 @@ class MeetingOverlayPanel(
     private var rootView: LinearLayout? = null
     private var params: WindowManager.LayoutParams? = null
     private var collectJob: Job? = null
+    private var skinCollectJob: Job? = null
+    private var activeSkin: KeyboardSkinSpec = KeyboardSkinCatalog.CLOUD_MIST
+    private var activePalette: MeetingCardSkinPalette = KeyboardSkinCatalog.CLOUD_MIST.meetingCard
 
     private var savedWidthPx: Int? = null
     private var savedHeightPx: Int? = null
@@ -67,6 +83,9 @@ class MeetingOverlayPanel(
     private var transcriptScroll: ScrollView? = null
     private var summaryContainer: LinearLayout? = null
     private var summaryText: TextView? = null
+    private var summaryToggleLabel: TextView? = null
+    private var summaryExpanded: Boolean = true
+    private var summaryBtn: Button? = null
     private var errorText: TextView? = null
     private var recordBtn: Button? = null
     private var renameBar: LinearLayout? = null
@@ -109,13 +128,18 @@ class MeetingOverlayPanel(
         val initX = (savedX ?: dp(18, d)).coerceIn(0, maxX)
         val initY = (savedY ?: dp(96, d)).coerceIn(0, maxY)
 
+        val skin = skinProvider()
+        val p = skin.meetingCard
+        activeSkin = skin
+        activePalette = p
+
         val card = LinearLayout(appCtx).apply {
             orientation = LinearLayout.VERTICAL
             elevation = 14f * d
             background = GradientDrawable().apply {
-                setColor(0xFAFFFFFF.toInt())
+                setColor(p.cardBg)
                 cornerRadius = 18f * d
-                setStroke(dp(1, d).coerceAtLeast(1), 0xFFDCE3EE.toInt())
+                setStroke(dp(1, d).coerceAtLeast(1), p.cardBorder)
             }
         }
 
@@ -125,8 +149,20 @@ class MeetingOverlayPanel(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14, d), dp(10, d), dp(10, d), dp(8, d))
             background = GradientDrawable().apply {
-                setColor(0xFFF5F8FD.toInt())
+                setColor(p.headerBg)
                 cornerRadii = floatArrayOf(18f * d, 18f * d, 18f * d, 18f * d, 0f, 0f, 0f, 0f)
+            }
+        }
+        val headerAvatarRes = KeyboardSkinCatalog.resolveDrawableResId(p.headerAvatarResName)
+        if (headerAvatarRes != 0) {
+            val avBmp = makeCircularAvatar(headerAvatarRes, dp(32, d).coerceAtLeast(28), p.headerAvatarRim, d)
+            if (avBmp != null) {
+                header.addView(ImageView(appCtx).apply {
+                    setImageBitmap(avBmp)
+                    layoutParams = LinearLayout.LayoutParams(dp(32, d), dp(32, d)).apply {
+                        marginEnd = dp(8, d)
+                    }
+                })
             }
         }
         val titleCol = LinearLayout(appCtx).apply {
@@ -141,12 +177,12 @@ class MeetingOverlayPanel(
             text = "会议实录"
             textSize = 14.5f
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(0xFF0F172A.toInt())
+            setTextColor(p.titleColor)
         })
         timerText = TextView(appCtx).apply {
             text = "00:00"
             textSize = 12f
-            setTextColor(0xFF1B5FE6.toInt())
+            setTextColor(p.accentColor)
             setTypeface(typeface, Typeface.BOLD)
             setPadding(dp(8, d), 0, 0, 0)
         }.also { titleRow.addView(it) }
@@ -160,16 +196,16 @@ class MeetingOverlayPanel(
         enginePill = TextView(appCtx).apply {
             text = "🎙 系统语音 ▾"
             textSize = 10.5f
-            setTextColor(0xFF1B5FE6.toInt())
+            setTextColor(p.accentColor)
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             maxWidth = dp(120, d)
             setPadding(dp(7, d), dp(2, d), dp(7, d), dp(2, d))
             background = GradientDrawable().apply {
-                setColor(0xFFEFF4FF.toInt())
+                setColor(if (p.isDark) p.pillBg else Color.WHITE)
                 cornerRadius = 999f * d
-                setStroke(dp(1, d).coerceAtLeast(1), 0xFFBFDBFE.toInt())
+                setStroke(dp(1, d).coerceAtLeast(1), p.pillBorder)
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -181,14 +217,14 @@ class MeetingOverlayPanel(
         whisperPill = TextView(appCtx).apply {
             text = "轻声"
             textSize = 10f
-            setTextColor(0xFF64748B.toInt())
+            setTextColor(p.pillText)
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
             setPadding(dp(6, d), dp(2, d), dp(6, d), dp(2, d))
             background = GradientDrawable().apply {
-                setColor(0xFFF1F5F9.toInt())
+                setColor(p.pillBg)
                 cornerRadius = 999f * d
-                setStroke(dp(1, d).coerceAtLeast(1), 0xFFCBD5E1.toInt())
+                setStroke(dp(1, d).coerceAtLeast(1), p.pillBorder)
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -204,14 +240,14 @@ class MeetingOverlayPanel(
         speakerIdBadge = TextView(appCtx).apply {
             text = "轻量声纹"
             textSize = 10f
-            setTextColor(0xFF64748B.toInt())
+            setTextColor(p.pillText)
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
             setPadding(dp(6, d), dp(2, d), dp(6, d), dp(2, d))
             background = GradientDrawable().apply {
-                setColor(0xFFF1F5F9.toInt())
+                setColor(p.pillBg)
                 cornerRadius = 999f * d
-                setStroke(dp(1, d).coerceAtLeast(1), 0xFFCBD5E1.toInt())
+                setStroke(dp(1, d).coerceAtLeast(1), p.pillBorder)
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -231,7 +267,7 @@ class MeetingOverlayPanel(
         statusText = TextView(appCtx).apply {
             text = "点击开始监听并实时转写会议"
             textSize = 10.5f
-            setTextColor(0xFF64748B.toInt())
+            setTextColor(p.subColor)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(2, d), 0, 0)
@@ -244,11 +280,11 @@ class MeetingOverlayPanel(
         titleCol.addView(statusText)
         header.addView(titleCol)
 
-        val minBtn = makeHeaderIconButton("—", d) {
+        val minBtn = makeHeaderIconButton("—", d, p) {
             hide()
             onMinimize()
         }
-        val closeBtn = makeHeaderIconButton("×", d) {
+        val closeBtn = makeHeaderIconButton("×", d, p) {
             controller.stop()
             hide()
         }
@@ -258,11 +294,11 @@ class MeetingOverlayPanel(
 
         // Subtle live audio level bar
         val levelTrack = LinearLayout(appCtx).apply {
-            setBackgroundColor(0xFFE5ECF6.toInt())
+            setBackgroundColor(p.levelTrack)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3, d))
         }
         levelBarFill = View(appCtx).apply {
-            setBackgroundColor(0xFF1B5FE6.toInt())
+            setBackgroundColor(p.levelFill)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
         }.also { levelTrack.addView(it) }
         card.addView(levelTrack)
@@ -274,7 +310,7 @@ class MeetingOverlayPanel(
         }
         enginePickerScroll = ScrollView(appCtx).apply {
             visibility = View.GONE
-            setBackgroundColor(0xFFF8FAFC.toInt())
+            setBackgroundColor(p.headerBg)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -287,7 +323,7 @@ class MeetingOverlayPanel(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setBackgroundColor(0xFFEFF4FF.toInt())
+            setBackgroundColor(p.headerBg)
             setPadding(dp(10, d), dp(6, d), dp(10, d), dp(6, d))
         }
         renameInput = EditText(appCtx).apply {
@@ -295,13 +331,13 @@ class MeetingOverlayPanel(
             textSize = 12.5f
             inputType = InputType.TYPE_CLASS_TEXT
             maxLines = 1
-            setTextColor(0xFF0F172A.toInt())
-            setHintTextColor(0xFF94A3B8.toInt())
-            setBackgroundColor(Color.WHITE)
+            setTextColor(p.titleColor)
+            setHintTextColor(p.subColor)
+            setBackgroundColor(p.bubbleBg)
             setPadding(dp(8, d), dp(4, d), dp(8, d), dp(4, d))
             layoutParams = LinearLayout.LayoutParams(0, dp(32, d), 1f)
         }.also { renameBar?.addView(it) }
-        renameBar?.addView(makeActionChip("确定", 0xFF1B5FE6.toInt(), Color.WHITE, d) {
+        renameBar?.addView(makeActionChip("确定", p.primaryBtnBg, p.primaryBtnText, d) {
             val id = renameTargetSpeakerId
             val name = renameInput?.text?.toString().orEmpty()
             if (id != null && name.isNotBlank()) {
@@ -313,7 +349,7 @@ class MeetingOverlayPanel(
                 marginStart = dp(6, d)
             }
         })
-        renameBar?.addView(makeActionChip("取消", 0xFFE2E8F0.toInt(), 0xFF334155.toInt(), d) {
+        renameBar?.addView(makeActionChip("取消", p.secondaryBtnBg, p.secondaryBtnText, d) {
             dismissRenameBar()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30, d)).apply {
@@ -341,39 +377,105 @@ class MeetingOverlayPanel(
             visibility = View.GONE
             setPadding(dp(10, d), dp(8, d), dp(10, d), dp(8, d))
             background = GradientDrawable().apply {
-                setColor(0xFFF0F6FF.toInt())
+                setColor(p.summaryBg)
                 cornerRadius = 10f * d
-                setStroke(dp(1, d).coerceAtLeast(1), 0xFFBFDBFE.toInt())
+                setStroke(dp(1, d).coerceAtLeast(1), p.summaryBorder)
             }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8, d)
             }
-            addView(TextView(appCtx).apply {
-                text = "AI 摘要"
-                textSize = 11f
+            val sumHeader = LinearLayout(appCtx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setOnClickListener {
+                    summaryExpanded = !summaryExpanded
+                    summaryText?.visibility = if (summaryExpanded) View.VISIBLE else View.GONE
+                    summaryToggleLabel?.text = if (summaryExpanded) "收起 ▴" else "展开 ▾"
+                }
+            }
+            sumHeader.addView(TextView(appCtx).apply {
+                text = "AI 纪要"
+                textSize = 11.5f
                 setTypeface(typeface, Typeface.BOLD)
-                setTextColor(0xFF1B5FE6.toInt())
+                setTextColor(p.summaryTitleColor)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
+            summaryToggleLabel = TextView(appCtx).apply {
+                text = "收起 ▴"
+                textSize = 10f
+                setTextColor(p.subColor)
+            }.also { sumHeader.addView(it) }
+            addView(sumHeader)
+
             summaryText = TextView(appCtx).apply {
                 textSize = 12f
-                setTextColor(0xFF1E293B.toInt())
-                setPadding(0, dp(3, d), 0, 0)
+                setTextColor(p.summaryTextColor)
+                setPadding(0, dp(4, d), 0, dp(6, d))
             }.also { addView(it) }
+
+            val sumActions = LinearLayout(appCtx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            sumActions.addView(makeActionChip("复制纪要", if (p.isDark) p.bubbleBg else 0xFFFFFFFF.toInt(), p.accentColor, d) {
+                val ok = controller.copySummaryToClipboard()
+                Toast.makeText(appCtx, if (ok) "已复制 AI 纪要" else "暂无可复制纪要", Toast.LENGTH_SHORT).show()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(28, d), 1f).apply { marginEnd = dp(4, d) }
+            })
+            sumActions.addView(makeActionChip("导出含纪要.md", p.primaryBtnBg, p.primaryBtnText, d) {
+                controller.exportMarkdown()
+                    .onSuccess { path -> Toast.makeText(appCtx, "已导出含纪要：$path", Toast.LENGTH_LONG).show() }
+                    .onFailure { e -> Toast.makeText(appCtx, "导出失败：${e.message}", Toast.LENGTH_SHORT).show() }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(28, d), 1.3f).apply { marginEnd = dp(4, d) }
+            })
+            sumActions.addView(makeActionChip("重新生成", p.secondaryBtnBg, p.secondaryBtnText, d) {
+                controller.generateAiSummary()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(28, d), 1f)
+            })
+            addView(sumActions)
         }.also { bodyContainer.addView(it) }
 
         transcriptList = LinearLayout(appCtx).apply {
             orientation = LinearLayout.VERTICAL
         }.also { bodyContainer.addView(it) }
 
+        val bodyFrame = FrameLayout(appCtx).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val wmResId = KeyboardSkinCatalog.resolveDrawableResId(p.watermarkResName)
+        if (wmResId != 0) {
+            val wmBmp = runCatching { BitmapFactory.decodeResource(appCtx.resources, wmResId) }.getOrNull()
+            if (wmBmp != null) {
+                bodyFrame.addView(ImageView(appCtx).apply {
+                    setImageBitmap(wmBmp)
+                    alpha = p.watermarkAlpha
+                    scaleType = ImageView.ScaleType.FIT_END
+                    layoutParams = FrameLayout.LayoutParams(
+                        dp(116, d),
+                        dp(146, d),
+                        Gravity.BOTTOM or Gravity.END,
+                    ).apply {
+                        marginEnd = dp(4, d)
+                    }
+                })
+            }
+        }
         transcriptScroll = ScrollView(appCtx).apply {
             isVerticalScrollBarEnabled = true
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
             addView(bodyContainer)
-        }.also { card.addView(it) }
+        }.also { bodyFrame.addView(it) }
+        card.addView(bodyFrame)
 
         // Bottom hairline
         card.addView(View(appCtx).apply {
-            setBackgroundColor(0xFFE5ECF6.toInt())
+            setBackgroundColor(p.dividerColor)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1, d).coerceAtLeast(1))
         })
 
@@ -383,7 +485,7 @@ class MeetingOverlayPanel(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8, d), dp(8, d), dp(8, d), dp(4, d))
         }
-        recordBtn = makeActionChip("开始监听", 0xFF1B5FE6.toInt(), Color.WHITE, d) {
+        recordBtn = makeActionChip("开始监听", p.primaryBtnBg, p.primaryBtnText, d) {
             val st = controller.state.value
             if (st.isRecording && !st.isPaused) {
                 controller.pause()
@@ -394,25 +496,25 @@ class MeetingOverlayPanel(
             layoutParams = LinearLayout.LayoutParams(0, dp(34, d), 1.3f).apply { marginEnd = dp(4, d) }
         }.also { actions.addView(it) }
 
-        actions.addView(makeActionChip("摘要", 0xFFF1F5F9.toInt(), 0xFF0F172A.toInt(), d) {
-            controller.generateSummary()
+        summaryBtn = makeActionChip("AI 纪要", p.secondaryBtnBg, p.secondaryBtnText, d) {
+            controller.generateAiSummary()
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(34, d), 0.9f).apply { marginEnd = dp(4, d) }
-        })
-        actions.addView(makeActionChip("复制", 0xFFF1F5F9.toInt(), 0xFF0F172A.toInt(), d) {
+            layoutParams = LinearLayout.LayoutParams(0, dp(34, d), 1.05f).apply { marginEnd = dp(4, d) }
+        }.also { actions.addView(it) }
+        actions.addView(makeActionChip("复制", p.secondaryBtnBg, p.secondaryBtnText, d) {
             val ok = controller.copyMarkdown()
             Toast.makeText(appCtx, if (ok) "已复制 Markdown" else "复制失败", Toast.LENGTH_SHORT).show()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(34, d), 0.85f).apply { marginEnd = dp(4, d) }
         })
-        actions.addView(makeActionChip("导出.md", 0xFFEFF4FF.toInt(), 0xFF1B5FE6.toInt(), d) {
+        actions.addView(makeActionChip("导出.md", p.pillBg, p.accentColor, d) {
             controller.exportMarkdown()
-                .onSuccess { p -> Toast.makeText(appCtx, "已导出：$p", Toast.LENGTH_LONG).show() }
+                .onSuccess { path -> Toast.makeText(appCtx, "已导出：$path", Toast.LENGTH_LONG).show() }
                 .onFailure { e -> Toast.makeText(appCtx, "导出失败：${e.message}", Toast.LENGTH_SHORT).show() }
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(34, d), 1.15f).apply { marginEnd = dp(4, d) }
         })
-        actions.addView(makeActionChip("清空", 0xFFFEF2F2.toInt(), 0xFFDC2626.toInt(), d) {
+        actions.addView(makeActionChip("清空", p.dangerBtnBg, p.dangerBtnText, d) {
             controller.clear()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(34, d), 0.8f)
@@ -428,11 +530,12 @@ class MeetingOverlayPanel(
         resizeFooter.addView(TextView(appCtx).apply {
             text = "拖动右下角调整大小"
             textSize = 9.5f
-            setTextColor(0xFF94A3B8.toInt())
+            setTextColor(p.subColor)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         val resizeHandle = ResizeGripView(appCtx).apply {
             contentDescription = "拖动调整窗口大小"
+            gripColor = p.subColor
             layoutParams = LinearLayout.LayoutParams(dp(26, d), dp(26, d))
         }
         resizeFooter.addView(resizeHandle)
@@ -545,6 +648,16 @@ class MeetingOverlayPanel(
             collectJob = scope.launch {
                 controller.state.collectLatest { st -> render(st) }
             }
+            skinIdFlow?.let { flow ->
+                skinCollectJob = scope.launch {
+                    flow.collectLatest { nextId ->
+                        if (nextId != activeSkin.id && rootView != null) {
+                            hide()
+                            show(autoStart = false)
+                        }
+                    }
+                }
+            }
             if (autoStart) {
                 val st = controller.state.value
                 if (!st.isRecording || st.isPaused) {
@@ -562,6 +675,8 @@ class MeetingOverlayPanel(
         val wasShowing = rootView != null
         collectJob?.cancel()
         collectJob = null
+        skinCollectJob?.cancel()
+        skinCollectJob = null
         if (renameBar?.visibility == View.VISIBLE) {
             val imm = appCtx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             renameInput?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
@@ -608,20 +723,21 @@ class MeetingOverlayPanel(
 
         if (st.whisperPickupOn != lastWhisperOn) {
             lastWhisperOn = st.whisperPickupOn
+            val p = activePalette
             whisperPill?.apply {
                 if (st.whisperPickupOn) {
-                    setTextColor(0xFF1B5FE6.toInt())
+                    setTextColor(p.accentColor)
                     background = GradientDrawable().apply {
-                        setColor(0xFFDBEAFE.toInt())
+                        setColor(if (p.isDark) p.summaryBg else p.pillBg)
                         cornerRadius = 999f * d
-                        setStroke(dp(1, d).coerceAtLeast(1), 0xFF60A5FA.toInt())
+                        setStroke(dp(1, d).coerceAtLeast(1), p.accentColor)
                     }
                 } else {
-                    setTextColor(0xFF64748B.toInt())
+                    setTextColor(p.pillText)
                     background = GradientDrawable().apply {
-                        setColor(0xFFF1F5F9.toInt())
+                        setColor(p.pillBg)
                         cornerRadius = 999f * d
-                        setStroke(dp(1, d).coerceAtLeast(1), 0xFFCBD5E1.toInt())
+                        setStroke(dp(1, d).coerceAtLeast(1), p.pillBorder)
                     }
                 }
             }
@@ -629,22 +745,23 @@ class MeetingOverlayPanel(
 
         if (st.neuralSpeakerIdReady != lastNeuralReady) {
             lastNeuralReady = st.neuralSpeakerIdReady
+            val p = activePalette
             speakerIdBadge?.apply {
                 if (st.neuralSpeakerIdReady) {
                     text = "CAM++ 声纹"
-                    setTextColor(0xFF15803D.toInt())
+                    setTextColor(if (p.isDark) 0xFF86EFAC.toInt() else 0xFF15803D.toInt())
                     background = GradientDrawable().apply {
-                        setColor(0xFFDCFCE7.toInt())
+                        setColor(if (p.isDark) 0xFF153827.toInt() else 0xFFDCFCE7.toInt())
                         cornerRadius = 999f * d
-                        setStroke(dp(1, d).coerceAtLeast(1), 0xFF86EFAC.toInt())
+                        setStroke(dp(1, d).coerceAtLeast(1), if (p.isDark) 0xFF22C55E.toInt() else 0xFF86EFAC.toInt())
                     }
                 } else {
                     text = "轻量声纹"
-                    setTextColor(0xFF64748B.toInt())
+                    setTextColor(p.pillText)
                     background = GradientDrawable().apply {
-                        setColor(0xFFF1F5F9.toInt())
+                        setColor(p.pillBg)
                         cornerRadius = 999f * d
-                        setStroke(dp(1, d).coerceAtLeast(1), 0xFFCBD5E1.toInt())
+                        setStroke(dp(1, d).coerceAtLeast(1), p.pillBorder)
                     }
                 }
             }
@@ -673,13 +790,14 @@ class MeetingOverlayPanel(
 
         recordBtn?.apply {
             val active = st.isRecording && !st.isPaused
+            val p = activePalette
             text = when {
                 active -> "暂停"
                 st.isPaused -> "继续"
                 else -> "开始监听"
             }
-            background = PanelTheme.roundedBg(if (active) 0xFFEF4444.toInt() else 0xFF1B5FE6.toInt(), 8f, d)
-            setTextColor(Color.WHITE)
+            background = PanelTheme.roundedBg(if (active) 0xFFEF4444.toInt() else p.primaryBtnBg, 8f, d)
+            setTextColor(if (active) Color.WHITE else p.primaryBtnText)
         }
 
         errorText?.apply {
@@ -691,12 +809,21 @@ class MeetingOverlayPanel(
             }
         }
 
+        summaryBtn?.apply {
+            val enabled = st.segments.isNotEmpty() && !st.isSummarizing
+            isEnabled = enabled
+            alpha = if (enabled) 1f else 0.5f
+            text = if (st.isSummarizing) "生成中…" else "AI 纪要"
+        }
+
         summaryContainer?.apply {
             if (st.summaryMarkdown.isNullOrBlank() && !st.isSummarizing) {
                 visibility = View.GONE
             } else {
                 visibility = View.VISIBLE
-                summaryText?.text = st.summaryMarkdown?.takeIf { it.isNotBlank() } ?: "正在生成摘要..."
+                summaryText?.visibility = if (summaryExpanded) View.VISIBLE else View.GONE
+                summaryToggleLabel?.text = if (summaryExpanded) "收起 ▴" else "展开 ▾"
+                summaryText?.text = st.summaryMarkdown?.takeIf { it.isNotBlank() } ?: "正在生成结构化 AI 纪要…"
             }
         }
 
@@ -714,11 +841,12 @@ class MeetingOverlayPanel(
         lastPartialText = st.livePartialText
 
         list.removeAllViews()
+        val p = activePalette
         if (st.segments.isEmpty() && st.livePartialText.isBlank()) {
             list.addView(TextView(appCtx).apply {
                 text = "点击下方「开始监听」，不同发言人的声音将自动分段展示，支持点击发言人标签改名，完成后可一键导出 Markdown (.md)。"
                 textSize = 12.5f
-                setTextColor(0xFF94A3B8.toInt())
+                setTextColor(p.subColor)
                 gravity = Gravity.CENTER
                 setPadding(dp(12, d), dp(48, d), dp(12, d), dp(48, d))
             })
@@ -729,9 +857,9 @@ class MeetingOverlayPanel(
                     orientation = LinearLayout.VERTICAL
                     setPadding(dp(10, d), dp(7, d), dp(10, d), dp(7, d))
                     background = GradientDrawable().apply {
-                        setColor(0xFFF8FAFC.toInt())
+                        setColor(p.bubbleBg)
                         cornerRadius = 10f * d
-                        setStroke(dp(1, d).coerceAtLeast(1), 0xFFE2E8F0.toInt())
+                        setStroke(dp(1, d).coerceAtLeast(1), p.bubbleBorder)
                     }
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -754,14 +882,14 @@ class MeetingOverlayPanel(
                 topRow.addView(TextView(appCtx).apply {
                     text = MeetingMarkdownExporter.formatTimestamp(seg.startOffsetMs)
                     textSize = 10.5f
-                    setTextColor(0xFF94A3B8.toInt())
+                    setTextColor(p.subColor)
                     setPadding(dp(6, d), 0, 0, 0)
                 })
                 segCard.addView(topRow)
                 segCard.addView(TextView(appCtx).apply {
                     text = seg.text
                     textSize = 13f
-                    setTextColor(0xFF0F172A.toInt())
+                    setTextColor(p.titleColor)
                     setPadding(0, dp(4, d), 0, 0)
                 })
                 list.addView(segCard)
@@ -770,7 +898,7 @@ class MeetingOverlayPanel(
                 list.addView(TextView(appCtx).apply {
                     text = "识别中：${st.livePartialText}"
                     textSize = 12f
-                    setTextColor(0xFF64748B.toInt())
+                    setTextColor(p.subColor)
                     setPadding(dp(6, d), dp(2, d), dp(6, d), dp(4, d))
                 })
             }
@@ -787,12 +915,13 @@ class MeetingOverlayPanel(
         d: Float,
     ) {
         val drawer = enginePickerDrawer ?: return
+        val p = activePalette
         drawer.removeAllViews()
         if (options.isEmpty()) {
             drawer.addView(TextView(appCtx).apply {
                 text = "暂无可选语音引擎"
                 textSize = 11.5f
-                setTextColor(0xFF94A3B8.toInt())
+                setTextColor(p.subColor)
                 setPadding(dp(6, d), dp(4, d), dp(6, d), dp(4, d))
             })
             return
@@ -814,11 +943,11 @@ class MeetingOverlayPanel(
                 setPadding(dp(10, d), dp(7, d), dp(10, d), dp(7, d))
                 alpha = if (opt.isAvailable) 1f else 0.65f
                 background = GradientDrawable().apply {
-                    setColor(if (isActive) 0xFFEFF4FF.toInt() else Color.WHITE)
+                    setColor(if (isActive) p.pillBg else p.bubbleBg)
                     cornerRadius = 8f * d
                     setStroke(
                         dp(1, d).coerceAtLeast(1),
-                        if (isActive) 0xFF1B5FE6.toInt() else 0xFFE2E8F0.toInt(),
+                        if (isActive) p.accentColor else p.bubbleBorder,
                     )
                 }
                 layoutParams = LinearLayout.LayoutParams(
@@ -849,14 +978,14 @@ class MeetingOverlayPanel(
                 text = opt.label
                 textSize = 12f
                 setTypeface(typeface, if (isActive) Typeface.BOLD else Typeface.NORMAL)
-                setTextColor(if (isActive) 0xFF1B5FE6.toInt() else 0xFF0F172A.toInt())
+                setTextColor(if (isActive) p.accentColor else p.titleColor)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
             textCol.addView(TextView(appCtx).apply {
                 text = opt.subLabel
                 textSize = 10f
-                setTextColor(0xFF64748B.toInt())
+                setTextColor(p.subColor)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
@@ -869,14 +998,14 @@ class MeetingOverlayPanel(
                 else -> "未配"
             }
             val badgeBg = when {
-                isActive -> 0xFF1B5FE6.toInt()
-                opt.isAvailable -> 0xFFDCFCE7.toInt()
-                else -> 0xFFF1F5F9.toInt()
+                isActive -> p.primaryBtnBg
+                opt.isAvailable -> if (p.isDark) 0xFF153827.toInt() else 0xFFDCFCE7.toInt()
+                else -> p.secondaryBtnBg
             }
             val badgeFg = when {
-                isActive -> Color.WHITE
-                opt.isAvailable -> 0xFF15803D.toInt()
-                else -> 0xFF64748B.toInt()
+                isActive -> p.primaryBtnText
+                opt.isAvailable -> if (p.isDark) 0xFF86EFAC.toInt() else 0xFF15803D.toInt()
+                else -> p.subColor
             }
             row.addView(TextView(appCtx).apply {
                 text = badgeText
@@ -954,16 +1083,46 @@ class MeetingOverlayPanel(
         runCatching { windowManager?.updateViewLayout(view, lp) }
     }
 
-    private fun makeHeaderIconButton(label: String, d: Float, onClick: () -> Unit): TextView =
-        TextView(appCtx).apply {
-            text = label
-            textSize = 16f
-            gravity = Gravity.CENTER
-            setTextColor(0xFF475569.toInt())
-            layoutParams = LinearLayout.LayoutParams(dp(30, d), dp(30, d)).apply { marginStart = dp(4, d) }
-            background = PanelTheme.roundedBg(0xFFE8EEF7.toInt(), 8f, d)
-            setOnClickListener { onClick() }
+    private fun makeHeaderIconButton(
+        label: String,
+        d: Float,
+        p: MeetingCardSkinPalette,
+        onClick: () -> Unit,
+    ): TextView = TextView(appCtx).apply {
+        text = label
+        textSize = 16f
+        gravity = Gravity.CENTER
+        setTextColor(p.secondaryBtnText)
+        layoutParams = LinearLayout.LayoutParams(dp(30, d), dp(30, d)).apply { marginStart = dp(4, d) }
+        background = PanelTheme.roundedBg(p.secondaryBtnBg, 8f, d)
+        setOnClickListener { onClick() }
+    }
+
+    private fun makeCircularAvatar(resId: Int, sizePx: Int, rimColor: Int, d: Float): Bitmap? {
+        val raw = runCatching { BitmapFactory.decodeResource(appCtx.resources, resId) }.getOrNull() ?: return null
+        val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        val cx = sizePx * 0.5f
+        val cy = sizePx * 0.5f
+        val r = sizePx * 0.5f - d
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = activeSkin.floatIcon.bgColor }
+        c.drawCircle(cx, cy, r, bgPaint)
+        val shader = BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        val scale = sizePx.toFloat() / minOf(raw.width, raw.height).coerceAtLeast(1)
+        val m = Matrix()
+        m.setScale(scale, scale)
+        m.postTranslate((sizePx - raw.width * scale) * 0.5f, (sizePx - raw.height * scale) * 0.5f)
+        shader.setLocalMatrix(m)
+        val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { this.shader = shader }
+        c.drawCircle(cx, cy, r - 0.6f * d, imgPaint)
+        val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1.4f * d).coerceAtLeast(1f)
+            color = rimColor
         }
+        c.drawCircle(cx, cy, r, rimPaint)
+        return out
+    }
 
     private fun makeActionChip(
         label: String,
@@ -999,6 +1158,13 @@ class MeetingOverlayPanel(
     private fun dp(v: Int, d: Float): Int = (v * d).toInt()
 
     private class ResizeGripView(context: Context) : View(context) {
+        var gripColor: Int = 0xFF94A3B8.toInt()
+            set(value) {
+                field = value
+                linePaint.color = value
+                invalidate()
+            }
+
         private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND

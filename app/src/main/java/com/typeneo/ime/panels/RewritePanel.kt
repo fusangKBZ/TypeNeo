@@ -650,7 +650,7 @@ class RewritePanelController(
 class RewritePanelView(
     context: Context,
     private val controller: RewritePanelController,
-    private val tokens: ThemeTokens,
+    private var tokens: ThemeTokens,
     private val onOpenByokSettings: (() -> Unit)? = null,
     private val onReadClipboardText: (() -> String?)? = null,
     private val onOpenStyleSettings: (() -> Unit)? = null,
@@ -658,18 +658,21 @@ class RewritePanelView(
 
     private var managingStylesInline: Boolean = false
     private val pillsRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+    private val cardView: LinearLayout
     private val outputText = TextView(context)
     private val actionCtaBtn = Button(context).apply { visibility = View.GONE }
     private val disclaimerText = TextView(context)
     private val privacyPill = Button(context)
     private val staleBar = LinearLayout(context).apply { orientation = VERTICAL; visibility = View.GONE }
     private val staleMsg = TextView(context)
+    private val secondaryBtns = mutableListOf<Button>()
+    private val primaryStaleBtns = mutableListOf<Button>()
     private val replaceBtn = Button(context)
 
     init {
         val d = resources.displayMetrics.density
         orientation = VERTICAL
-        setBackgroundColor(PanelTheme.bg(tokens))
+        background = PanelTheme.panelBackground(tokens)
         val pad = PanelTheme.dp(6, d)
         setPadding(pad, pad, pad, PanelTheme.dp(4, d))
 
@@ -682,9 +685,15 @@ class RewritePanelView(
         }
         addView(pillScroll)
 
-        val card = LinearLayout(context).apply {
+        cardView = LinearLayout(context).apply {
             orientation = VERTICAL
-            background = PanelTheme.roundedBg(PanelTheme.surface(tokens), 12f, d)
+            background = PanelTheme.roundedBg(
+                PanelTheme.surface(tokens),
+                12f,
+                d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.6f,
+            )
             setPadding(PanelTheme.dp(12, d), PanelTheme.dp(10, d), PanelTheme.dp(12, d), PanelTheme.dp(8, d))
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
                 bottomMargin = PanelTheme.dp(6, d)
@@ -702,7 +711,7 @@ class RewritePanelView(
                 addView(actionCtaBtn.apply {
                     PanelTheme.applyFlatStyle(this)
                     textSize = 12f
-                    setTextColor(0xFFFFFFFF.toInt())
+                    setTextColor(PanelTheme.onAccent(tokens))
                     background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 999f, d)
                     setPadding(PanelTheme.dp(12, d), PanelTheme.dp(6, d), PanelTheme.dp(12, d), PanelTheme.dp(6, d))
                     layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(32, d)).apply {
@@ -711,7 +720,7 @@ class RewritePanelView(
                 })
             })
         }
-        card.addView(outScroll)
+        cardView.addView(outScroll)
 
         val cardFooter = LinearLayout(context).apply {
             orientation = HORIZONTAL
@@ -728,7 +737,7 @@ class RewritePanelView(
         privacyPill.apply {
             PanelTheme.applyFlatStyle(this)
             textSize = 11f
-            setTextColor(0xFF059669.toInt())
+            setTextColor(if (tokens.isDark) 0xFF34D399.toInt() else 0xFF059669.toInt())
             background = PanelTheme.roundedBg(0x2410B981, 999f, d)
             setPadding(PanelTheme.dp(8, d), PanelTheme.dp(3, d), PanelTheme.dp(8, d), PanelTheme.dp(3, d))
             setOnClickListener {
@@ -738,8 +747,8 @@ class RewritePanelView(
         }
         cardFooter.addView(disclaimerText)
         cardFooter.addView(privacyPill)
-        card.addView(cardFooter)
-        addView(card)
+        cardView.addView(cardFooter)
+        addView(cardView)
 
         // Explicit stale-anchor confirmation bar (never auto-replaces or auto-appends!)
         staleBar.apply {
@@ -762,15 +771,15 @@ class RewritePanelView(
         staleActions.addView(makeBtn("取消", false, d) {
             controller.dismissStalePrompt()
             render()
-        })
+        }.also { secondaryBtns.add(it) })
         staleActions.addView(makeBtn("复制", false, d) {
             controller.confirmCopyResult()
             render()
-        })
+        }.also { secondaryBtns.add(it) })
         staleActions.addView(makeBtn("插入到当前光标", true, d) {
             controller.confirmInsertAtCurrentCursor()
             render()
-        })
+        }.also { primaryStaleBtns.add(it) })
         staleBar.addView(staleActions)
         addView(staleBar)
 
@@ -781,21 +790,21 @@ class RewritePanelView(
         footer.addView(makeBtn("换一版", false, d) {
             controller.retry()
             render()
-        })
+        }.also { secondaryBtns.add(it) })
         footer.addView(makeBtn("对比", false, d) {
             controller.toggleDiff()
             render()
-        })
+        }.also { secondaryBtns.add(it) })
         footer.addView(makeBtn("追加", false, d) {
             controller.applyAppend()
             render()
-        })
+        }.also { secondaryBtns.add(it) })
         replaceBtn.apply {
             PanelTheme.applyFlatStyle(this)
             text = "替换全文"
             textSize = 12f
             maxLines = 1
-            setTextColor(0xFFFFFFFF.toInt())
+            setTextColor(PanelTheme.onAccent(tokens))
             background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 9f, d)
             layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1.45f)
             setOnClickListener {
@@ -806,6 +815,46 @@ class RewritePanelView(
         footer.addView(replaceBtn)
         addView(footer)
 
+        render()
+    }
+
+    fun updateTokens(newTokens: ThemeTokens) {
+        tokens = newTokens
+        val d = resources.displayMetrics.density
+        background = PanelTheme.panelBackground(tokens)
+        cardView.background = PanelTheme.roundedBg(
+            PanelTheme.surface(tokens),
+            12f,
+            d,
+            strokeColor = PanelTheme.border(tokens),
+            strokeWidthDp = 0.6f,
+        )
+        outputText.setTextColor(PanelTheme.text(tokens))
+        disclaimerText.setTextColor(PanelTheme.sub(tokens))
+        privacyPill.setTextColor(if (tokens.isDark) 0xFF34D399.toInt() else 0xFF059669.toInt())
+        staleMsg.setTextColor(PanelTheme.text(tokens))
+        actionCtaBtn.apply {
+            setTextColor(PanelTheme.onAccent(tokens))
+            background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 999f, d)
+        }
+        replaceBtn.apply {
+            setTextColor(PanelTheme.onAccent(tokens))
+            background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 9f, d)
+        }
+        secondaryBtns.forEach { btn ->
+            btn.setTextColor(PanelTheme.text(tokens))
+            btn.background = PanelTheme.roundedBg(
+                PanelTheme.surface(tokens),
+                9f,
+                d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.75f,
+            )
+        }
+        primaryStaleBtns.forEach { btn ->
+            btn.setTextColor(PanelTheme.onAccent(tokens))
+            btn.background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 9f, d)
+        }
         render()
     }
 
@@ -821,6 +870,8 @@ class RewritePanelView(
                 radiusDp = 999f,
                 density = d,
                 textSizeSp = 11.5f,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.6f,
                 padHDp = 9,
                 padVDp = 2,
             ) {
@@ -836,11 +887,13 @@ class RewritePanelView(
                 pillsRow.addView(PanelTheme.flatButton(
                     context = context,
                     label = (if (enabled) "✓ " else "○ ") + item.label,
-                    textColor = if (enabled) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens),
+                    textColor = if (enabled) PanelTheme.onAccent(tokens) else PanelTheme.sub(tokens),
                     bgColor = if (enabled) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
                     radiusDp = 999f,
                     density = d,
                     textSizeSp = 11.5f,
+                    strokeColor = if (enabled) null else PanelTheme.border(tokens),
+                    strokeWidthDp = 0.6f,
                     padHDp = 9,
                     padVDp = 2,
                 ) {
@@ -861,6 +914,8 @@ class RewritePanelView(
                     radiusDp = 999f,
                     density = d,
                     textSizeSp = 11.5f,
+                    strokeColor = PanelTheme.border(tokens),
+                    strokeWidthDp = 0.6f,
                     padHDp = 10,
                     padVDp = 2,
                 ) {
@@ -883,11 +938,13 @@ class RewritePanelView(
                 pillsRow.addView(PanelTheme.flatButton(
                     context = context,
                     label = st.label,
-                    textColor = if (active) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens),
+                    textColor = if (active) PanelTheme.onAccent(tokens) else PanelTheme.sub(tokens),
                     bgColor = if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
                     radiusDp = 999f,
                     density = d,
                     textSizeSp = 12f,
+                    strokeColor = if (active) null else PanelTheme.border(tokens),
+                    strokeWidthDp = 0.6f,
                     padHDp = 10,
                     padVDp = 2,
                 ) {
@@ -907,6 +964,8 @@ class RewritePanelView(
                 radiusDp = 999f,
                 density = d,
                 textSizeSp = 11.5f,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.6f,
                 padHDp = 9,
                 padVDp = 2,
             ) {
@@ -1000,7 +1059,7 @@ class RewritePanelView(
         PanelTheme.flatButton(
             context = context,
             label = label,
-            textColor = if (primary) 0xFFFFFFFF.toInt() else PanelTheme.text(tokens),
+            textColor = if (primary) PanelTheme.onAccent(tokens) else PanelTheme.text(tokens),
             bgColor = if (primary) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
             radiusDp = 9f,
             density = d,

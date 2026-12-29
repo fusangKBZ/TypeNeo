@@ -101,7 +101,10 @@ impl TngmLm {
                 if rec.key == TNGM1_EMPTY_SENTINEL {
                     return None;
                 }
-                idx = (idx + 1) % tlen;
+                idx += 1;
+                if idx == tlen {
+                    idx = 0;
+                }
             }
             None
         } else {

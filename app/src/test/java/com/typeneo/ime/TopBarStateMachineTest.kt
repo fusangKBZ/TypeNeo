@@ -1273,6 +1273,23 @@ class TopBarStateMachineTest {
         sm.onUndoClear(target = InputTarget.HOST_EDITOR)
         assertEquals(0, setSelectionCalls)
         failCommit = false
+
+        // External modification after clear MUST block stale undo restore cleanly
+        conn.buffer = StringBuilder("外部新输入")
+        conn.selStart = conn.buffer.length
+        conn.selEnd = conn.buffer.length
+        guard.attachHost(102L, null, conn, normalPolicy, Utf16Range(conn.buffer.length, conn.buffer.length))
+        sm.onClearAllEditorText(
+            InputTarget.HOST_EDITOR,
+            clearedText = "旧草稿内容",
+            cursorOffset = 5,
+            postClearBefore = "",
+            postClearAfter = "",
+        )
+        assertTrue(sm.uiState.value.showUndoChip)
+        sm.onUndoClear(target = InputTarget.HOST_EDITOR)
+        assertEquals("外部新输入", conn.buffer.toString())
+        assertFalse(sm.uiState.value.showUndoChip)
     }
 
     @Test
@@ -1494,5 +1511,115 @@ class TopBarStateMachineTest {
             isDark = false,
         )
         assertNull(fpIdle)
+    }
+
+    @Test
+    fun otpClipboardHintShowsAboveNumpad123AndReturnsToHeaderOnDismiss() {
+        val dispatcher = FakeDispatcher(normalPolicy)
+        val sm = TopBarStateMachine(dispatcher, editorGuard = null)
+        sm.openSubPanelHeader(SubPanelId.NUMPAD_123, "123 数字")
+        assertEquals(TopBarMode.SUB_PANEL_HEADER, sm.uiState.value.mode)
+
+        val now = System.currentTimeMillis()
+        val otpHint = com.typeneo.ime.clipboard.ClipboardSemanticHint(
+            kind = com.typeneo.ime.clipboard.ClipboardSemanticKind.OTP,
+            chipLabel = "验证码 839201 · 填入",
+            primaryValue = "839201",
+            originalText = "839201",
+            actions = listOf(
+                com.typeneo.ime.clipboard.ClipboardHintAction(
+                    kind = com.typeneo.ime.clipboard.ClipboardHintActionKind.PASTE_VALUE,
+                    label = "验证码 839201 · 填入",
+                    requiresAi = false,
+                ),
+            ),
+            createdAtMs = now,
+            expiresAtMs = now + 90_000L,
+        )
+        sm.showClipboardHint(otpHint)
+        assertEquals(TopBarMode.CLIPBOARD_HINT, sm.uiState.value.mode)
+        assertEquals("839201", sm.uiState.value.clipboardHint?.primaryValue)
+
+        sm.dismissClipboardHint()
+        assertEquals(TopBarMode.SUB_PANEL_HEADER, sm.uiState.value.mode)
+        assertNull(sm.uiState.value.clipboardHint)
+    }
+
+    @Test
+    fun plainTextAndPhoneHintsShowAboveNumpad123() {
+        val dispatcher = FakeDispatcher(normalPolicy)
+        val sm = TopBarStateMachine(dispatcher, editorGuard = null)
+        sm.openSubPanelHeader(SubPanelId.NUMPAD_123, "123 数字")
+        val now = System.currentTimeMillis()
+        val phoneHint = com.typeneo.ime.clipboard.ClipboardSemanticAnalyzer.analyze("13800138000", nowMs = now)!!
+        sm.showClipboardHint(phoneHint)
+        assertEquals(TopBarMode.CLIPBOARD_HINT, sm.uiState.value.mode)
+        assertEquals("13800138000", sm.uiState.value.clipboardHint?.primaryValue)
+
+        val plainHint = com.typeneo.ime.clipboard.ClipboardSemanticAnalyzer.analyze("SF1234567890", nowMs = now)!!
+        sm.showClipboardHint(plainHint)
+        assertEquals(TopBarMode.CLIPBOARD_HINT, sm.uiState.value.mode)
+    }
+
+    @Test
+    fun oddTailLookaheadSpaceCommitConsumesAllThreeKeysCleanly() {
+        val dispatcher = FakeDispatcher(normalPolicy)
+        val sm = TopBarStateMachine(dispatcher, editorGuard = null)
+        val session = object : EngineSessionBridge {
+            override fun pushKey(key: KeyInput, contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun popKey(contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun redecode(contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun lockSyllable(slot: Int, code: String, contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun pinChar(slot: Int, ch: String, contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun clearTempFilter(contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun unlockSlot(slot: Int, contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun unlockAll(contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun enumerateValidSyllables(slot: Int): List<SyllableOption> = emptyList()
+            override fun clearComposingWithSnapshot(): Long = 0L
+            override fun restoreSnapshot(snapshotId: Long, contextBefore: String?, prevWord: String?): CandidateBatch = error("unused")
+            override fun prepareCommit(inputRev: Long, batchId: Long, candidateId: Long): CommitPlan = CommitPlan(
+                commitId = 99UL,
+                target = RustInputTarget.HOST_EDITOR,
+                sessionId = 1UL,
+                inputRev = inputRev.toULong(),
+                batchId = batchId.toULong(),
+                candidateId = candidateId.toULong(),
+                text = "双拼",
+                consumedKeys = RustKeyRange(0u, 3u),
+                wordSegments = emptyList(),
+            )
+            override fun finishCommit(commitId: Long, result: RustWriteResult, writtenRange: RustUtf16Range?, rangeConfidence: RustRangeConfidence, monotonicTsMs: Long) = Unit
+            override fun reconcileCommitRange(commitId: Long, verifiedRange: RustUtf16Range?, upgradePriorOptimistic: Boolean, monotonicTsMs: Long) = Unit
+            override fun reconcileCommitRangesUpTo(upToCommitId: Long, verifiedRange: RustUtf16Range?, monotonicTsMs: Long) = Unit
+            override fun onBackspaceProgress(deletedRange: RustUtf16Range, isContiguousSuffixFromTail: Boolean, monotonicTsMs: Long) = BackspaceOutcome(0u, 0u, false)
+            override fun onExternalEditOrInsert(affectedRange: RustUtf16Range, monotonicTsMs: Long) = Unit
+            override fun flushMaturedLearning(monotonicTsMs: Long) = Unit
+            override fun abortPendingRollbacks() = Unit
+            override fun cancelRerank() = Unit
+            override fun setRerankCallback(callback: RerankCallback?) = Unit
+            override fun updateConfig(config: SessionConfig) = Unit
+            override fun endSession(monotonicTsMs: Long) = Unit
+        }
+        sm.attachSession(InputTarget.HOST_EDITOR, 1L, session, normalPolicy)
+        val batch = CandidateBatch(
+            target = RustInputTarget.HOST_EDITOR,
+            sessionId = 1UL,
+            inputRev = 3UL,
+            batchId = 3UL,
+            isReranked = false,
+            defaultCandidateId = 10UL,
+            items = listOf(
+                cand(10L, "双拼", 2, full = true).copy(consumedKeys = RustKeyRange(0u, 3u)),
+                cand(1L, "双", 1, full = true).copy(consumedKeys = RustKeyRange(0u, 2u)),
+            ),
+            activeDisplayPath = listOf("shuang"),
+            hasOddTailKey = true,
+            oddTailDisplay = "OP",
+        )
+        sm.onFirstPassBatchArrived(batch, target = InputTarget.HOST_EDITOR)
+        assertTrue(sm.submitIntent(PendingIntentKind.SPACE_COMMIT, target = InputTarget.HOST_EDITOR))
+        assertEquals(listOf("双拼"), dispatcher.committedTexts)
+        assertEquals(ComposingPhase.IDLE, sm.uiState.value.composingPhase)
+        assertEquals(TopBarMode.IDLE, sm.uiState.value.mode)
     }
 }

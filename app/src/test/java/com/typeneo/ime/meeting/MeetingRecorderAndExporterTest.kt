@@ -565,4 +565,236 @@ class MeetingRecorderAndExporterTest {
             controller.destroy()
         }
     }
+
+    @Test
+    fun quietSpeechRescueBufferRescuesSoftLiftUtteranceAndIgnoresFlatNoise() {
+        val rescue = QuietSpeechRescueBuffer(sampleRateHz = 16_000, minDurationMs = 1_500L, maxDurationMs = 2_500L)
+        // 1.8s of flat low noise floor (amp = 2) -> must NOT rescue
+        val flatNoise = ByteArray(16_000 * 2 * 9 / 5)
+        for (i in 0 until flatNoise.size / 2) {
+            val s = (if (i % 2 == 0) 2 else -2).toShort()
+            flatNoise[i * 2] = (s.toInt() and 0xFF).toByte()
+            flatNoise[i * 2 + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
+        }
+        rescue.append(flatNoise)
+        assertNull("Flat noise floor must not trigger quiet-speech rescue", rescue.maybeRescue())
+
+        // Append 0.5s with a 0.35s soft utterance (+32 dB over floor = amp 80 vs floor 2)
+        val softBurst = ByteArray(16_000 * 2 / 2)
+        for (i in 0 until softBurst.size / 2) {
+            val amp = if (i in 1_000 until 6_600) 80 else 2
+            val s = (if (i % 2 == 0) amp else -amp).toShort()
+            softBurst[i * 2] = (s.toInt() and 0xFF).toByte()
+            softBurst[i * 2 + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
+        }
+        rescue.append(softBurst)
+        val rescued = rescue.maybeRescue()
+        assertTrue("Quiet speech >= 27 dB lift must be rescued", rescued != null && rescued.isNotEmpty())
+        assertEquals("Buffer must reset after rescue to avoid duplicate flushes", 0, rescue.sizeBytes)
+        assertNull(rescue.maybeRescue())
+
+        // Streaming 100ms-frame test: must NOT slice a 0.6s soft utterance at 0.1s!
+        fun makeFrame(amp: Int, samples: Int = 1_600): ByteArray {
+            val out = ByteArray(samples * 2)
+            for (i in 0 until samples) {
+                val s = (if (i % 2 == 0) amp else -amp).toShort()
+                out[i * 2] = (s.toInt() and 0xFF).toByte()
+                out[i * 2 + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
+            }
+            return out
+        }
+        rescue.reset()
+        repeat(14) {
+            rescue.append(makeFrame(2))
+            assertNull(rescue.maybeRescue())
+        }
+        repeat(6) {
+            rescue.append(makeFrame(80))
+            assertNull("Must wait until soft utterance pauses or hits maxBytes", rescue.maybeRescue())
+        }
+        rescue.append(makeFrame(2))
+        val intact = rescue.maybeRescue()
+        assertTrue("Full soft utterance must be rescued intact on trailing quiet", intact != null && intact.size == 21 * 3_200)
+
+        // Digital zero + ±1 LSB quantization blip must NOT trigger rescue
+        rescue.reset()
+        repeat(14) {
+            rescue.append(makeFrame(0))
+            assertNull(rescue.maybeRescue())
+        }
+        repeat(4) {
+            rescue.append(makeFrame(1))
+            assertNull(rescue.maybeRescue())
+        }
+        rescue.append(makeFrame(0))
+        assertNull("Inaudible ±1 LSB blip over digital zeros must not rescue", rescue.maybeRescue())
+    }
+
+    @Test
+    fun knownVoicesStorePersistsAndSeedsCrossSessionAutoRecognition() {
+        val dir = Files.createTempDirectory("typeneo-known-voices").toFile()
+        try {
+            val store = KnownVoicesStore(dir)
+            val aliceEmb = floatArrayOf(1f, 0f, 0f, 0f)
+            val bobEmb = floatArrayOf(0f, 1f, 0f, 0f)
+            assertTrue(store.save("Alice", aliceEmb) > 0)
+            assertTrue(store.save("Bob", bobEmb) > 0)
+
+            // Re-open store from disk (cross-session persistence)
+            val reloaded = KnownVoicesStore(dir).loadAllWithPrints()
+            assertEquals(2, reloaded.size)
+            assertEquals(setOf("Alice", "Bob"), reloaded.map { it.name }.toSet())
+
+            var nextEmb: FloatArray? = floatArrayOf(0.99f, 0.01f, 0f, 0f)
+            val provider = object : SpeakerEmbeddingProvider {
+                override val isAvailable: Boolean = true
+                override fun extractEmbedding(pcm16Bytes: ByteArray, sampleRateHz: Int): FloatArray? = nextEmb
+                override fun release() = Unit
+            }
+            val clusterer = MeetingSpeakerClusterer(sampleRateHz = 16_000, embeddingProvider = provider)
+            clusterer.seedKnownVoices(reloaded.map { it.name to it.embedding })
+
+            val samplePcm = synthSinePcm16(freqHz = 210.0, durationMs = 500)
+            assertEquals("Alice", clusterer.assignSpeaker(samplePcm))
+            nextEmb = floatArrayOf(0.02f, 0.99f, 0f, 0f)
+            assertEquals("Bob", clusterer.assignSpeaker(samplePcm))
+
+            KnownVoicesStore(dir).clearAll()
+            assertTrue(KnownVoicesStore(dir).loadAllWithPrints().isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stableTextSoftPauseTrackerAndMicSessionArbiterWorkEndToEnd() {
+        // StableText two-reading alphanumeric prefix consensus
+        val stable = StableText()
+        assertEquals("", stable.update("你好，世界"))
+        assertEquals("你好世界", stable.update("你好世界！"))
+        assertEquals("你好世界", stable.update("你好，世界明天见"))
+        assertEquals("你好世界明天见", stable.update("你好世界明天见。"))
+        assertEquals("最终文本", stable.final("最终文本"))
+        assertEquals("", stable.currentStable)
+
+        // SoftPauseTracker picks longest quiet midpoint >= 256ms
+        val tracker = SoftPauseTracker(sampleRateHz = 16_000)
+        tracker.onFrame(isQuiet = false, frameStartByte = 0, frameLenBytes = 6400, frameMs = 200)
+        tracker.onFrame(isQuiet = true, frameStartByte = 6400, frameLenBytes = 9600, frameMs = 300) // mid = 11200
+        tracker.onFrame(isQuiet = false, frameStartByte = 16000, frameLenBytes = 6400, frameMs = 200)
+        tracker.onFrame(isQuiet = true, frameStartByte = 22400, frameLenBytes = 12800, frameMs = 400) // mid = 28800 (longer)
+        assertEquals(28800, tracker.bestSplitByte(totalBytes = 40000, minLeftBytes = 10000))
+        tracker.reset()
+        assertEquals(-1, tracker.bestSplitByte(totalBytes = 40000, minLeftBytes = 10000))
+
+        // MicSessionArbiter pauses active meeting on dictation start and resumes on end
+        var meetingListening = true
+        var pauses = 0
+        var resumes = 0
+        val arbiter = com.typeneo.ime.voice.MicSessionArbiter(
+            isMeetingActivelyListening = { meetingListening },
+            pauseMeetingForDictation = {
+                pauses++
+                meetingListening = false
+            },
+            resumeMeetingAfterDictation = {
+                resumes++
+                meetingListening = true
+            },
+        )
+        assertTrue(arbiter.onDictationStart())
+        assertTrue(arbiter.isHeldForDictation())
+        assertEquals(1, pauses)
+        assertTrue(arbiter.onDictationEnd())
+        assertFalse(arbiter.isHeldForDictation())
+        assertEquals(1, resumes)
+        assertTrue(meetingListening)
+    }
+
+    @Test
+    fun meetingRecorderScreenOffAutoPausePolicyRespectsAllowFlag() {
+        var allowScreenOff = false
+        val gateway = ByokGateway(vault = InMemoryCredentialVault())
+        val controller = MeetingRecorderController(
+            context = android.content.ContextWrapper(null),
+            byokGateway = gateway,
+            asrTransport = com.typeneo.ai.AndroidAsrSessionTransport(gateway = gateway),
+            aiTextClient = com.typeneo.ai.AiTextClient(gateway),
+            allowMeetingWhileScreenOffProvider = { allowScreenOff },
+        )
+        try {
+            // Confirm controller initializes cleanly with screen-off callback and exposes pause/resume safely
+            assertFalse(controller.state.value.isRecording)
+            allowScreenOff = true
+            controller.refreshAvailableEngines()
+            assertFalse(controller.state.value.isPaused)
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun meetingStreamingCaptionBridgeStreamsStabilizesAndResetsOnCommit() {
+        val readings = listOf("今天", "今天我们", "今天我们", "今天我们开会讨论")
+        var idx = 0
+        var closedCount = 0
+        var finishCount = 0
+        val provider = object : com.typeneo.worker.StreamingAsrProvider {
+            override val isAvailable: Boolean = true
+            override fun createSession(): com.typeneo.worker.StreamingAsrSession =
+                object : com.typeneo.worker.StreamingAsrSession {
+                    override fun acceptPcm16Le(pcmBytes: ByteArray, offset: Int, length: Int): String {
+                        val out = readings.getOrElse(idx++) { readings.last() }
+                        return out
+                    }
+
+                    override fun finish(): String {
+                        finishCount++
+                        return "今天我们开会讨论"
+                    }
+
+                    override fun reset() = Unit
+
+                    override fun close() {
+                        closedCount++
+                    }
+                }
+
+            override fun release() = Unit
+        }
+
+        val emitted = mutableListOf<String>()
+        val stable = StableText()
+        val bridge = MeetingRecorderController.Companion.MeetingStreamingCaptionBridge(
+            provider = provider,
+            stableText = stable,
+            onPreviewUpdate = { emitted.add(it) },
+        )
+
+        assertTrue(bridge.onUtteranceStart())
+        assertTrue(bridge.hasActiveSession)
+        val frame = ByteArray(3200)
+        assertEquals("今天", bridge.onFrame(frame))
+        assertNull(bridge.onFrame(frame)) // reading 2: "今天我们" held pending confirmation
+        assertEquals("今天我们", bridge.onFrame(frame)) // reading 3: repeated "今天我们" MUST confirm immediately!
+        assertNull(bridge.onFrame(frame)) // reading 4: "今天我们开会讨论" held pending confirmation
+        assertEquals(listOf("今天", "今天我们"), emitted)
+
+        val finalPreview = bridge.finishAndClose()
+        assertEquals("今天我们开会讨论", finalPreview)
+        assertEquals(1, finishCount)
+        assertEquals(1, closedCount)
+        assertFalse(bridge.hasActiveSession)
+
+        // Plan B tuned rolling preview constants & 12s snapshot cap
+        assertEquals(600L, MeetingRecorderController.PARTIAL_INTERVAL_OFFLINE_MS)
+        assertEquals(600L, MeetingRecorderController.PARTIAL_INTERVAL_CLOUD_MS)
+        assertEquals(450L, MeetingRecorderController.PARTIAL_MIN_SPEECH_MS)
+        assertEquals(15_000L, MeetingRecorderController.OFFLINE_PARTIAL_MAX_SPEECH_MS)
+        assertEquals(12 * 16_000 * 2, MeetingRecorderController.OFFLINE_PARTIAL_SNAPSHOT_MAX_BYTES)
+        val longPcm = ByteArray(15 * 16_000 * 2) { (it and 0x7F).toByte() }
+        val capped = MeetingRecorderController.capPartialPreviewPcm(longPcm)
+        assertEquals(12 * 16_000 * 2, capped.size)
+        assertEquals(longPcm.last(), capped.last())
+    }
 }
