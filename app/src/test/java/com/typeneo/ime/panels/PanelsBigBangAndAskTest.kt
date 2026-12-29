@@ -383,7 +383,8 @@ class PanelsBigBangAndAskTest {
     fun symbolsAndEmojiCatalogsAreExpandedAndAskAiAutoAnswersChangedHostText() {
         val totalSymbols = SymbolsPanelController.CATEGORIES.values.sumOf { it.size }
         assertTrue("Symbols catalog should hold >= 250 items, got $totalSymbols", totalSymbols >= 250)
-        assertEquals(9, SymbolsPanelController.CATEGORIES.size)
+        assertEquals(10, SymbolsPanelController.CATEGORIES.size)
+        assertEquals("最近", SymbolsPanelController.CATEGORIES.keys.first())
 
         val totalEmojis = EmojiPanelController.CATEGORIES.values.sumOf { it.size }
         assertTrue("Emoji catalog should hold >= 280 items, got $totalEmojis", totalEmojis >= 280)
@@ -1488,5 +1489,82 @@ class PanelsBigBangAndAskTest {
             allowClipHistoryWrite = allowClipHistoryWrite,
             hostSupportsComposing = true,
         )
+    }
+
+    @Test
+    fun symbolsPanelRecentCategoryPlacedAboveCommonAndSortedByFrequencyThenRecency() {
+        val store = com.typeneo.settings.RecentSymbolStore()
+        val dispatcher = FakeDispatcher(policy = defaultPolicy())
+        val host = FakeSubPanelHost()
+
+        // Empty store defaults to "常用"
+        val ctrlEmpty = SymbolsPanelController(dispatcher.activeTarget, dispatcher, host, store)
+        assertEquals("最近", ctrlEmpty.categoryNames()[0])
+        assertEquals("常用", ctrlEmpty.categoryNames()[1])
+        assertEquals("常用", ctrlEmpty.activeCategory)
+
+        // Record uses with explicit timestamps for deterministic tie-breaking
+        store.recordUse("€", nowMs = 100L)
+        store.recordUse("→", nowMs = 200L)
+        store.recordUse("★", nowMs = 300L)
+        store.recordUse("€", nowMs = 400L) // count 2, ts 400
+        store.recordUse("★", nowMs = 500L) // count 2, ts 500 (beats € on recency)
+        store.recordUse("→", nowMs = 600L)
+        store.recordUse("→", nowMs = 700L) // count 3 (beats all on count)
+
+        val ctrlWithHistory = SymbolsPanelController(dispatcher.activeTarget, dispatcher, host, store)
+        assertEquals("最近", ctrlWithHistory.activeCategory)
+        assertEquals(listOf("→", "★", "€"), ctrlWithHistory.symbolsInActiveCategory())
+
+        // Pressing a symbol via controller increments its count immediately
+        ctrlWithHistory.pressSymbol("€")
+        ctrlWithHistory.pressSymbol("€")
+        val updated = ctrlWithHistory.symbolsInActiveCategory()
+        assertEquals("€", updated.first())
+    }
+
+    @Test
+    fun recentSymbolStorePersistsAcrossReloadAndPrunesLeastUsedOrOldest() {
+        val backing = mutableMapOf<String, String>()
+        val fakePrefs = object : android.content.SharedPreferences {
+            override fun getAll(): MutableMap<String, *> = backing.toMutableMap()
+            override fun getString(key: String?, defValue: String?): String? = backing[key] ?: defValue
+            override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+            override fun getInt(key: String?, defValue: Int): Int = defValue
+            override fun getLong(key: String?, defValue: Long): Long = defValue
+            override fun getFloat(key: String?, defValue: Float): Float = defValue
+            override fun getBoolean(key: String?, defValue: Boolean): Boolean = defValue
+            override fun contains(key: String?): Boolean = backing.containsKey(key)
+            override fun edit(): android.content.SharedPreferences.Editor = object : android.content.SharedPreferences.Editor {
+                private val pending = mutableMapOf<String, String?>()
+                override fun putString(key: String?, value: String?) = apply { if (key != null) pending[key] = value }
+                override fun putStringSet(key: String?, values: MutableSet<String>?) = this
+                override fun putInt(key: String?, value: Int) = this
+                override fun putLong(key: String?, value: Long) = this
+                override fun putFloat(key: String?, value: Float) = this
+                override fun putBoolean(key: String?, value: Boolean) = this
+                override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
+                override fun clear() = apply { backing.clear() }
+                override fun commit(): Boolean { apply(); return true }
+                override fun apply() {
+                    for ((k, v) in pending) {
+                        if (v == null) backing.remove(k) else backing[k] = v
+                    }
+                }
+            }
+            override fun registerOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) {}
+            override fun unregisterOnSharedPreferenceChangeListener(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        }
+
+        val store1 = com.typeneo.settings.RecentSymbolStore(prefs = fakePrefs, maxCount = 3)
+        store1.recordUse("α", nowMs = 10L)
+        store1.recordUse("β", nowMs = 20L)
+        store1.recordUse("γ", nowMs = 30L)
+        store1.recordUse("δ", nowMs = 40L) // evicts oldest tied count=1 ("α")
+        assertEquals(listOf("δ", "γ", "β"), store1.orderedSymbols())
+
+        // Reload from SharedPreferences JSON
+        val store2 = com.typeneo.settings.RecentSymbolStore(prefs = fakePrefs, maxCount = 3)
+        assertEquals(listOf("δ", "γ", "β"), store2.orderedSymbols())
     }
 }

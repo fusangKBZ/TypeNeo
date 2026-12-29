@@ -450,10 +450,17 @@ class AsrRouter(
             return
         }
 
-        val route = gateway.resolveEffectiveRoute(AiScene.VOICE_POST_PROCESS)
+        var route = gateway.resolveEffectiveRoute(AiScene.VOICE_POST_PROCESS)
         if (!route.isAvailable) {
-            onTimeoutOrFail(voiceTxnId, route.reason)
-            return
+            val strictBlock = route.selected == RouteBinding.OfflineOnly ||
+                route.reason.startsWith("ENDPOINT_REAUTH_REQUIRED")
+            val askRoute = if (strictBlock) null else gateway.resolveEffectiveRoute(AiScene.THINK_REWRITE_ASK)
+            if (askRoute != null && askRoute.isAvailable) {
+                route = askRoute
+            } else {
+                onTimeoutOrFail(voiceTxnId, route.reason)
+                return
+            }
         }
 
         val aiTxnId = postAiTxnSeq.incrementAndGet()
@@ -464,9 +471,11 @@ class AsrRouter(
         val systemPrompt = when (action) {
             VoicePostAction.DIRECT_RAW -> ""
             VoicePostAction.POLISH ->
-                "请对语音转写文本做轻度顺句和标点修正，保持原意，保留所有脱敏占位符不变，仅输出结果。"
-            VoicePostAction.TRANSLATE_LEFT, VoicePostAction.TRANSLATE_RIGHT ->
-                "请将以下文本准确翻译为 ${targetLangCode ?: "EN"}，保留所有脱敏占位符不变，仅输出译文。"
+                "你是中文语音润色助手。请去除口语赘词（如嗯、啊、那个、就是）、修正错别字与语病、规范标点，使表达自然通顺并保持原意；保留所有脱敏占位符不变；只输出润色后的正文，不要解释。"
+            VoicePostAction.TRANSLATE_LEFT, VoicePostAction.TRANSLATE_RIGHT -> {
+                val langName = resolveReadableLanguageName(targetLangCode)
+                "你是专业翻译助手。请将用户输入准确、自然地翻译为${langName}，保留所有脱敏占位符不变；只输出译文，不要任何解释或前缀。"
+            }
             VoicePostAction.ASK_AI ->
                 "请简洁回答以下语音提问，保留所有脱敏占位符不变。"
         }
@@ -495,8 +504,12 @@ class AsrRouter(
                 if (entry.completed.compareAndSet(false, true)) {
                     entry.timeoutFuture?.cancel(false)
                     postProcesses.remove(voiceTxnId, entry)
-                    val restored = sanitizer.restore(fullSanitized, sanitized.redactions)
-                    onSuccess(voiceTxnId, restored, route.actualLabel)
+                    if (fullSanitized.isBlank()) {
+                        onTimeoutOrFail(voiceTxnId, "POST_PROCESS_EMPTY_OUTPUT")
+                    } else {
+                        val restored = sanitizer.restore(fullSanitized, sanitized.redactions)
+                        onSuccess(voiceTxnId, restored, route.actualLabel)
+                    }
                 }
             },
             onError = { _, errorKind, msg ->
@@ -507,6 +520,17 @@ class AsrRouter(
                 }
             },
         )
+    }
+
+    private fun resolveReadableLanguageName(code: String?): String = when (code?.trim()?.uppercase()) {
+        "EN" -> "英文"
+        "JA", "JP", "日" -> "日语"
+        "KO", "KR", "韩" -> "韩语"
+        "FR", "法" -> "法语"
+        "DE", "德" -> "德语"
+        "ES", "西" -> "西班牙语"
+        "ZH", "CN", "中" -> "中文"
+        else -> code?.trim()?.takeIf { it.isNotEmpty() } ?: "英文"
     }
 
     override fun cancelVoicePostProcess(voiceTxnId: Long) {

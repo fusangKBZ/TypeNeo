@@ -54,6 +54,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
@@ -85,6 +86,9 @@ object SettingsDependencies {
     var workerReclaimAction: () -> Unit = {}
 
     @Volatile
+    var speakerPackRemovedAction: () -> Unit = {}
+
+    @Volatile
     var modelPackRegistry: ModelPackRegistry? = null
 
     @Volatile
@@ -99,28 +103,45 @@ object SettingsDependencies {
     @Volatile
     var aiGatewayRoutingStore: AiGatewayRoutingStore = AiGatewayRoutingStore()
 
+    @Volatile
+    var neuralRerankStatusReader: () -> String = { "" }
+
+    @Volatile
+    var neuralRerankLoadedReader: () -> Boolean = { false }
+
+    @Volatile
+    var neuralRerankStatusFlowProvider: () -> StateFlow<String>? = { null }
+
     fun install(
         prefStore: PrefStorePort,
         byokGateway: ByokGatewayPort,
         dictRepository: PersonalDictRepository,
         backupCoordinator: BackupCoordinatorPort,
         workerReclaimAction: () -> Unit = {},
+        speakerPackRemovedAction: () -> Unit = {},
         modelPackRegistry: ModelPackRegistry? = null,
         modelDownloader: ModelDownloader? = null,
         rewriteStyleStore: RewriteStyleStorePort = InMemoryRewriteStyleStore(),
         extraPrefsStore: ExtraImePrefsStore = ExtraImePrefsStore(),
         aiGatewayRoutingStore: AiGatewayRoutingStore = AiGatewayRoutingStore(),
+        neuralRerankStatusReader: () -> String = { "" },
+        neuralRerankLoadedReader: () -> Boolean = { false },
+        neuralRerankStatusFlowProvider: () -> StateFlow<String>? = { null },
     ) {
         this.prefStore = prefStore
         this.byokGateway = byokGateway
         this.dictRepository = dictRepository
         this.backupCoordinator = backupCoordinator
         this.workerReclaimAction = workerReclaimAction
+        this.speakerPackRemovedAction = speakerPackRemovedAction
         this.modelPackRegistry = modelPackRegistry
         this.modelDownloader = modelDownloader
         this.rewriteStyleStore = rewriteStyleStore
         this.extraPrefsStore = extraPrefsStore
         this.aiGatewayRoutingStore = aiGatewayRoutingStore
+        this.neuralRerankStatusReader = neuralRerankStatusReader
+        this.neuralRerankLoadedReader = neuralRerankLoadedReader
+        this.neuralRerankStatusFlowProvider = neuralRerankStatusFlowProvider
         this.isExplicitlyInstalled = true
     }
 
@@ -232,10 +253,14 @@ class SettingsActivity : AppCompatActivity() {
                     "asr" -> OfflineModelCatalog.senseVoiceAsrSpec(
                         SettingsDependencies.extraPrefsStore.offlineAsrMirrorBaseUrl.value,
                     )
+                    "speaker" -> OfflineModelCatalog.speakerEmbeddingSpec(
+                        SettingsDependencies.extraPrefsStore.offlineAsrMirrorBaseUrl.value,
+                    )
                     "slm" -> null
                     else -> null
                 }
             },
+            onSpeakerPackRemoved = SettingsDependencies.speakerPackRemovedAction,
         )
         activityScope.launch {
             overviewController.state.collect { st ->
@@ -246,6 +271,19 @@ class SettingsActivity : AppCompatActivity() {
                         views.progressBar.progress = pack.progressPercent
                         views.statusText.text = "下载中 ${pack.progressPercent}%"
                         views.actionButton?.text = "${pack.progressPercent}%"
+                    }
+                }
+            }
+        }
+        SettingsDependencies.neuralRerankStatusFlowProvider()?.let { statusFlow ->
+            activityScope.launch {
+                var lastStatus = SettingsDependencies.neuralRerankStatusReader()
+                statusFlow.collect { status ->
+                    if (status != lastStatus) {
+                        lastStatus = status
+                        if (currentRoute == SettingsViewRoute.OVERVIEW && !isFinishing && !isDestroyed) {
+                            renderCurrentRoute(preserveScroll = true)
+                        }
                     }
                 }
             }
@@ -758,6 +796,18 @@ class SettingsActivity : AppCompatActivity() {
             ZeroClipComponents.createRow(
                 this,
                 theme,
+                title = "轻声 / 远场拾音增强",
+                subtitle = "普通模式已内置 6× 轻声增益；开启后提升至 9× 增益与超低门槛拾音，适合轻声耳语或远场会议",
+                trailing = ZeroClipComponents.createSwitch(this, extraStore.whisperPickupOn.value, theme = theme) { enabled ->
+                    extraStore.setWhisperPickupOn(enabled)
+                },
+            ),
+        )
+        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
+        uiCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
                 title = "悬浮会议实录按钮",
                 subtitle = "浅色极简悬浮图标，点击随时开启多人语音转写与导出 Markdown",
                 trailing = ZeroClipComponents.createSwitch(this, prefs.floatCapsuleOn, theme = theme) { desired ->
@@ -881,17 +931,53 @@ class SettingsActivity : AppCompatActivity() {
             ),
         )
         coreCard.addView(ZeroClipComponents.createDivider(this, theme))
+        val rerankStatus = SettingsDependencies.neuralRerankStatusReader().trim()
+        val rerankSubtitle = if (rerankStatus.isNotEmpty()) {
+            "异步重排 Top-8 候选 · 当前：$rerankStatus"
+        } else {
+            "在不阻塞首轮候选的情况下后台优化排序"
+        }
         coreCard.addView(
             ZeroClipComponents.createRow(
                 this,
                 theme,
                 title = "端侧异步神经精排",
-                subtitle = "在不阻塞首轮候选的情况下后台优化排序",
+                subtitle = rerankSubtitle,
                 trailing = ZeroClipComponents.createSwitch(this, prefs.neuralRerankOn, theme = theme) {
                     overviewController.setNeuralRerankOn(it)
-                    renderCurrentRoute()
+                    renderCurrentRoute(preserveScroll = true)
                 },
             ),
+        )
+        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
+        val activeRerankProfile = extraStore.rerankModelProfile.value
+        coreCard.addView(
+            ZeroClipComponents.createVerticalBlock(this).apply {
+                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "精排模型档位"))
+                addView(
+                    ZeroClipComponents.createBodyText(
+                        this@SettingsActivity,
+                        theme,
+                        activeRerankProfile.subtitle,
+                    ),
+                )
+                addView(
+                    ZeroClipComponents.createSegmentedControl(
+                        this@SettingsActivity,
+                        theme,
+                        listOf(
+                            RerankModelProfile.FULL_6X384.id to "精准版 6×384",
+                            RerankModelProfile.FAST_4X384.id to "轻量版 4×384",
+                        ),
+                        activeRerankProfile.id,
+                    ) { key ->
+                        val next = RerankModelProfile.fromStored(key)
+                        extraStore.setRerankModelProfile(next)
+                        showToast("已切换精排档位：${next.label}")
+                        renderCurrentRoute(preserveScroll = true)
+                    },
+                )
+            },
         )
         coreCard.addView(ZeroClipComponents.createDivider(this, theme))
         coreCard.addView(
@@ -1180,6 +1266,18 @@ class SettingsActivity : AppCompatActivity() {
         )
         if (showDiagnosticsExpanded) {
             diagCard.addView(ZeroClipComponents.createDivider(this, theme))
+            val rerankLoaded = SettingsDependencies.neuralRerankLoadedReader()
+            val rerankStatus = SettingsDependencies.neuralRerankStatusReader().trim()
+            val rerankStatValue = when {
+                rerankLoaded -> "精排已加载"
+                prefs.neuralRerankOn -> "精排未就绪"
+                else -> "首轮独立"
+            }
+            val rerankStatTone = when {
+                rerankLoaded -> BadgeTone.OK
+                prefs.neuralRerankOn -> BadgeTone.WARN
+                else -> BadgeTone.MUTED
+            }
             diagCard.addView(
                 ZeroClipComponents.createStatGrid(
                     this,
@@ -1187,7 +1285,7 @@ class SettingsActivity : AppCompatActivity() {
                     listOf(
                         StatItem(ref.corpusGoal, "语料目标", BadgeTone.BLUE),
                         StatItem("无门槛", "模型体积策略", BadgeTone.OK),
-                        StatItem(if (prefs.neuralRerankOn) "异步精排" else "首轮独立", "排序模式", BadgeTone.WARN),
+                        StatItem(rerankStatValue, "排序模式", rerankStatTone),
                     ),
                 ),
             )
@@ -1201,6 +1299,16 @@ class SettingsActivity : AppCompatActivity() {
                             "目标延迟：帧 P99 ≤ ${ref.frameP99TargetMs}ms · 首轮 P95 ≤ ${ref.firstPassP95TargetMs}ms / P99 ≤ ${ref.firstPassP99TargetMs}ms · 精排 P95 ≤ ${ref.rerankP95TargetMs}ms / P99 ≤ ${ref.rerankP99TargetMs}ms",
                         ),
                     )
+                    if (rerankStatus.isNotEmpty()) {
+                        addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 4))
+                        addView(
+                            ZeroClipComponents.createBodyText(
+                                this@SettingsActivity,
+                                theme,
+                                "神经精排状态：$rerankStatus",
+                            ),
+                        )
+                    }
                     addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 6))
                     val mem = st.memorySummary
                     val memLine = String.format(

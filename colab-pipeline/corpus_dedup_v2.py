@@ -48,11 +48,24 @@ DOMAIN_WEIGHTS = {
     "news": 0.10,
 }
 
+DOMAIN_WEIGHTS_WITH_GOV = {
+    "wiki": 0.25,
+    "colloquial": 0.30,
+    "tech_web": 0.20,
+    "news": 0.15,
+    "gov_admin": 0.10,
+}
+
+GOV_ADMIN_HINT_RE = re.compile(
+    r"(政策|政府|治理|规范|实施|方案|机制|部门|会议|通知|审批|执法|监管|评估|报告|"
+    r"责任|整改|台账|督查|依法|政务|基层|服务|协同|保障|制度|改革|条例|办法|意见)"
+)
+
 # Verified ungated streaming HuggingFace datasets & exact column names
 DOMAIN_SOURCES = {
     "wiki": [
-        ("wikimedia/wikipedia", "20231101.zh", "text"),
         ("pleisto/wikipedia-cn-20230720-filtered", None, "completion"),
+        ("wikimedia/wikipedia", "20231101.zh", "text"),
     ],
     "colloquial": [
         ("BelleGroup/train_0.5M_CN", None, "output"),
@@ -66,6 +79,10 @@ DOMAIN_SOURCES = {
         ("shibing624/alpaca-zh", None, "instruction"),
     ],
     "news": [
+        ("opencsg/chinese-fineweb-edu-v2", None, "text"),
+        ("pleisto/wikipedia-cn-20230720-filtered", None, "completion"),
+    ],
+    "gov_admin": [
         ("opencsg/chinese-fineweb-edu-v2", None, "text"),
         ("pleisto/wikipedia-cn-20230720-filtered", None, "completion"),
     ],
@@ -182,18 +199,21 @@ def collect_mixed_corpus(
     *,
     min_len: int = 4,
     max_len: int = 48,
+    include_gov_admin: bool = False,
 ) -> tuple[list[str], dict[str, object]]:
     from datasets import load_dataset
 
     t0 = time.time()
     eval_paths = [eval_dataset_path] if isinstance(eval_dataset_path, (str, Path)) else list(eval_dataset_path)
     forb_sha, forb_8g, forb_sub_by_len, forb_sigs = build_forbidden_index(eval_paths)
+    active_weights = DOMAIN_WEIGHTS_WITH_GOV if include_gov_admin else DOMAIN_WEIGHTS
     seen_global: set[str] = set()
     sentences: list[str] = []
     stats: dict[str, object] = {
         "total_target": total_samples,
         "eval_datasets_excluded": [str(p) for p in eval_paths],
-        "domain_weights": DOMAIN_WEIGHTS,
+        "domain_weights": active_weights,
+        "include_gov_admin": bool(include_gov_admin),
         "domain_collected": {},
         "domain_sources_used": {},
         "filtered_leaked": 0,
@@ -204,7 +224,7 @@ def collect_mixed_corpus(
         "forbidden_sha_count": len(forb_sha),
     }
 
-    for domain, weight in DOMAIN_WEIGHTS.items():
+    for domain, weight in active_weights.items():
         target_n = int(round(total_samples * weight))
         collected = 0
         used_sources: list[str] = []
@@ -226,6 +246,8 @@ def collect_mixed_corpus(
                     for m in CLAUSE_RE.finditer(raw_text):
                         s = m.group(0)
                         if not (min_len <= len(s) <= max_len):
+                            continue
+                        if domain == "gov_admin" and not GOV_ADMIN_HINT_RE.search(s):
                             continue
                         if _has_pii(s):
                             stats["filtered_pii"] += 1
@@ -260,10 +282,18 @@ def main() -> int:
     parser.add_argument("--eval-dataset", type=Path, required=True)
     parser.add_argument(
         "--eval-dataset-extra",
+        "--extra-eval-json",
+        dest="eval_dataset_extra",
         type=Path,
         action="append",
         default=[],
         help="Additional eval JSON datasets to exclude (repeatable, e.g. eval_v3_sentence.json)",
+    )
+    parser.add_argument(
+        "--include-gov-admin",
+        action="store_true",
+        default=False,
+        help="Include gov_admin domain slice (10%) using DOMAIN_WEIGHTS_WITH_GOV",
     )
     parser.add_argument("--out-txt", type=Path, required=True)
     parser.add_argument("--out-stats", type=Path, required=True)
@@ -277,7 +307,11 @@ def main() -> int:
     args = parser.parse_args()
 
     all_eval_paths = [args.eval_dataset, *args.eval_dataset_extra]
-    sents, stats = collect_mixed_corpus(args.total_samples, all_eval_paths)
+    sents, stats = collect_mixed_corpus(
+        args.total_samples,
+        all_eval_paths,
+        include_gov_admin=args.include_gov_admin,
+    )
     args.out_txt.parent.mkdir(parents=True, exist_ok=True)
     args.out_stats.parent.mkdir(parents=True, exist_ok=True)
     with args.out_txt.open("w", encoding="utf-8") as f:

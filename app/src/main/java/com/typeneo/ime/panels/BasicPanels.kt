@@ -136,8 +136,10 @@ class SymbolsPanelController(
     val originatingTarget: InputTarget,
     private val dispatcher: InputActionDispatcher,
     private val subPanelHost: SubPanelHost,
+    private val recentSymbolStore: com.typeneo.settings.RecentSymbolStore = com.typeneo.settings.RecentSymbolStore(),
 ) {
-    var activeCategory: String = CATEGORIES.keys.first()
+    var activeCategory: String =
+        if (recentSymbolStore.orderedSymbols().isNotEmpty()) "最近" else "常用"
         private set
 
     var continuousLock: Boolean = false
@@ -145,7 +147,8 @@ class SymbolsPanelController(
 
     fun categoryNames(): List<String> = CATEGORIES.keys.toList()
 
-    fun symbolsInActiveCategory(): List<String> = CATEGORIES[activeCategory].orEmpty()
+    fun symbolsInActiveCategory(): List<String> =
+        if (activeCategory == "最近") recentSymbolStore.orderedSymbols() else CATEGORIES[activeCategory].orEmpty()
 
     fun selectCategory(category: String) {
         if (CATEGORIES.containsKey(category)) {
@@ -159,6 +162,7 @@ class SymbolsPanelController(
     }
 
     fun pressSymbol(symbol: String): WriteOutcome {
+        recentSymbolStore.recordUse(symbol)
         dispatcher.onExternalOrManualEdit(originatingTarget, "symbol_commit")
         val outcome = dispatcher.commitText(originatingTarget, symbol, 1)
         if (!continuousLock) {
@@ -169,6 +173,7 @@ class SymbolsPanelController(
 
     companion object {
         val CATEGORIES: LinkedHashMap<String, List<String>> = linkedMapOf(
+            "最近" to emptyList(),
             "常用" to listOf(
                 "，", "。", "？", "！", "、", "：", "；", "“", "”", "‘", "’", "（",
                 "）", "《", "》", "【", "】", "「", "」", "—", "…", "～", "·", "@",
@@ -955,6 +960,23 @@ class SymbolsPanelView(
 
         grid.removeAllViews()
         val symbols = controller.symbolsInActiveCategory()
+        if (symbols.isEmpty()) {
+            val emptyView = TextView(context).apply {
+                text = "暂无最近使用的符号"
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(PanelTheme.sub(tokens))
+                setPadding(PanelTheme.dp(12, d), PanelTheme.dp(36, d), PanelTheme.dp(12, d), PanelTheme.dp(36, d))
+            }
+            val lp = GridLayout.LayoutParams(
+                GridLayout.spec(0),
+                GridLayout.spec(0, 6, 1f),
+            ).apply {
+                width = 0
+            }
+            grid.addView(emptyView, lp)
+            return
+        }
         symbols.forEachIndexed { idx, sym ->
             val cell = PanelTheme.flatButton(
                 context = context,
@@ -966,7 +988,12 @@ class SymbolsPanelView(
                 textSizeSp = if (sym.length >= 2) 12.5f else 16f,
                 strokeColor = PanelTheme.border(tokens),
                 strokeWidthDp = 0.6f,
-            ) { controller.pressSymbol(sym) }
+            ) {
+                controller.pressSymbol(sym)
+                if (controller.continuousLock && controller.activeCategory == "最近") {
+                    render()
+                }
+            }
             val lp = GridLayout.LayoutParams(
                 GridLayout.spec(idx / 6),
                 GridLayout.spec(idx % 6, 1f),

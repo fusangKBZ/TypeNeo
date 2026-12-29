@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import com.typeneo.ai.AiTextClient
 import com.typeneo.ai.AidlAiWorkerServiceAdapter
@@ -53,6 +54,10 @@ import com.typeneo.worker.ModelPackRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -107,6 +112,7 @@ class AiWorkerBinderClient(
         Thread(r, "typeneo-worker-reclaim").apply { isDaemon = true }
     }
     private val bindingRequested = AtomicBoolean(false)
+    private val bindLock = Object()
 
     @Volatile
     private var rawService: IAiWorkerService? = null
@@ -117,16 +123,42 @@ class AiWorkerBinderClient(
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val proxy = IAiWorkerService.Stub.asInterface(service)
-            rawService = proxy
-            servicePort = proxy?.let { AidlAiWorkerServiceAdapter(it) }
+            synchronized(bindLock) {
+                rawService = proxy
+                servicePort = proxy?.let { AidlAiWorkerServiceAdapter(it) }
+                bindLock.notifyAll()
+            }
             Log.i("TypeNeo", "Connected to :ai_worker service")
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            rawService = null
-            servicePort = null
-            bindingRequested.set(false)
+            synchronized(bindLock) {
+                rawService = null
+                servicePort = null
+                bindingRequested.set(false)
+                bindLock.notifyAll()
+            }
             Log.w("TypeNeo", ":ai_worker service disconnected")
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            synchronized(bindLock) {
+                rawService = null
+                servicePort = null
+                bindingRequested.set(false)
+                bindLock.notifyAll()
+            }
+            Log.w("TypeNeo", ":ai_worker service binding died")
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            synchronized(bindLock) {
+                rawService = null
+                servicePort = null
+                bindingRequested.set(false)
+                bindLock.notifyAll()
+            }
+            Log.w("TypeNeo", ":ai_worker service returned null binding")
         }
     }
 
@@ -137,20 +169,71 @@ class AiWorkerBinderClient(
                 val intent = Intent(appContext, AiWorkerService::class.java)
                 val bound = appContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
                 if (!bound) {
-                    bindingRequested.set(false)
+                    synchronized(bindLock) {
+                        bindingRequested.set(false)
+                        bindLock.notifyAll()
+                    }
                 }
             }.onFailure {
-                bindingRequested.set(false)
+                synchronized(bindLock) {
+                    bindingRequested.set(false)
+                    bindLock.notifyAll()
+                }
             }
         }
         return servicePort
     }
 
+    fun waitForServicePort(timeoutMs: Long = 1_500L): AiWorkerServicePort? {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return getServicePortOrBind()
+        }
+        servicePort?.let { return it }
+
+        val shouldBind = synchronized(bindLock) {
+            servicePort?.let { return it }
+            bindingRequested.compareAndSet(false, true)
+        }
+        if (shouldBind) {
+            val bound = runCatching {
+                val intent = Intent(appContext, AiWorkerService::class.java)
+                appContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+            }.getOrDefault(false)
+            if (!bound) {
+                synchronized(bindLock) {
+                    bindingRequested.set(false)
+                    bindLock.notifyAll()
+                }
+                return null
+            }
+        }
+
+        val deadlineNanos = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
+        synchronized(bindLock) {
+            while (servicePort == null && bindingRequested.get()) {
+                val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) break
+                try {
+                    bindLock.wait(remainingMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            return servicePort
+        }
+    }
+
     fun reclaim() {
-        val current = rawService
-        rawService = null
-        servicePort = null
-        val wasBound = bindingRequested.getAndSet(false)
+        val current: IAiWorkerService?
+        val wasBound: Boolean
+        synchronized(bindLock) {
+            current = rawService
+            rawService = null
+            servicePort = null
+            wasBound = bindingRequested.getAndSet(false)
+            bindLock.notifyAll()
+        }
         reclaimExecutor.execute {
             runCatching { current?.shutdownNow() }
             if (wasBound) {
@@ -179,6 +262,21 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     @Volatile
     var neuralRerankLoaded: Boolean = false
         private set
+
+    @Volatile
+    private var loadedRerankProfile: com.typeneo.settings.RerankModelProfile? = null
+
+    @Volatile
+    var neuralRerankStatusText: String = "未开启"
+        private set
+
+    private val _neuralRerankStatusFlow = MutableStateFlow("未开启")
+    val neuralRerankStatusFlow: StateFlow<String> = _neuralRerankStatusFlow.asStateFlow()
+
+    private fun updateNeuralRerankStatus(status: String) {
+        neuralRerankStatusText = status
+        _neuralRerankStatusFlow.value = status
+    }
 
     val storageDir: File = File(appCtx.filesDir, "storage").apply { mkdirs() }
     val dataDir: File = File(appCtx.filesDir, "typeneo_data").apply { mkdirs() }
@@ -247,6 +345,7 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
                 ?.takeIf { it.providerId == providerId }
                 ?.modelId
         },
+        whisperModeProvider = { extraPrefsStore.whisperPickupOn.value },
     )
     val asrRouter: AsrRouter = AsrRouter(
         gateway = byokGateway,
@@ -325,15 +424,33 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         )
     }
 
+    @Volatile
+    private var lastSensitiveSuppress: Boolean = false
+
+    @Volatile
+    private var meetingPanelExpanded: Boolean = false
+
+    val speakerEmbeddingBackend: com.typeneo.ime.meeting.SherpaSpeakerEmbeddingBackend by lazy {
+        com.typeneo.ime.meeting.SherpaSpeakerEmbeddingBackend(modelPackRegistry)
+    }
+
     val meetingRecorderController: com.typeneo.ime.meeting.MeetingRecorderController by lazy {
         com.typeneo.ime.meeting.MeetingRecorderController(
             context = appCtx,
             byokGateway = byokGateway,
             asrTransport = asrTransport,
             aiTextClient = aiTextClient,
+            prefStore = prefStore,
+            modelPackRegistry = modelPackRegistry,
+            aiGatewayRoutingStore = aiGatewayRoutingStore,
+            offlineWorkerProvider = { aiWorkerClient.waitForServicePort(1_500L) },
+            prewarmOfflineWorker = { aiWorkerClient.getServicePortOrBind() },
             onRecordingStateChanged = { active ->
                 meetingFloatController.setRecordingState(active)
             },
+            speakerEmbeddingProvider = speakerEmbeddingBackend,
+            whisperModeProvider = { extraPrefsStore.whisperPickupOn.value },
+            onToggleWhisperMode = { enabled -> extraPrefsStore.setWhisperPickupOn(enabled) },
         )
     }
 
@@ -341,7 +458,18 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         com.typeneo.ime.meeting.MeetingOverlayPanel(
             context = appCtx,
             controller = meetingRecorderController,
-            onMinimize = { syncMeetingFloatCapsule(suppressForSensitiveInput = false) },
+            onMinimize = {
+                meetingPanelExpanded = false
+                syncMeetingFloatCapsule(suppressForSensitiveInput = lastSensitiveSuppress)
+            },
+            onExpandChanged = { expanded ->
+                meetingPanelExpanded = expanded
+                if (expanded) {
+                    meetingFloatController.sync(suppressForSensitiveInput = true)
+                } else {
+                    syncMeetingFloatCapsule(suppressForSensitiveInput = lastSensitiveSuppress)
+                }
+            },
         )
     }
 
@@ -355,18 +483,24 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     }
 
     fun syncMeetingFloatCapsule(suppressForSensitiveInput: Boolean = false) {
-        meetingFloatController.sync(suppressForSensitiveInput = suppressForSensitiveInput)
+        lastSensitiveSuppress = suppressForSensitiveInput
+        meetingFloatController.sync(
+            suppressForSensitiveInput = suppressForSensitiveInput || meetingPanelExpanded,
+        )
     }
 
     init {
+        com.typeneo.ai.AndroidAacAudioCompressor.tempDirProvider = { appCtx.cacheDir }
         runCatching { backupCoordinator.reconcileOnStartup() }
             .onFailure { t -> Log.w("TypeNeo", "Startup restore reconciliation failed", t) }
         graphScope.launch {
-            prefStore.prefs
-                .map { it.neuralRerankOn }
+            combine(
+                prefStore.prefs.map { it.neuralRerankOn }.distinctUntilChanged(),
+                extraPrefsStore.rerankModelProfile,
+            ) { enabled, profile -> enabled to profile }
                 .distinctUntilChanged()
-                .collect { enabled ->
-                    syncNeuralRerankModel(enabled)
+                .collect { (enabled, profile) ->
+                    syncNeuralRerankModel(enabled, profile)
                 }
         }
     }
@@ -374,85 +508,179 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     /**
      * Schedules P3.5 neural rerank model loading/unloading on a dedicated background thread.
      */
-    fun syncNeuralRerankModel(enabled: Boolean): Future<Boolean> {
+    fun syncNeuralRerankModel(
+        enabled: Boolean,
+        profile: com.typeneo.settings.RerankModelProfile = extraPrefsStore.rerankModelProfile.value,
+    ): Future<Boolean> {
         return rerankModelExecutor.submit<Boolean> {
-            syncNeuralRerankModelBlocking(enabled)
+            syncNeuralRerankModelBlocking(enabled, profile)
         }
     }
 
     /**
-     * Synchronously extracts (if bundled in APK assets) and loads or unloads the P3.5 rerank model.
+     * Synchronously extracts (if bundled in APK assets) and loads or unloads the selected P3.5 rerank profile.
      * Safe to call from tests or background threads; never throws on missing model packs.
      */
-    fun syncNeuralRerankModelBlocking(enabled: Boolean): Boolean = synchronized(rerankLoadLock) {
-        val core = rustCore ?: return@synchronized false
+    fun syncNeuralRerankModelBlocking(
+        enabled: Boolean,
+        profile: com.typeneo.settings.RerankModelProfile = extraPrefsStore.rerankModelProfile.value,
+    ): Boolean = synchronized(rerankLoadLock) {
+        val core = rustCore
+        if (core == null) {
+            neuralRerankLoaded = false
+            loadedRerankProfile = null
+            updateNeuralRerankStatus(if (enabled) "核心引擎不可用（回落 L1）" else "未开启（纯 L1）")
+            return@synchronized false
+        }
         if (!enabled) {
             if (neuralRerankLoaded) {
                 runCatching { core.unloadRerankModel() }
                 neuralRerankLoaded = false
+                loadedRerankProfile = null
                 Log.i("TypeNeo", "Unloaded neural rerank model")
             }
+            updateNeuralRerankStatus("未开启（纯 L1）")
             return@synchronized false
         }
-        if (neuralRerankLoaded) {
+        if (neuralRerankLoaded && loadedRerankProfile == profile) {
             return@synchronized true
         }
+        if (neuralRerankLoaded && loadedRerankProfile != profile) {
+            runCatching { core.unloadRerankModel() }
+            neuralRerankLoaded = false
+            loadedRerankProfile = null
+        }
 
+        updateNeuralRerankStatus("正在加载（${profile.shortLabel}）…")
         return@synchronized runCatching {
-            val manifestFile = ensureBundledRerankExtracted()
-                ?: File(modelsDir, "rerank_v4_2m/rerank_manifest.json").takeIf { it.isFile }
-                ?: File(modelsDir, "rerank_v3_b2/rerank_manifest.json").takeIf { it.isFile }
-                ?: File(modelsDir, "rerank_v2_fusion/rerank_manifest.json").takeIf { it.isFile }
-            if (manifestFile == null) {
-                neuralRerankLoaded = false
-                Log.w("TypeNeo", "Neural rerank pack not found; staying on pure L1 first-pass")
-                return@runCatching false
-            }
+            val (manifestFile, resolvedProfile) = ensureBundledRerankExtracted(profile)
+                ?: run {
+                    val fallback = File(modelsDir, "rerank_v5_ctx24/rerank_manifest.json").takeIf { it.isFile }
+                        ?: File(modelsDir, "rerank_v5_4x384_ctx24/rerank_manifest.json").takeIf { it.isFile }
+                        ?: File(modelsDir, "rerank_v2_fusion/rerank_manifest.json").takeIf { it.isFile }
+                    if (fallback != null) fallback to profile else null
+                }
+                ?: run {
+                    neuralRerankLoaded = false
+                    loadedRerankProfile = null
+                    updateNeuralRerankStatus("未找到模型包（回落 L1）")
+                    Log.w("TypeNeo", "Neural rerank pack not found; staying on pure L1 first-pass")
+                    return@runCatching false
+                }
             val t0 = System.nanoTime()
             core.loadRerankModel(manifestFile.absolutePath)
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
             neuralRerankLoaded = true
-            val tag = when (manifestFile.parentFile?.name) {
-                "rerank_v4_2m" -> "v4_2m"
-                "rerank_v3_b2" -> "v3_b2"
-                else -> "legacy"
+            val statusDetail = when (manifestFile.parentFile?.name) {
+                "rerank_v5_ctx24" -> com.typeneo.settings.RerankModelProfile.FULL_6X384.shortLabel
+                "rerank_v5_4x384_ctx24" -> com.typeneo.settings.RerankModelProfile.FAST_4X384.shortLabel
+                "rerank_v2_fusion" -> "P3.5 上下文 PMI · FP16"
+                else -> resolvedProfile.shortLabel
             }
+            loadedRerankProfile = when (manifestFile.parentFile?.name) {
+                "rerank_v5_ctx24" -> com.typeneo.settings.RerankModelProfile.FULL_6X384
+                "rerank_v5_4x384_ctx24" -> com.typeneo.settings.RerankModelProfile.FAST_4X384
+                else -> profile
+            }
+            updateNeuralRerankStatus("已加载（$statusDetail）")
             Log.i(
                 "TypeNeo",
-                "Loaded neural rerank model ($tag) from ${manifestFile.absolutePath} in ${"%.2f".format(elapsedMs)}ms",
+                "Loaded neural rerank model ($statusDetail) from ${manifestFile.absolutePath} in ${"%.2f".format(elapsedMs)}ms",
             )
             true
         }.onFailure { t ->
             neuralRerankLoaded = false
+            loadedRerankProfile = null
+            updateNeuralRerankStatus("加载失败（回落 L1：${t.message?.take(40) ?: t::class.java.simpleName}）")
             Log.w("TypeNeo", "Failed to load neural rerank model; falling back to L1", t)
         }.getOrDefault(false)
     }
 
-    private fun ensureBundledRerankExtracted(): File? {
-        val bundledFiles = listOf(
-            "rerank_v4_2m/rerank_int8.onnx",
-            "rerank_v4_2m/char_vocab.json",
-            "rerank_v4_2m/rerank_manifest.json",
-        )
-        val manifestBytes = runCatching {
-            appCtx.assets.open("models/rerank_v4_2m/rerank_manifest.json").use { it.readBytes() }
-        }.getOrNull() ?: return null
+    private fun ensureBundledRerankExtracted(
+        profile: com.typeneo.settings.RerankModelProfile,
+    ): Pair<File, com.typeneo.settings.RerankModelProfile>? {
+        val candidates = when (profile) {
+            com.typeneo.settings.RerankModelProfile.FULL_6X384 -> listOf(
+                com.typeneo.settings.RerankModelProfile.FULL_6X384 to "rerank_v5_ctx24",
+                com.typeneo.settings.RerankModelProfile.FAST_4X384 to "rerank_v5_4x384_ctx24",
+            )
+            com.typeneo.settings.RerankModelProfile.FAST_4X384 -> listOf(
+                com.typeneo.settings.RerankModelProfile.FAST_4X384 to "rerank_v5_4x384_ctx24",
+                com.typeneo.settings.RerankModelProfile.FULL_6X384 to "rerank_v5_ctx24",
+            )
+        }
+        val selected = candidates.firstNotNullOfOrNull { (prof, dirName) ->
+            val manifestBytes = runCatching {
+                appCtx.assets.open("models/$dirName/rerank_manifest.json").use { it.readBytes() }
+            }.getOrNull()
+            if (manifestBytes != null) Triple(prof, dirName, manifestBytes) else null
+        }
 
-        val stampFile = File(modelsDir, ".v4_2m_manifest_stamp")
-        val stamp = manifestBytes.contentHashCode().toString() + ":" + manifestBytes.size
+        if (selected != null) {
+            val (resolvedProfile, dirName, manifestBytes) = selected
+            val bundledFiles = listOf(
+                "$dirName/rerank_fp16.onnx",
+                "$dirName/char_vocab.json",
+                "$dirName/rerank_manifest.json",
+                "$dirName/fusion_head_unified_pmi_mlp.onnx",
+                "$dirName/fusion_head_unified_pmi_linear.json",
+            )
+            val stampFile = File(modelsDir, ".v5_${resolvedProfile.id}_stamp")
+            val stamp = manifestBytes.contentHashCode().toString() + ":" + manifestBytes.size
+            val upToDate = stampFile.isFile &&
+                runCatching { stampFile.readText(Charsets.UTF_8) }.getOrNull() == stamp &&
+                bundledFiles.all { rel ->
+                    val f = File(modelsDir, rel)
+                    f.isFile && f.length() > 0L
+                }
+            if (!upToDate) {
+                extractBundledFiles(bundledFiles)
+                stampFile.writeText(stamp, Charsets.UTF_8)
+            }
+            // Remove stale legacy model directories so device storage doesn't keep dead caches.
+            runCatching { File(modelsDir, "rerank_v2_500k").deleteRecursively() }
+            runCatching { File(modelsDir, "rerank_v2_fusion").deleteRecursively() }
+            runCatching { File(modelsDir, "rerank_v4_2m").deleteRecursively() }
+            runCatching { File(modelsDir, "rerank_v3_b2").deleteRecursively() }
+            runCatching { File(modelsDir, ".p35_v2_fusion_manifest_stamp").delete() }
+            runCatching { File(modelsDir, ".v4_2m_manifest_stamp").delete() }
+            runCatching { File(modelsDir, ".v3_b2_manifest_stamp").delete() }
+            return File(modelsDir, "$dirName/rerank_manifest.json") to resolvedProfile
+        }
+
+        // Legacy fallback when only v2 assets are present in APK
+        val legacyManifestBytes = runCatching {
+            appCtx.assets.open("models/rerank_v2_fusion/rerank_manifest.json").use { it.readBytes() }
+        }.getOrNull() ?: return null
+        val legacyFiles = listOf(
+            "rerank_v2_500k/rerank_fp16.onnx",
+            "rerank_v2_500k/char_vocab.json",
+            "rerank_v2_fusion/rerank_manifest.json",
+            "rerank_v2_fusion/fusion_head_unified_pmi_mlp.onnx",
+            "rerank_v2_fusion/fusion_head_unified_pmi_linear.json",
+        )
+        val stampFile = File(modelsDir, ".p35_v2_fusion_manifest_stamp")
+        val stamp = legacyManifestBytes.contentHashCode().toString() + ":" + legacyManifestBytes.size
         val upToDate = stampFile.isFile &&
             runCatching { stampFile.readText(Charsets.UTF_8) }.getOrNull() == stamp &&
-            bundledFiles.all { rel ->
+            legacyFiles.all { rel ->
                 val f = File(modelsDir, rel)
                 f.isFile && f.length() > 0L
             }
-
         if (!upToDate) {
-            val buf = ByteArray(64 * 1024)
-            for (rel in bundledFiles) {
-                val outFile = File(modelsDir, rel)
-                outFile.parentFile?.mkdirs()
-                val tmpFile = File(outFile.parentFile, "${outFile.name}.tmp")
+            extractBundledFiles(legacyFiles)
+            stampFile.writeText(stamp, Charsets.UTF_8)
+        }
+        return File(modelsDir, "rerank_v2_fusion/rerank_manifest.json") to profile
+    }
+
+    private fun extractBundledFiles(bundledFiles: List<String>) {
+        val buf = ByteArray(64 * 1024)
+        for (rel in bundledFiles) {
+            val outFile = File(modelsDir, rel)
+            outFile.parentFile?.mkdirs()
+            val tmpFile = File(outFile.parentFile, "${outFile.name}.tmp")
+            try {
                 appCtx.assets.open("models/$rel").use { input ->
                     tmpFile.outputStream().use { output ->
                         while (true) {
@@ -465,16 +693,11 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
                 }
                 if (outFile.exists()) outFile.delete()
                 check(tmpFile.renameTo(outFile)) { "Failed to rename $tmpFile -> $outFile" }
+            } catch (t: Throwable) {
+                runCatching { tmpFile.delete() }
+                throw t
             }
-            stampFile.writeText(stamp, Charsets.UTF_8)
-            // Remove stale v3/v2 extracted directories so device storage stays lean.
-            runCatching { File(modelsDir, "rerank_v3_b2").deleteRecursively() }
-            runCatching { File(modelsDir, "rerank_v2_500k").deleteRecursively() }
-            runCatching { File(modelsDir, "rerank_v2_fusion").deleteRecursively() }
-            runCatching { File(modelsDir, ".v3_b2_manifest_stamp").delete() }
-            runCatching { File(modelsDir, ".p35_manifest_stamp").delete() }
         }
-        return File(modelsDir, "rerank_v4_2m/rerank_manifest.json")
     }
 
     /**
@@ -484,7 +707,12 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         val clamped = level.coerceIn(0, 255)
         runCatching { rustCore?.onMemoryPressure(clamped.toUByte()) }
         if (clamped >= 2) {
+            val wasLoaded = neuralRerankLoaded
             neuralRerankLoaded = false
+            loadedRerankProfile = null
+            if (wasLoaded) {
+                updateNeuralRerankStatus("内存回收已卸载（回落 L1）")
+            }
             reclaimWorker()
         }
         Log.i("TypeNeo", "Memory pressure level=$clamped applied (rerankLoaded=$neuralRerankLoaded)")
@@ -496,7 +724,7 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
      */
     fun ensureNeuralRerankLoadedIfEnabled() {
         if (prefStore.prefs.value.neuralRerankOn && !neuralRerankLoaded) {
-            syncNeuralRerankModel(true)
+            syncNeuralRerankModel(true, extraPrefsStore.rerankModelProfile.value)
         }
     }
 
@@ -546,12 +774,21 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
                 byokGateway = graph.byokGateway,
                 dictRepository = graph.dictRepository,
                 backupCoordinator = graph.backupCoordinator,
-                workerReclaimAction = { graph.reclaimWorker() },
+                workerReclaimAction = {
+                    graph.speakerEmbeddingBackend.release()
+                    graph.reclaimWorker()
+                },
+                speakerPackRemovedAction = {
+                    graph.speakerEmbeddingBackend.release()
+                },
                 modelPackRegistry = graph.modelPackRegistry,
                 modelDownloader = graph.modelDownloader,
                 rewriteStyleStore = graph.rewriteStyleStore,
                 extraPrefsStore = graph.extraPrefsStore,
                 aiGatewayRoutingStore = graph.aiGatewayRoutingStore,
+                neuralRerankStatusReader = { graph.neuralRerankStatusText },
+                neuralRerankLoadedReader = { graph.neuralRerankLoaded },
+                neuralRerankStatusFlowProvider = { graph.neuralRerankStatusFlow },
             )
         }
 

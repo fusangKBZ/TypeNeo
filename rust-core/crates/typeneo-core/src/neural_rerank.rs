@@ -22,6 +22,7 @@ pub const DEFAULT_LATENCY_GUARD_MS: f64 = 50.0;
 pub const MAX_RERANK_CACHE_ENTRIES: usize = 256;
 pub const DEFAULT_RERANK_INPUT_DIM: usize = 5;
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 64;
+pub const DEFAULT_MAX_PREV_CTX_CHARS: usize = 8;
 pub const P35_FEATURE_COUNT: usize = 15;
 
 /// Head artifact specification inside `p35_unified_fusion`.
@@ -91,6 +92,8 @@ pub struct RerankModelManifest {
     pub tokenizer: Option<RerankTokenizerSpec>,
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: Option<usize>,
+    #[serde(default = "default_max_prev_ctx_chars")]
+    pub max_prev_ctx_chars: usize,
     #[serde(default = "default_gamma")]
     pub gamma_neural: f64,
     #[serde(default = "default_pool_size")]
@@ -114,6 +117,9 @@ fn default_input_dim() -> usize {
 }
 fn default_max_context_tokens() -> Option<usize> {
     Some(DEFAULT_MAX_CONTEXT_TOKENS)
+}
+fn default_max_prev_ctx_chars() -> usize {
+    DEFAULT_MAX_PREV_CTX_CHARS
 }
 fn default_gamma() -> f64 {
     1.0
@@ -186,6 +192,8 @@ struct CharVocabFile {
     eos_id: i64,
     #[serde(default = "default_vocab_max_context_tokens")]
     max_context_tokens: usize,
+    #[serde(default = "default_max_prev_ctx_chars")]
+    max_prev_ctx_chars: usize,
     #[serde(default)]
     vocab_size: Option<usize>,
     tokens: Vec<String>,
@@ -203,10 +211,19 @@ pub struct CharVocab {
     pub bos_id: i64,
     pub eos_id: i64,
     pub max_context_tokens: usize,
+    pub max_prev_ctx_chars: usize,
 }
 
 impl CharVocab {
     pub fn from_json_str(raw: &str, max_context_override: Option<usize>) -> Result<Self, ImeCoreError> {
+        Self::from_json_str_with_ctx(raw, max_context_override, None)
+    }
+
+    pub fn from_json_str_with_ctx(
+        raw: &str,
+        max_context_override: Option<usize>,
+        max_prev_ctx_override: Option<usize>,
+    ) -> Result<Self, ImeCoreError> {
         let parsed: CharVocabFile =
             serde_json::from_str(raw).map_err(|_| ImeCoreError::ShardLoadFailed)?;
         let vocab_size = parsed.tokens.len();
@@ -228,6 +245,9 @@ impl CharVocab {
         if max_context_tokens < 2 {
             return Err(ImeCoreError::ShardLoadFailed);
         }
+        let max_prev_ctx_chars = max_prev_ctx_override
+            .unwrap_or(parsed.max_prev_ctx_chars)
+            .clamp(1, 32);
         let mut token_to_id = HashMap::with_capacity(vocab_size);
         for (idx, tok) in parsed.tokens.iter().enumerate().skip(4) {
             let mut chars = tok.chars();
@@ -243,6 +263,7 @@ impl CharVocab {
             bos_id: parsed.bos_id,
             eos_id: parsed.eos_id,
             max_context_tokens,
+            max_prev_ctx_chars,
         })
     }
 
@@ -251,9 +272,18 @@ impl CharVocab {
         expected_sha256: Option<&str>,
         max_context_override: Option<usize>,
     ) -> Result<Self, ImeCoreError> {
+        Self::from_file_with_ctx(path, expected_sha256, max_context_override, None)
+    }
+
+    pub fn from_file_with_ctx(
+        path: &Path,
+        expected_sha256: Option<&str>,
+        max_context_override: Option<usize>,
+        max_prev_ctx_override: Option<usize>,
+    ) -> Result<Self, ImeCoreError> {
         let bytes = read_verified_file(path, expected_sha256)?;
         let raw = std::str::from_utf8(&bytes).map_err(|_| ImeCoreError::ShardLoadFailed)?;
-        Self::from_json_str(raw, max_context_override)
+        Self::from_json_str_with_ctx(raw, max_context_override, max_prev_ctx_override)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -263,7 +293,11 @@ impl CharVocab {
     /// Encodes `(text, prev_word)` identically to `03_rerank_train.py::CharVocab.encode_candidate`.
     pub fn encode_candidate(&self, text: &str, prev_word: Option<&str>) -> (Vec<i64>, Vec<i64>) {
         let max_body = self.max_context_tokens.saturating_sub(2).max(1);
-        let ctx_limit = 8.min(max_body / 3);
+        let ctx_limit = if self.max_prev_ctx_chars > 8 {
+            self.max_prev_ctx_chars.min(max_body / 2)
+        } else {
+            self.max_prev_ctx_chars.min(max_body / 3)
+        };
         let mut combined: Vec<char> = Vec::new();
         if let Some(ctx) = prev_word {
             if !ctx.is_empty() && ctx_limit > 0 {
@@ -301,7 +335,12 @@ impl CharVocab {
         let (ctx_chars, cand_chars): (Vec<char>, &[char]) = if all_cand.len() >= max_body {
             (Vec::new(), &all_cand[all_cand.len() - max_body..])
         } else if let Some(ctx) = prev_word.filter(|s| !s.is_empty()) {
-            let max_ctx = 8.min(max_body / 3).min(max_body - all_cand.len());
+            let ctx_cap = if self.max_prev_ctx_chars > 8 {
+                self.max_prev_ctx_chars.min(max_body / 2)
+            } else {
+                self.max_prev_ctx_chars.min(max_body / 3)
+            };
+            let max_ctx = ctx_cap.min(max_body - all_cand.len());
             if max_ctx > 0 {
                 let all_ctx: Vec<char> = ctx.chars().collect();
                 let start = all_ctx.len().saturating_sub(max_ctx);
@@ -1380,6 +1419,7 @@ pub struct RerankScheduler {
     gamma_neural: f64,
     max_pool_size: usize,
     latency_guard_ms: f64,
+    max_prev_ctx_chars: usize,
     skip_iso_short: bool,
     paused_for_latency: bool,
     last_latency_ms: f64,
@@ -1401,6 +1441,7 @@ impl RerankScheduler {
             gamma_neural: 1.0,
             max_pool_size: RERANK_POOL_TOP_K,
             latency_guard_ms: DEFAULT_LATENCY_GUARD_MS,
+            max_prev_ctx_chars: DEFAULT_MAX_PREV_CTX_CHARS,
             skip_iso_short: false,
             paused_for_latency: false,
             last_latency_ms: 0.0,
@@ -1431,6 +1472,10 @@ impl RerankScheduler {
 
     pub fn gamma_neural(&self) -> f64 {
         self.gamma_neural
+    }
+
+    pub fn max_prev_ctx_chars(&self) -> usize {
+        self.max_prev_ctx_chars
     }
 
     pub fn load_from_manifest_path(&mut self, path: &Path) -> Result<(), ImeCoreError> {
@@ -1464,10 +1509,12 @@ impl RerankScheduler {
             }
             let model_path = resolve_manifest_rel_path(path, model_file);
             let vocab_path = resolve_manifest_rel_path(path, tok_file);
-            let vocab = Arc::new(CharVocab::from_file(
+            let clamped_prev_ctx = manifest.max_prev_ctx_chars.clamp(1, 32);
+            let vocab = Arc::new(CharVocab::from_file_with_ctx(
                 &vocab_path,
                 tok.sha256.as_deref(),
                 manifest.max_context_tokens,
+                Some(clamped_prev_ctx),
             )?);
             if tok.vocab_size > 0 && vocab.vocab_size() != tok.vocab_size {
                 return Err(ImeCoreError::ShardLoadFailed);
@@ -1593,6 +1640,7 @@ impl RerankScheduler {
         self.gamma_neural = manifest.gamma_neural;
         self.max_pool_size = manifest.max_pool_size.clamp(1, RERANK_POOL_TOP_K);
         self.latency_guard_ms = manifest.latency_guard_ms.max(1.0);
+        self.max_prev_ctx_chars = manifest.max_prev_ctx_chars.clamp(1, 32);
         self.skip_iso_short = manifest
             .skip_iso_short
             .unwrap_or_else(|| manifest.score_mode.as_deref() == Some("mean_calibrated"));
@@ -1613,6 +1661,7 @@ impl RerankScheduler {
         self.gamma_neural = gamma_neural;
         self.max_pool_size = RERANK_POOL_TOP_K;
         self.latency_guard_ms = latency_guard_ms.max(1.0);
+        self.max_prev_ctx_chars = DEFAULT_MAX_PREV_CTX_CHARS;
         self.skip_iso_short = false;
         self.paused_for_latency = false;
         self.last_latency_ms = 0.0;
@@ -1621,6 +1670,7 @@ impl RerankScheduler {
     pub fn unload(&mut self) {
         self.char_lm = None;
         self.p35_runtime = None;
+        self.max_prev_ctx_chars = DEFAULT_MAX_PREV_CTX_CHARS;
         self.skip_iso_short = false;
         if let Some(b) = self.backend.take() {
             b.release_cache();
@@ -1980,5 +2030,223 @@ mod tests {
         let short_timeout = run_rerank_job(mk_job(vec![mk_cand(1, "今天天气", 0.0)], 0.5, 50.0, 75));
         assert!(short_timeout.items.is_none());
         assert!(short_timeout.tripped_guard, "< 5 char timeout MUST trip sticky guard");
+    }
+
+    #[test]
+    fn loads_v2_fusion_fp16_manifest_with_p35_runtime_and_scores_pool() {
+        let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../assets-prebuilt");
+        let tmp_root = std::env::temp_dir().join(format!(
+            "typeneo_v2_fusion_5file_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let rel_files = [
+            "rerank_v2_500k/rerank_fp16.onnx",
+            "rerank_v2_500k/char_vocab.json",
+            "rerank_v2_fusion/rerank_manifest.json",
+            "rerank_v2_fusion/fusion_head_unified_pmi_mlp.onnx",
+            "rerank_v2_fusion/fusion_head_unified_pmi_linear.json",
+        ];
+        for rel in rel_files {
+            let src = src_root.join(rel);
+            assert!(src.is_file(), "missing bundled asset at {}", src.display());
+            let dst = tmp_root.join(rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).expect("create isolated model dir");
+            }
+            std::fs::copy(&src, &dst).expect("copy bundled asset into isolated temp dir");
+        }
+        let manifest_path = tmp_root.join("rerank_v2_fusion/rerank_manifest.json");
+        let mut sched = RerankScheduler::new();
+        let load_res = sched.load_from_manifest_path(&manifest_path);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        load_res.expect("isolated 5-file v2_fusion FP16 + P3.5 bundle must load cleanly under tract-onnx");
+        assert!(sched.backend.is_some(), "char LM backend must be loaded");
+        assert!(
+            sched.p35_runtime.is_some(),
+            "P3.5 contextual PMI runtime must be initialized"
+        );
+
+        let items = vec![
+            mk_cand(1, "电脑", -1.0),
+            mk_cand(2, "电报", -1.2),
+            mk_cand(3, "电话", -1.4),
+        ];
+        sched.submit(RerankRequest {
+            target: InputTarget::HostEditor,
+            session_id: 1,
+            input_rev: 1,
+            prev_word: Some("我想买".into()),
+            first_pass_batch: CandidateBatch {
+                target: InputTarget::HostEditor,
+                session_id: 1,
+                input_rev: 1,
+                batch_id: 1,
+                is_reranked: false,
+                default_candidate_id: Some(1),
+                items,
+                active_display_path: vec!["dm".into(), "nc".into()],
+                has_odd_tail_key: false,
+                odd_tail_display: None,
+            },
+            first_pass_breakdowns: HashMap::new(),
+        });
+        let mut job = sched
+            .take_next_job(InputTarget::HostEditor)
+            .expect("pending rerank job should be queued");
+        if cfg!(debug_assertions) {
+            // Unoptimized debug tract-onnx can exceed the 50 ms release latency guard under CPU load.
+            job.latency_guard_ms = 60_000.0;
+        }
+        let outcome = run_rerank_job(job);
+        sched.record_job_outcome(&outcome);
+        assert!(
+            !outcome.tripped_guard,
+            "v2_fusion P3.5 rerank tripped latency guard ({:.2}ms)",
+            outcome.elapsed_ms
+        );
+        let items = outcome
+            .items
+            .expect("v2_fusion P3.5 rerank must produce reranked items");
+        assert_eq!(items.len(), 3);
+        assert!(
+            items.iter().all(|c| c.score.is_finite()),
+            "all reranked candidate scores must be finite"
+        );
+    }
+
+    #[test]
+    fn char_vocab_max_prev_ctx_chars_legacy_8_vs_24() {
+        let vocab_json_legacy = r#"{
+            "schema_version": 1,
+            "pad_id": 0, "unk_id": 1, "bos_id": 2, "eos_id": 3,
+            "max_context_tokens": 64,
+            "tokens": ["<pad>","<unk>","<bos>","<eos>","一","二","三","四","五","六","七","八","九","十","甲","乙","丙","丁","天","气"]
+        }"#;
+        let v_legacy = CharVocab::from_json_str(vocab_json_legacy, None).unwrap();
+        assert_eq!(v_legacy.max_prev_ctx_chars, 8);
+        assert_eq!(v_legacy.max_context_tokens, 64);
+
+        let long_ctx = "一二三四五六七八九十甲乙丙丁一二三四五六七八九十甲乙丙丁";
+        let (ids8, mask8) = v_legacy.encode_candidate_masked_ctx("天气", Some(long_ctx));
+        // [<bos>, 8 ctx chars, 2 cand chars, <eos>] => len 12, zero mask on 8 ctx chars
+        assert_eq!(ids8.len(), 1 + 8 + 2 + 1);
+        assert_eq!(mask8.iter().filter(|&&m| m == 0).count(), 8);
+        assert_eq!(mask8[0], 1);
+        assert_eq!(mask8[1..9], [0; 8]);
+        assert_eq!(mask8[9..12], [1, 1, 1]);
+
+        let (ids8_plain, mask8_plain) = v_legacy.encode_candidate("天气", Some(long_ctx));
+        assert_eq!(ids8_plain.len(), 1 + 8 + 2 + 1);
+        assert!(mask8_plain.iter().all(|&m| m == 1));
+
+        // Phase 4 ctx=24 with max_context_tokens=96 (max_body=94, 24.min(47) == 24)
+        let v_ctx24 = CharVocab::from_json_str_with_ctx(vocab_json_legacy, Some(96), Some(24)).unwrap();
+        assert_eq!(v_ctx24.max_prev_ctx_chars, 24);
+        assert_eq!(v_ctx24.max_context_tokens, 96);
+
+        let (ids24, mask24) = v_ctx24.encode_candidate_masked_ctx("天气", Some(long_ctx));
+        assert_eq!(ids24.len(), 1 + 24 + 2 + 1);
+        assert_eq!(mask24.iter().filter(|&&m| m == 0).count(), 24);
+        assert_eq!(mask24[0], 1);
+        assert_eq!(&mask24[1..25], &[0; 24][..]);
+        assert_eq!(&mask24[25..28], &[1, 1, 1][..]);
+
+        let (ids24_plain, _) = v_ctx24.encode_candidate("天气", Some(long_ctx));
+        assert_eq!(ids24_plain.len(), 1 + 24 + 2 + 1);
+        assert_eq!(&ids24_plain[1..25], &ids24[1..25]);
+    }
+
+    #[test]
+    fn rerank_manifest_max_prev_ctx_chars_defaults_to_8_and_parses_24() {
+        let legacy: RerankModelManifest = serde_json::from_str(
+            r#"{"schema_version":1,"model_id":"legacy_v2"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.max_prev_ctx_chars, 8);
+
+        let ctx24: RerankModelManifest = serde_json::from_str(
+            r#"{"schema_version":1,"model_id":"v5_ctx24","max_prev_ctx_chars":24,"max_context_tokens":96}"#,
+        )
+        .unwrap();
+        assert_eq!(ctx24.max_prev_ctx_chars, 24);
+        assert_eq!(ctx24.max_context_tokens, Some(96));
+
+        let sched = RerankScheduler::new();
+        assert_eq!(sched.max_prev_ctx_chars(), 8);
+    }
+
+    #[test]
+    fn isolated_v5_ctx24_both_profiles_load_and_rerank_under_tract() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .expect("typeneo repo root");
+        for dir_name in ["rerank_v5_ctx24", "rerank_v5_4x384_ctx24"] {
+            let src_dir = repo_root.join("assets-prebuilt").join(dir_name);
+            let manifest_path = src_dir.join("rerank_manifest.json");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let tmp_root = std::env::temp_dir().join(format!(
+                "typeneo_v5_isolated_{}_{}",
+                dir_name,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_root);
+            std::fs::create_dir_all(&tmp_root).expect("create isolated v5 dir");
+            for fn_name in [
+                "rerank_fp16.onnx",
+                "char_vocab.json",
+                "rerank_manifest.json",
+                "fusion_head_unified_pmi_mlp.onnx",
+                "fusion_head_unified_pmi_linear.json",
+            ] {
+                std::fs::copy(src_dir.join(fn_name), tmp_root.join(fn_name))
+                    .unwrap_or_else(|e| panic!("copy {dir_name}/{fn_name}: {e}"));
+            }
+            let mut sched = RerankScheduler::new();
+            let load_res = sched.load_from_manifest_path(&tmp_root.join("rerank_manifest.json"));
+            let _ = std::fs::remove_dir_all(&tmp_root);
+            load_res.unwrap_or_else(|e| panic!("{dir_name} must load cleanly under tract-onnx: {e:?}"));
+            let char_lm = sched.char_lm.as_ref().expect("v5 char LM loaded");
+            assert_eq!(char_lm.vocab.max_prev_ctx_chars, 24, "{dir_name} must use 24-char context");
+            assert!(sched.p35_runtime.is_some(), "{dir_name} P3.5 runtime must be initialized");
+
+            sched.submit(RerankRequest {
+                target: InputTarget::HostEditor,
+                session_id: 1,
+                input_rev: 1,
+                prev_word: Some("今天天气确实不错我们吃完午饭准备一起去公园".into()),
+                first_pass_batch: CandidateBatch {
+                    target: InputTarget::HostEditor,
+                    session_id: 1,
+                    input_rev: 1,
+                    batch_id: 1,
+                    is_reranked: false,
+                    default_candidate_id: Some(1),
+                    items: vec![
+                        mk_cand(1, "散步", -1.2),
+                        mk_cand(2, "三部", -1.3),
+                        mk_cand(3, "三不", -1.6),
+                    ],
+                    active_display_path: vec!["sj".into(), "bu".into()],
+                    has_odd_tail_key: false,
+                    odd_tail_display: None,
+                },
+                first_pass_breakdowns: HashMap::new(),
+            });
+            let mut job = sched.take_next_job(InputTarget::HostEditor).expect("pending v5 job");
+            if cfg!(debug_assertions) {
+                job.latency_guard_ms = 60_000.0;
+            }
+            let outcome = run_rerank_job(job);
+            assert!(!outcome.tripped_guard, "{dir_name} tripped guard: {:.2}ms", outcome.elapsed_ms);
+            let out_items = outcome.items.expect("v5 rerank must produce items");
+            assert_eq!(out_items.len(), 3);
+            assert!(out_items.iter().all(|c| c.score.is_finite()));
+        }
     }
 }

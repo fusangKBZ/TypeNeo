@@ -1413,4 +1413,86 @@ class TopBarStateMachineTest {
         assertEquals(ComposingPhase.COMPOSING, sm.uiState.value.composingPhase)
         assertTrue(sm.uiState.value.tempSyllableOptions.isEmpty())
     }
+
+    @Test
+    fun topBarCandidateFingerprintSkipsNoOpRerankAndDetectsChanges() {
+        val baseCands = (1..30).map { i -> cand(i.toLong(), "词$i", 4, full = true) }
+        val baseState = com.typeneo.ime.topbar.TopBarUiState(
+            mode = TopBarMode.CANDIDATE,
+            composingPhase = ComposingPhase.COMPOSING,
+            candidates = baseCands,
+            defaultCandidateId = 1L,
+            pinyinSegments = listOf(
+                com.typeneo.ime.topbar.FloatingPinyinSegment(
+                    slot = 0,
+                    display = "ni",
+                    isLocked = false,
+                    isPinned = false,
+                    isEditing = false,
+                    isOddTail = false,
+                ),
+            ),
+        )
+
+        val fp1 = com.typeneo.ime.host.computeTopBarCandidateFingerprint(baseState, isDark = false)
+        assertNotNull(fp1)
+        assertEquals(com.typeneo.ime.host.MAX_TOPBAR_CANDIDATES, fp1!!.visibleItems.size)
+
+        // Identical visible candidates (e.g. no-op P3.5 rerank confirming L1 order, even if >18 tail changed)
+        val tailChanged = baseCands.toMutableList().apply {
+            this[25] = cand(26L, "改尾词", 4, full = true)
+        }
+        val fpNoOp = com.typeneo.ime.host.computeTopBarCandidateFingerprint(
+            baseState.copy(candidates = tailChanged),
+            isDark = false,
+        )
+        assertEquals(fp1, fpNoOp)
+
+        // Visible order change must invalidate fingerprint
+        val reordered = baseCands.toMutableList().apply {
+            val tmp = this[0]
+            this[0] = this[1]
+            this[1] = tmp
+        }
+        val fpOrder = com.typeneo.ime.host.computeTopBarCandidateFingerprint(
+            baseState.copy(candidates = reordered),
+            isDark = false,
+        )
+        assertFalse(fp1 == fpOrder)
+
+        // Default candidate change must invalidate fingerprint
+        val fpDefault = com.typeneo.ime.host.computeTopBarCandidateFingerprint(
+            baseState.copy(defaultCandidateId = 2L),
+            isDark = false,
+        )
+        assertFalse(fp1 == fpDefault)
+
+        // Theme change must invalidate fingerprint
+        val fpTheme = com.typeneo.ime.host.computeTopBarCandidateFingerprint(baseState, isDark = true)
+        assertFalse(fp1 == fpTheme)
+
+        // Locked segment expands cap to 24
+        val lockedState = baseState.copy(
+            pinyinSegments = listOf(
+                com.typeneo.ime.topbar.FloatingPinyinSegment(
+                    slot = 0,
+                    display = "ni",
+                    isLocked = true,
+                    isPinned = false,
+                    isEditing = false,
+                    isOddTail = false,
+                ),
+            ),
+        )
+        val fpLocked = com.typeneo.ime.host.computeTopBarCandidateFingerprint(lockedState, isDark = false)
+        assertNotNull(fpLocked)
+        assertEquals(com.typeneo.ime.host.MAX_TOPBAR_CANDIDATES_LOCKED, fpLocked!!.visibleItems.size)
+
+        // Non-CANDIDATE modes return null
+        val fpIdle = com.typeneo.ime.host.computeTopBarCandidateFingerprint(
+            baseState.copy(mode = TopBarMode.IDLE),
+            isDark = false,
+        )
+        assertNull(fpIdle)
+    }
 }

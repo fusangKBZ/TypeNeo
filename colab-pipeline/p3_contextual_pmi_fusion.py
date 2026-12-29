@@ -57,7 +57,7 @@ import build_eval_v2 as bev2  # noqa: E402
 import build_prod_assets as bpa  # noqa: E402
 import corpus_dedup_v2 as cdv2  # noqa: E402
 import p2_fusion_rerank as p2  # noqa: E402
-from binary_compiler import sha256_hex  # noqa: E402
+from binary_compiler import sha256_hex, unpack_bigram_key  # noqa: E402
 from xiaohe_encoder import DEFAULT_XIAOHE_TABLE_PATH, XiaoheTable  # noqa: E402
 
 CTX_FEATURE_NAMES: tuple[str, ...] = (
@@ -125,12 +125,17 @@ def encode_candidate_masked_ctx(
     output sum to `ln P(cand, <eos> | <bos>, ctx)` exactly.
     """
     max_body = max(1, vocab.max_context_tokens - 2)
+    max_prev_ctx_chars = max(1, min(32, int(getattr(vocab, "max_prev_ctx_chars", 8))))
     cand_chars = list(text)
     if len(cand_chars) >= max_body:
         cand_chars = cand_chars[-max_body:]
         ctx_chars: list[str] = []
     elif context_prev:
-        max_ctx = min(8, max_body // 3, max_body - len(cand_chars))
+        ctx_cap = min(
+            max_prev_ctx_chars,
+            max_body // 2 if max_prev_ctx_chars > 8 else max_body // 3,
+        )
+        max_ctx = min(ctx_cap, max_body - len(cand_chars))
         ctx_chars = list(context_prev)[-max_ctx:] if max_ctx > 0 else []
     else:
         ctx_chars = []
@@ -201,19 +206,21 @@ def build_extra_disjoint_ctx_train(
     eval_v2_path: Path,
     eval_v3_path: Path,
     *,
+    extra_eval_paths: Sequence[Path] = (),
     target_count: int = 1600,
     seed: int = 2026,
 ) -> list[dict[str, object]]:
     """Mine strictly disjoint `(prev_word, word)` contextual pairs from `lm.tngm1` 2-grams.
 
-    Blocks ALL `eval_v2` AND `eval_v3` texts (both `dev` and `final_eval`) using
-    `corpus_dedup_v2.build_forbidden_index` / `is_leaked` plus exact normalized text sets.
+    Blocks ALL `eval_v2`, `eval_v3`, and any `extra_eval_paths` texts (both `dev` and
+    `final_eval`) using `corpus_dedup_v2.build_forbidden_index` / `is_leaked` plus exact
+    normalized text sets.
     """
-    forb_sha_v2, forb_8g_v2, forb_sub_v2, forb_sig_v2 = cdv2.build_forbidden_index(eval_v2_path)
-    forb_sha_v3, forb_8g_v3, forb_sub_v3, forb_sig_v3 = cdv2.build_forbidden_index(eval_v3_path)
+    all_eval_paths = [Path(eval_v2_path), Path(eval_v3_path), *[Path(p) for p in extra_eval_paths]]
+    forb_indices = [cdv2.build_forbidden_index(p) for p in all_eval_paths]
 
     blocked_exact: set[str] = set()
-    for p in (eval_v2_path, eval_v3_path):
+    for p in all_eval_paths:
         doc = json.loads(p.read_text(encoding="utf-8"))
         for sp in ("dev", "final_eval"):
             for it in doc["splits"][sp]:
@@ -229,10 +236,9 @@ def build_extra_disjoint_ctx_train(
         norm = bev2._normalize_text(text)
         if not norm or norm in blocked_exact:
             return True
-        if cdv2.is_leaked(text, forb_sha_v2, forb_8g_v2, forb_sub_v2, forb_sig_v2):
-            return True
-        if cdv2.is_leaked(text, forb_sha_v3, forb_8g_v3, forb_sub_v3, forb_sig_v3):
-            return True
+        for fi in forb_indices:
+            if cdv2.is_leaked(text, *fi):
+                return True
         return False
 
     all_lex = bev2.extract_lexicon_with_codes(decoder)
@@ -249,7 +255,7 @@ def build_extra_disjoint_ctx_train(
         for key, val in decoder.lm_maps[2].items():
             if not isinstance(key, int):
                 continue
-            w1_id, w2_id = int(key >> 32), int(key & 0xFFFFFFFF)
+            w1_id, w2_id = unpack_bigram_key(key)
             if w1_id < 3 or w2_id < 3 or w1_id >= len(we) or w2_id >= len(we):
                 continue
             w1 = str(we[w1_id]["text"])

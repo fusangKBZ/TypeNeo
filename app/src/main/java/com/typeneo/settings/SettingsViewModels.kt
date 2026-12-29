@@ -109,6 +109,16 @@ data class OverviewUiState(
                 cons = "缺点：约占 ~228 MB 存储；专业术语、方言、长句与多说话人分离精度弱于云端大模型（如豆包 / 千问 ASR）",
             ),
             OfflinePackItem(
+                id = "speaker",
+                name = "会议声纹识别包（CAM++）",
+                sizeLabel = "外置可选包 · 约 27 MB（3D-Speaker CAM++）",
+                downloaded = false,
+                policyNote = "内置 HF-Mirror + GitHub + HuggingFace 三镜像，仅用户主动点击下载（严禁静默下载）",
+                roleSummary = "会议模式多人声纹分离与性别识别",
+                pros = "优点：仅 ~27 MB、纯本地 CPU 推理、大幅提升同音高/多人交替发言的一致性与男女标签准确度",
+                cons = "缺点：仅对会议实录模式生效；极短片段（<0.4s）或强烈背景噪音下自动回退至轻量声学特征",
+            ),
+            OfflinePackItem(
                 id = "slm",
                 name = "端侧小模型离线包",
                 sizeLabel = "外置可选包 · 约 300–500 MB",
@@ -131,6 +141,7 @@ class OverviewSettingsController(
     private val modelDownloader: ModelDownloader? = null,
     private val packSpecsById: Map<String, ModelPackSpec> = emptyMap(),
     private val packSpecResolver: ((packId: String) -> ModelPackSpec?)? = null,
+    private val onSpeakerPackRemoved: () -> Unit = {},
 ) {
     private class DownloadSession(
         val specPackId: String,
@@ -164,6 +175,7 @@ class OverviewSettingsController(
 
     private fun packKindForId(packId: String): ModelPackKind? = when (packId) {
         "asr" -> ModelPackKind.OFFLINE_ASR
+        "speaker" -> ModelPackKind.OFFLINE_SPEAKER_ID
         "slm" -> ModelPackKind.OFFLINE_SLM
         else -> null
     }
@@ -407,7 +419,11 @@ class OverviewSettingsController(
         } finally {
             activeDownloads.remove(packId, session)
         }
-        val autoEnabledWorker = if (result is DownloadResult.Success && !prefStore.prefs.value.workerEnabled) {
+        val autoEnabledWorker = if (
+            result is DownloadResult.Success &&
+            (packId == "asr" || packId == "slm") &&
+            !prefStore.prefs.value.workerEnabled
+        ) {
             prefStore.update { it.copy(workerEnabled = true) }
             true
         } else {
@@ -445,6 +461,9 @@ class OverviewSettingsController(
         val kind = packKindForId(packId)
         if (reg != null && kind != null) {
             reg.deletePacksByKind(kind)
+        }
+        if (packId == "speaker") {
+            onSpeakerPackRemoved()
         }
         val packs = syncPacksFromRegistry(_state.value.offlinePacks).map { pack ->
             if (pack.id == packId) {

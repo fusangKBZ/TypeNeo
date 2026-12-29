@@ -5,6 +5,7 @@ import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import com.typeneo.ime.voice.PcmAudioPreProcessor
 import java.io.File
 
 /**
@@ -35,7 +36,8 @@ class SherpaSenseVoiceAsrBackend(
         droppedFramesAck: Long,
     ): String {
         if (pcmBytes.size < MIN_AUDIO_BYTES) return ""
-        val samples = pcm16LeToFloatArray(pcmBytes)
+        val effectivePcm = PcmAudioPreProcessor.normalizePcm16Le(pcmBytes, SAMPLE_RATE_HZ, whisperMode = false)
+        val samples = pcm16LeToFloatArray(effectivePcm)
         if (samples.isEmpty()) return ""
 
         return synchronized(lock) {
@@ -102,7 +104,7 @@ class SherpaSenseVoiceAsrBackend(
     companion object {
         const val SAMPLE_RATE_HZ = 16000
         const val FEATURE_DIM = 80
-        const val DEFAULT_NUM_THREADS = 2
+        val DEFAULT_NUM_THREADS: Int = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         const val MIN_AUDIO_BYTES = 320 // < 10 ms at 16kHz 16-bit mono PCM
 
         /**

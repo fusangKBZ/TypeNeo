@@ -431,6 +431,7 @@ interface KeyboardEventListener {
     fun onOpenSubPanel(panelId: SubPanelId)
     fun onEnterOrResetKey()
     fun onEnterSwipeUpSend() {}
+    fun onEnterSwipeLeftNewline() {}
     fun onSyllableRailSelected(code: String)
     fun onShiftStateChanged(state: EnShiftState)
 }
@@ -1342,6 +1343,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 val x = event.getX(idx)
                 val y = event.getY(idx)
                 swipedUpSymbol = null
+                enterSwipeDir = null
 
                 // Check syllable rail first
                 if (showRail && railRect.contains(x, y)) {
@@ -1400,6 +1402,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 downX = px
                 downY = py
                 swipedUpSymbol = null
+                enterSwipeDir = null
                 if (hitKey != null) {
                     beginKeyPress(hitKey, px, py)
                 }
@@ -1436,7 +1439,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                     is KeyKind.Zh14Letter -> handleSwipeUpPreview(key, mx, my, key.kind.swipeUp)
                     is KeyKind.En26Letter -> handleSwipeUpPreview(key, mx, my, key.kind.swipeUp)
                     is KeyKind.Punct -> key.kind.swipeUp?.let { handleSwipeUpPreview(key, mx, my, it) }
-                    is KeyKind.Enter -> handleSwipeUpPreview(key, mx, my, "发送")
+                    is KeyKind.Enter -> handleEnterSwipePreview(key, mx, my)
                     else -> Unit
                 }
                 return true
@@ -1452,6 +1455,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 cancelTimers()
                 swipeBubbleOverlay?.hideSwipeBubble()
                 dispatchKeyUp(committed.key, committed.downX, committed.downY)
+                enterSwipeDir = null
                 listener?.onSoftKeyUpOrCancel()
                 invalidate()
                 return true
@@ -1470,6 +1474,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 if (committed != null) {
                     dispatchKeyUp(committed.key, committed.downX, committed.downY)
                 }
+                enterSwipeDir = null
                 listener?.onSoftKeyUpOrCancel()
                 invalidate()
                 return true
@@ -1480,6 +1485,8 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 activeKey = null
                 activeBackspaceKey = null
                 activePointerId = -1
+                swipedUpSymbol = null
+                enterSwipeDir = null
                 cancelTimers()
                 swipeBubbleOverlay?.hideSwipeBubble()
                 when (key?.kind) {
@@ -1497,6 +1504,36 @@ class KeyboardCanvasView @JvmOverloads constructor(
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    private enum class EnterSwipeDir { UP, LEFT }
+    private var enterSwipeDir: EnterSwipeDir? = null
+
+    private fun handleEnterSwipePreview(key: DrawnKey, x: Float, y: Float) {
+        val dyUp = pointerTracker.downY - y
+        val dxLeft = pointerTracker.downX - x
+        val absDx = kotlin.math.abs(x - pointerTracker.downX)
+        val absDy = kotlin.math.abs(y - pointerTracker.downY)
+        val threshold = 26f * density
+        val reset = 16f * density
+        when {
+            dyUp > threshold && dyUp > absDx * 1.25f -> {
+                if (enterSwipeDir != EnterSwipeDir.UP) {
+                    enterSwipeDir = EnterSwipeDir.UP
+                    swipeBubbleOverlay?.showSwipeBubble("发送", key.rect.centerX(), key.rect.top)
+                }
+            }
+            dxLeft > threshold && dxLeft > absDy * 1.25f -> {
+                if (enterSwipeDir != EnterSwipeDir.LEFT) {
+                    enterSwipeDir = EnterSwipeDir.LEFT
+                    swipeBubbleOverlay?.showSwipeBubble("换行", key.rect.centerX(), key.rect.top)
+                }
+            }
+            dyUp <= reset && dxLeft <= reset && enterSwipeDir != null -> {
+                enterSwipeDir = null
+                swipeBubbleOverlay?.hideSwipeBubble()
+            }
+        }
     }
 
     private fun handleSwipeUpPreview(key: DrawnKey, x: Float, y: Float, symbol: String) {
@@ -1568,10 +1605,12 @@ class KeyboardCanvasView @JvmOverloads constructor(
             is KeyKind.Panel -> listener?.onOpenSubPanel(kind.panelId)
 
             is KeyKind.Enter -> {
-                if (upSym != null) {
-                    listener?.onEnterSwipeUpSend()
-                } else {
-                    listener?.onEnterOrResetKey()
+                val dir = enterSwipeDir
+                enterSwipeDir = null
+                when (dir) {
+                    EnterSwipeDir.UP -> listener?.onEnterSwipeUpSend()
+                    EnterSwipeDir.LEFT -> listener?.onEnterSwipeLeftNewline()
+                    null -> listener?.onEnterOrResetKey()
                 }
             }
         }

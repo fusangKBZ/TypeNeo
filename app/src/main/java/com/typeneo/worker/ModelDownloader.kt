@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 enum class ModelPackKind {
     OFFLINE_ASR,
     OFFLINE_SLM,
+    OFFLINE_SPEAKER_ID,
 }
 
 data class ModelPackCompanionFile(
@@ -64,10 +65,46 @@ object OfflineModelCatalog {
     const val SENSEVOICE_TOKENS_SHA256 = "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
     const val SENSEVOICE_TOKENS_BYTES = 315_894L
 
+    const val CAMPPLUS_PACK_ID = "3dspeaker_campplus_zh_cn_16k"
+    const val CAMPPLUS_VERSION = "1.0"
+    const val CAMPPLUS_MODEL_FILE = "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+    const val CAMPPLUS_MODEL_SHA256 = "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25"
+    const val CAMPPLUS_MODEL_BYTES = 28_281_139L
+
     val DEFAULT_MIRROR_BASES: List<String> = listOf(
         "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
         "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
     )
+
+    val DEFAULT_SPEAKER_MIRROR_URLS: List<String> = listOf(
+        "https://hf-mirror.com/csukuangfj/speaker-embedding-models/resolve/main/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+        "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+    )
+
+    fun speakerEmbeddingSpec(customMirrorBaseUrl: String? = null): ModelPackSpec {
+        val custom = customMirrorBaseUrl
+            ?.trim()
+            ?.trimEnd('/')
+            ?.takeIf { it.isNotEmpty() }
+        val urls = buildList {
+            if (custom != null) add("$custom/$CAMPPLUS_MODEL_FILE")
+            for (url in DEFAULT_SPEAKER_MIRROR_URLS) {
+                add(url)
+            }
+        }.distinct()
+
+        return ModelPackSpec(
+            packId = CAMPPLUS_PACK_ID,
+            kind = ModelPackKind.OFFLINE_SPEAKER_ID,
+            version = CAMPPLUS_VERSION,
+            downloadUrl = urls[0],
+            fallbackUrls = urls.drop(1),
+            fileName = CAMPPLUS_MODEL_FILE,
+            expectedSha256Hex = CAMPPLUS_MODEL_SHA256,
+            expectedBytes = CAMPPLUS_MODEL_BYTES,
+        )
+    }
 
     fun senseVoiceAsrSpec(customMirrorBaseUrl: String? = null): ModelPackSpec {
         val custom = customMirrorBaseUrl

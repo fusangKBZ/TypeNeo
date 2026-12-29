@@ -80,13 +80,57 @@ pub fn extract_hanzi_context_tail(context_before: &str, max_chars: usize) -> Opt
     Some(rev.into_iter().collect())
 }
 
+/// Extracts up to `max_chars` CJK ideographs scanning backward across soft intra-sentence
+/// clause separators (`，`, `、`, `；`, `,`, ` `), while stopping at hard sentence boundaries
+/// (`。`, `！`, `？`, `!`, `?`, `\n`, `\r`) or non-CJK characters.
+/// Returns `None` if `context_before` ends with a hard sentence break or has no CJK before it.
+pub fn extract_hanzi_context_tail_multiclause(
+    context_before: &str,
+    max_chars: usize,
+) -> Option<String> {
+    if max_chars == 0 || context_before.is_empty() {
+        return None;
+    }
+    let last = context_before.chars().next_back()?;
+    if matches!(last, '。' | '！' | '？' | '!' | '?' | '\n' | '\r') {
+        return None;
+    }
+    let mut rev: Vec<char> = Vec::with_capacity(max_chars.min(context_before.len()));
+    for ch in context_before.chars().rev() {
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n' | '\r') {
+            break;
+        }
+        if is_cjk_ideograph(ch) {
+            rev.push(ch);
+            if rev.len() >= max_chars {
+                break;
+            }
+        } else if matches!(ch, '，' | '、' | '；' | ',' | ' ') {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if rev.is_empty() {
+        return None;
+    }
+    rev.reverse();
+    Some(rev.into_iter().collect())
+}
+
 /// Returns the richer Hanzi context tail for neural reranking without mutating `prev_word`.
 pub fn richer_neural_context(
     last_context_before: Option<&str>,
     prev_word: Option<&str>,
     max_chars: usize,
 ) -> Option<String> {
-    let tail = last_context_before.and_then(|c| extract_hanzi_context_tail(c, max_chars));
+    let tail = last_context_before.and_then(|c| {
+        if max_chars > 8 {
+            extract_hanzi_context_tail_multiclause(c, max_chars)
+        } else {
+            extract_hanzi_context_tail(c, max_chars)
+        }
+    });
     let prev_chars = prev_word.map(|p| p.chars().count()).unwrap_or(0);
     match tail {
         Some(t) if t.chars().count() > prev_chars => Some(t),
@@ -1206,6 +1250,44 @@ mod tests {
         assert_eq!(
             richer_neural_context(None, Some("北京"), 8).as_deref(),
             Some("北京")
+        );
+        // Legacy max_chars <= 8 must still stop at comma
+        assert_eq!(
+            richer_neural_context(Some("今天天气不错，我们去"), Some("我们去"), 8).as_deref(),
+            Some("我们去")
+        );
+        // Phase 4 max_chars > 8 bridges soft intra-sentence clause separators
+        assert_eq!(
+            richer_neural_context(Some("第一句。今天天气不错，我们去"), Some("我们去"), 24).as_deref(),
+            Some("今天天气不错我们去")
+        );
+    }
+
+    #[test]
+    fn extract_hanzi_context_tail_multiclause_crosses_soft_stops_at_hard() {
+        assert_eq!(extract_hanzi_context_tail_multiclause("", 24), None);
+        assert_eq!(extract_hanzi_context_tail_multiclause("   ", 24), None);
+        assert_eq!(extract_hanzi_context_tail_multiclause("今天天气不错。", 24), None);
+        assert_eq!(extract_hanzi_context_tail_multiclause("今天天气不错！", 24), None);
+        assert_eq!(extract_hanzi_context_tail_multiclause("今天天气不错？", 24), None);
+        assert_eq!(extract_hanzi_context_tail_multiclause("今天。", 24), None);
+        assert_eq!(extract_hanzi_context_tail_multiclause("今天。  ", 24), None);
+        assert_eq!(extract_hanzi_context_tail_multiclause("今天。\n", 24), None);
+        assert_eq!(
+            extract_hanzi_context_tail_multiclause("上一段。今天天气真好，我们、准备出发；马上", 24).as_deref(),
+            Some("今天天气真好我们准备出发马上")
+        );
+        assert_eq!(
+            extract_hanzi_context_tail_multiclause("一二，三四, 五六 七八", 6).as_deref(),
+            Some("三四五六七八")
+        );
+        assert_eq!(
+            extract_hanzi_context_tail_multiclause("第一行\n第二行，第三行", 24).as_deref(),
+            Some("第二行第三行")
+        );
+        assert_eq!(
+            extract_hanzi_context_tail_multiclause("hello，今天天气", 24).as_deref(),
+            Some("今天天气")
         );
     }
 

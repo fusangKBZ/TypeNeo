@@ -900,4 +900,226 @@ class UnifiedAiGatewayIntegrationTest {
         router3.shutdown()
         router.shutdown()
     }
+
+    @Test
+    fun voicePostProcessAutoRecoversStaleOverrideFallsBackToAskSceneAndRejectsBlankOutput() {
+        val baseUrl = server.url("/v1").toString().trimEnd('/')
+        val gateway = ByokGateway(vault = vault, legacyRevocationStore = revocationStore)
+        val routingStore = AiGatewayRoutingStore()
+        saveAndAuthorize(
+            gateway = gateway,
+            id = "antdigital",
+            name = "AntDigital",
+            baseUrl = baseUrl,
+            apiKey = "sk-ant-test",
+            chatModel = "deepseek-v4.1-flash-1214",
+        )
+        saveAndAuthorize(
+            gateway = gateway,
+            id = "minimax",
+            name = "MiniMax",
+            baseUrl = baseUrl,
+            apiKey = "sk-mm-test",
+            chatModel = "MiniMax-M4-Highspeed",
+        )
+
+        gateway.bindScene(AiScene.VOICE_POST_PROCESS, RouteBinding.Provider("antdigital"))
+        routingStore.setPrimaryModelOverride(AiScene.VOICE_POST_PROCESS, "DeepSeek-V4.1-Flash-Stale")
+        gateway.bindScene(AiScene.THINK_REWRITE_ASK, RouteBinding.Provider("minimax"))
+
+        val client = AiTextClient(gateway = gateway, routingStore = routingStore)
+
+        // Attempt 1: stale override returns 404
+        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"model not found"}"""))
+        // Attempt 2: provider.chatModelId returns blank SSE completion -> must retry fallback!
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("data: {\"choices\":[{\"delta\":{\"content\":\"   \"}}]}\n\ndata: [DONE]\n\n"),
+        )
+        // Attempt 3: THINK_REWRITE_ASK fallback returns valid polished text
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("data: {\"choices\":[{\"delta\":{\"content\":\"润色成功\"}}]}\n\ndata: [DONE]\n\n"),
+        )
+
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<String?>(null)
+        val errRef = AtomicReference<String?>(null)
+        val deltas = java.util.Collections.synchronizedList(mutableListOf<String>())
+        client.streamForScene(
+            scene = AiScene.VOICE_POST_PROCESS,
+            txnId = 9001L,
+            systemPrompt = "润色",
+            userText = "嗯那个测试一下",
+            historyPairs = emptyList(),
+            onDelta = { _, chunk -> deltas.add(chunk) },
+            onComplete = { _, full ->
+                resultRef.set(full)
+                latch.countDown()
+            },
+            onError = { _, kind, msg ->
+                errRef.set("$kind: $msg")
+                latch.countDown()
+            },
+        )
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        assertNull("Unexpected error: ${errRef.get()}", errRef.get())
+        assertEquals("润色成功", resultRef.get())
+        assertEquals("Blank attempt must not emit spurious whitespace deltas", listOf("润色成功"), deltas.toList())
+
+        val req1 = JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8())
+        val req2 = JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8())
+        val req3 = JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8())
+        assertEquals("DeepSeek-V4.1-Flash-Stale", req1.getString("model"))
+        assertEquals(512, req1.getInt("max_tokens"))
+        assertEquals("deepseek-v4.1-flash-1214", req2.getString("model"))
+        assertEquals("MiniMax-M4-Highspeed", req3.getString("model"))
+    }
+
+    @Test
+    fun voicePostProcessNeverBypassesEndpointReauthRequired() {
+        val baseUrl = server.url("/v1").toString().trimEnd('/')
+        val modifiedUrl = server.url("/v2").toString().trimEnd('/')
+        val gateway = ByokGateway(vault = vault, legacyRevocationStore = revocationStore)
+        saveAndAuthorize(
+            gateway = gateway,
+            id = "primary_reauth",
+            name = "Primary",
+            baseUrl = baseUrl,
+            apiKey = "sk-primary",
+            chatModel = "model-a",
+        )
+        saveAndAuthorize(
+            gateway = gateway,
+            id = "ask_ok",
+            name = "AskFallback",
+            baseUrl = baseUrl,
+            apiKey = "sk-ask",
+            chatModel = "model-b",
+        )
+        gateway.bindScene(AiScene.VOICE_POST_PROCESS, RouteBinding.Provider("primary_reauth"))
+        gateway.bindScene(AiScene.THINK_REWRITE_ASK, RouteBinding.Provider("ask_ok"))
+
+        // Tamper baseUrl without re-authorizing -> must fail with ENDPOINT_REAUTH_REQUIRED
+        gateway.saveProvider(
+            ProviderConfig(
+                id = "primary_reauth",
+                name = "Primary",
+                isBuiltinPreset = false,
+                baseUrl = modifiedUrl,
+                authorizedBaseUrl = baseUrl,
+                credRef = null,
+                chatModelId = "model-a",
+                asrModelId = null,
+                presetModels = emptyList(),
+            ),
+            rawApiKeyUpdate = null,
+        )
+
+        val client = AiTextClient(gateway = gateway)
+        val latch = CountDownLatch(1)
+        val errKindRef = AtomicReference<com.typeneo.contracts.ProbeErrorKind?>(null)
+        client.streamForScene(
+            scene = AiScene.VOICE_POST_PROCESS,
+            txnId = 9002L,
+            systemPrompt = "润色",
+            userText = "测试",
+            historyPairs = emptyList(),
+            onDelta = { _, _ -> },
+            onComplete = { _, _ -> latch.countDown() },
+            onError = { _, kind, _ ->
+                errKindRef.set(kind)
+                latch.countDown()
+            },
+        )
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        assertEquals(com.typeneo.contracts.ProbeErrorKind.ENDPOINT_REAUTH_REQUIRED, errKindRef.get())
+
+        val router = AsrRouter(
+            gateway = gateway,
+            transport = NoopAsrSessionTransport,
+            aiTextClient = client,
+        )
+        try {
+            val routerLatch = CountDownLatch(1)
+            val failReason = AtomicReference<String?>(null)
+            router.runVoicePostProcess(
+                sessionId = 1L,
+                voiceTxnId = 9003L,
+                action = com.typeneo.contracts.VoicePostAction.POLISH,
+                targetLangCode = null,
+                finalAsrText = "测试",
+                timeoutMs = 3_000L,
+                onSuccess = { _, _, _ -> routerLatch.countDown() },
+                onTimeoutOrFail = { _, reason ->
+                    failReason.set(reason)
+                    routerLatch.countDown()
+                },
+            )
+            assertTrue(routerLatch.await(5, TimeUnit.SECONDS))
+            assertTrue(
+                "Expected ENDPOINT_REAUTH_REQUIRED, got: ${failReason.get()}",
+                failReason.get()?.startsWith("ENDPOINT_REAUTH_REQUIRED") == true,
+            )
+        } finally {
+            router.shutdown()
+        }
+    }
+
+    @Test
+    fun asrRouterFallsBackToAskRouteWhenVoicePostProcessUnconfiguredAndRejectsBlank() {
+        val baseUrl = server.url("/v1").toString().trimEnd('/')
+        val gateway = ByokGateway(vault = vault, legacyRevocationStore = revocationStore)
+        saveAndAuthorize(
+            gateway = gateway,
+            id = "ask_only",
+            name = "AskOnly",
+            baseUrl = baseUrl,
+            apiKey = "sk-ask",
+            chatModel = "model-ask",
+        )
+        gateway.bindScene(AiScene.VOICE_POST_PROCESS, RouteBinding.Unconfigured)
+        gateway.bindScene(AiScene.THINK_REWRITE_ASK, RouteBinding.Provider("ask_only"))
+
+        val client = AiTextClient(gateway = gateway)
+        val router = AsrRouter(
+            gateway = gateway,
+            transport = NoopAsrSessionTransport,
+            aiTextClient = client,
+        )
+        try {
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "text/event-stream")
+                    .setBody("data: {\"choices\":[{\"delta\":{\"content\":\"   \"}}]}\n\ndata: [DONE]\n\n"),
+            )
+            val latch = CountDownLatch(1)
+            val failReason = AtomicReference<String?>(null)
+            router.runVoicePostProcess(
+                sessionId = 1L,
+                voiceTxnId = 9004L,
+                action = com.typeneo.contracts.VoicePostAction.TRANSLATE_LEFT,
+                targetLangCode = "JA",
+                finalAsrText = "你好",
+                timeoutMs = 3_000L,
+                onSuccess = { _, _, _ -> latch.countDown() },
+                onTimeoutOrFail = { _, reason ->
+                    failReason.set(reason)
+                    latch.countDown()
+                },
+            )
+            assertTrue(latch.await(5, TimeUnit.SECONDS))
+            assertEquals("POST_PROCESS_EMPTY_OUTPUT", failReason.get())
+            val req = JSONObject(server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8())
+            val sys = req.getJSONArray("messages").getJSONObject(0).getString("content")
+            assertTrue("Expected readable Japanese label in system prompt, got: $sys", sys.contains("日语"))
+        } finally {
+            router.shutdown()
+        }
+    }
 }

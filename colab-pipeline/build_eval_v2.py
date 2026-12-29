@@ -22,6 +22,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import build_prod_assets as bpa  # noqa: E402
+from binary_compiler import unpack_bigram_key  # noqa: E402
 from xiaohe_encoder import DEFAULT_XIAOHE_TABLE_PATH, XiaoheTable  # noqa: E402
 
 ZERO_INITIAL_CODES = frozenset(
@@ -193,13 +194,13 @@ def extract_lexicon_with_codes(decoder: bpa.ProdBeamDecoder) -> list[dict[str, o
 
 def build_prev_word_map(decoder: bpa.ProdBeamDecoder) -> dict[str, list[str]]:
     """Build real target_word -> [prev_word] map from lm.tngm1 2-gram tables."""
-    # lm_maps[1] holds bigram probabilities keyed by (prev_wid, cur_wid)
+    # lm_maps[2] holds bigram probabilities keyed by pack_bigram_key(prev_wid, cur_wid)
     prev_map: dict[int, list[tuple[float, int]]] = defaultdict(list)
     if 2 in decoder.lm_maps:
         bg_map = decoder.lm_maps[2]
         for key, val in bg_map.items():
             if isinstance(key, int):
-                w1, w2 = int(key >> 32), int(key & 0xFFFFFFFF)
+                w1, w2 = unpack_bigram_key(key)
                 if w1 >= 3 and w2 >= 3:
                     lp = float(val[0]) if isinstance(val, (tuple, list)) else float(val)
                     prev_map[w2].append((lp, w1))

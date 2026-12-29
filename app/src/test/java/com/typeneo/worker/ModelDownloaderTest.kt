@@ -645,4 +645,33 @@ class ModelDownloaderTest {
         assertEquals(1.0f / 32768.0f, floats[0], 1e-6f)
         assertEquals(-1.0f / 32768.0f, floats[1], 1e-6f)
     }
+
+    @Test
+    fun offlineModelCatalogBuildsSpeakerEmbeddingSpecWithThreeMirrorsAndCustomOverride() {
+        val defaultSpec = OfflineModelCatalog.speakerEmbeddingSpec()
+        assertEquals("3dspeaker_campplus_zh_cn_16k", defaultSpec.packId)
+        assertEquals(ModelPackKind.OFFLINE_SPEAKER_ID, defaultSpec.kind)
+        assertEquals("1.0", defaultSpec.version)
+        assertEquals("3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx", defaultSpec.fileName)
+        assertEquals(
+            "e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25",
+            defaultSpec.normalizedSha256,
+        )
+        assertEquals(28_281_139L, defaultSpec.expectedBytes)
+        assertTrue(defaultSpec.downloadUrl.startsWith("https://hf-mirror.com/"))
+        assertEquals(2, defaultSpec.fallbackUrls.size)
+        assertTrue(defaultSpec.fallbackUrls[0].startsWith("https://github.com/k2-fsa/sherpa-onnx/"))
+        assertTrue(defaultSpec.fallbackUrls[1].startsWith("https://huggingface.co/"))
+        assertTrue(defaultSpec.companionFiles.isEmpty())
+
+        val customSpec = OfflineModelCatalog.speakerEmbeddingSpec("  https://my-mirror.example.com/spk/// ")
+        assertEquals(
+            "https://my-mirror.example.com/spk/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+            customSpec.downloadUrl,
+        )
+        assertEquals(3, customSpec.fallbackUrls.size)
+        assertTrue(customSpec.fallbackUrls[0].startsWith("https://hf-mirror.com/"))
+        assertTrue(customSpec.fallbackUrls[1].startsWith("https://github.com/"))
+        assertTrue(customSpec.fallbackUrls[2].startsWith("https://huggingface.co/"))
+    }
 }

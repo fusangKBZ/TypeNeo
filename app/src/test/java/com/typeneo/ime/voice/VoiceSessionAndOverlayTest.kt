@@ -985,4 +985,95 @@ class VoiceSessionAndOverlayTest {
         assertEquals(3, compactGeom.layout.orbs.size)
         assertTrue(compactGeom.layout.orbs.none { it.action == VoiceOrbAction.CANCEL })
     }
+
+    @Test
+    fun voiceOrbGeometry_orbHitTakesPriorityOverTopActiveZoneBoundary() {
+        val geom = VoiceOrbGeometry.buildLayout(
+            widthPx = 360f,
+            heightPx = 260f,
+            density = 1f,
+            leftLang = "EN",
+            rightLang = "JA",
+            arcTopPx = 30f,
+            arcHeightPx = 120f,
+            activeZoneTopPx = 60f, // Intentionally BELOW top edge of POLISH orb!
+        )
+        val polishOrb = geom.layout.orbs.first { it.action == VoiceOrbAction.POLISH }
+        // Point slightly above activeZone.top (y = 50f < 60f) yet still inside POLISH hitRadius
+        val hitY = 50f
+        assertTrue("hitY must be outside activeZone.top for this regression test", hitY < geom.layout.activeZone.top)
+        val res = geom.hitTest(polishOrb.cx, hitY)
+        assertEquals(VoiceOrbAction.POLISH, res.action)
+        assertFalse("Hitting an orb near top must NOT trigger leftZone CANCEL", res.leftZone)
+    }
+
+    @Test
+    fun pcmRecorder_skipsStartupFramesAndBoostsQuietSpeechInWhisperMode() {
+        val router = FakeAsrRouter()
+        val captured = ByteArrayOutputStream()
+        val fakePipe = object : PcmSinkPipe {
+            override fun write(buffer: ByteArray, offset: Int, length: Int) {
+                synchronized(captured) { captured.write(buffer, offset, length) }
+            }
+            override fun flush() {}
+            override fun close() {}
+        }
+
+        // First two reads happen at t=0ms and t=30ms (dropped by skipStartupMs=60ms);
+        // third read happens at t=80ms (kept and boosted 3.8x: 1000 -> 3800).
+        val timestamps = longArrayOf(0L, 0L, 30L, 80L)
+        val tsIndex = AtomicInteger(0)
+        val readIndex = AtomicInteger(0)
+        val fakeSource = object : PcmAudioSource {
+            override fun startRecording() {}
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                val idx = readIndex.getAndIncrement()
+                if (idx >= 3) return -1
+                val amp = if (idx < 2) 20_000 else 1_000
+                var pos = offset
+                while (pos + 1 < offset + 4) {
+                    buffer[pos] = (amp and 0xFF).toByte()
+                    buffer[pos + 1] = ((amp shr 8) and 0xFF).toByte()
+                    pos += 2
+                }
+                return 4
+            }
+            override fun stopRecording() {}
+            override fun close() {}
+        }
+
+        val recorder = ImePcmRecorder(
+            asrRouter = router,
+            audioSourceFactory = { fakeSource },
+            readChunkBytes = 4,
+            skipStartupMs = 60L,
+            whisperModeProvider = { true },
+            monotonicClockMs = {
+                val i = tsIndex.getAndIncrement().coerceAtMost(timestamps.lastIndex)
+                timestamps[i]
+            },
+        )
+        val handle = AsrSessionHandle(
+            route = EffectiveRouteInfo(
+                scene = com.typeneo.contracts.AiScene.ONLINE_ASR,
+                selected = RouteBinding.OfflineOnly,
+                actualLabel = "SenseVoice",
+                actualScope = AsrScopeTag.OFFLINE_SENSEVOICE,
+                reason = "test",
+                isAvailable = true,
+            ),
+            captureMode = AudioCaptureMode.IME_PIPE_PCM,
+            pcmSinkPipe = null,
+            supportsPostReleaseBatchFallback = true,
+        )
+
+        assertTrue(recorder.start(voiceTxnId = 99L, captureId = 88L, handle = handle, sinkPipeOverride = fakePipe))
+        Thread.sleep(150L)
+        recorder.stop(joinTimeoutMs = 1_000L)
+
+        val out = synchronized(captured) { captured.toByteArray() }
+        assertEquals("Only the post-startup frame should remain", 4, out.size)
+        val s0 = ((out[1].toInt() shl 8) or (out[0].toInt() and 0xFF)).toShort().toInt()
+        assertEquals("Quiet frame must be boosted by 3.8x in whisper mode", 3_800, s0)
+    }
 }

@@ -40,9 +40,19 @@ object MeetingMarkdownExporter {
         speakerNames: Map<String, String>,
         segments: List<MeetingSegment>,
         summary: String? = null,
+        speakerGenders: Map<String, SpeakerGender> = emptyMap(),
     ): String {
+        fun formatDisplayName(speakerId: String): String {
+            val base = speakerNames[speakerId]?.takeIf(String::isNotBlank) ?: speakerId
+            val gender = speakerGenders[speakerId] ?: SpeakerGender.UNKNOWN
+            return if (gender == SpeakerGender.UNKNOWN || base.contains('（') || base.contains('(')) {
+                base
+            } else {
+                "$base（${gender.displayTag}）"
+            }
+        }
         val dateHeader = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date(startedAtMillis))
-        val uniqueSpeakers = segments.map { speakerNames[it.speakerId]?.takeIf(String::isNotBlank) ?: it.speakerId }.distinct()
+        val uniqueSpeakers = segments.map { formatDisplayName(it.speakerId) }.distinct()
         return buildString {
             appendLine("# $title — $dateHeader")
             appendLine()
@@ -63,7 +73,7 @@ object MeetingMarkdownExporter {
             } else {
                 // Keep every speaker role strictly in its own paragraph.
                 segments.forEachIndexed { idx, seg ->
-                    val displaySpeaker = speakerNames[seg.speakerId]?.takeIf { it.isNotBlank() } ?: seg.speakerId
+                    val displaySpeaker = formatDisplayName(seg.speakerId)
                     val ts = formatTimestamp(seg.startOffsetMs)
                     appendLine("**[$ts] $displaySpeaker：**")
                     appendLine(seg.text.trim())

@@ -268,7 +268,8 @@ class SettingsAndAuditTest {
         server.start()
         try {
             val defaults = OverviewUiState.defaultOfflinePacks()
-            assertEquals(2, defaults.size)
+            assertEquals(3, defaults.size)
+            assertEquals(listOf("asr", "speaker", "slm"), defaults.map { it.id })
             for (pack in defaults) {
                 assertTrue("${pack.id} missing roleSummary", pack.roleSummary.isNotBlank())
                 assertTrue("${pack.id} missing pros", pack.pros.isNotBlank())
@@ -378,6 +379,69 @@ class SettingsAndAuditTest {
             gateway.bindScene(AiScene.VOICE_POST_PROCESS, RouteBinding.Provider("deepseek"))
             assertEquals(RouteBinding.Provider("deepseek"), gateway.getBinding(AiScene.THINK_REWRITE_ASK))
             assertEquals(RouteBinding.Provider("deepseek"), gateway.getBinding(AiScene.VOICE_POST_PROCESS))
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun speakerPackDownloadsWithoutAutoEnablingWorkerAndInvokesCleanupOnRemove() {
+        val tempDir = Files.createTempDirectory("typeneo_speaker_pack").toFile()
+        val server = MockWebServer()
+        server.start()
+        try {
+            val prefs = InMemoryPrefStore()
+            assertFalse(prefs.prefs.value.workerEnabled)
+            val registry = ModelPackRegistry(tempDir)
+            val downloader = ModelDownloader(registry)
+            val gateway = ByokGateway(
+                vault = InMemoryCredentialVault(),
+                prefsProvider = { prefs.prefs.value },
+            )
+            val payload = "campplus-onnx-fake".toByteArray(Charsets.UTF_8)
+            val sha256 = MessageDigest.getInstance("SHA-256")
+                .digest(payload)
+                .joinToString("") { "%02x".format(it) }
+            server.enqueue(MockResponse().setResponseCode(200).setBody(okio.Buffer().write(payload)))
+            val spec = ModelPackSpec(
+                packId = "3dspeaker_campplus_test",
+                kind = ModelPackKind.OFFLINE_SPEAKER_ID,
+                version = "1.0",
+                downloadUrl = server.url("/campplus.onnx").toString(),
+                fileName = "campplus.onnx",
+                expectedSha256Hex = sha256,
+                expectedBytes = payload.size.toLong(),
+            )
+            var removedCallbackCount = 0
+            val ctrl = OverviewSettingsController(
+                prefStore = prefs,
+                byokGateway = gateway,
+                dictRepository = InMemoryPersonalDictRepository(),
+                modelPackRegistry = registry,
+                modelDownloader = downloader,
+                packSpecsById = mapOf("speaker" to spec),
+                onSpeakerPackRemoved = { removedCallbackCount++ },
+            )
+
+            // Zero silent download policy blocks non-user initiated download
+            assertFalse(ctrl.requestOfflinePackDownload("speaker", userInitiated = false))
+            assertTrue(ctrl.downloadOfflinePack("speaker", userInitiated = false) is DownloadResult.Failed)
+            assertEquals(0, server.requestCount)
+
+            // User-initiated download succeeds and does NOT force workerEnabled = true
+            assertTrue(ctrl.requestOfflinePackDownload("speaker", userInitiated = true))
+            val res = ctrl.downloadOfflinePack("speaker", userInitiated = true)
+            assertTrue(res is DownloadResult.Success)
+            assertFalse("speaker pack must NOT auto-enable workerEnabled", prefs.prefs.value.workerEnabled)
+            assertTrue(registry.isKindReady(ModelPackKind.OFFLINE_SPEAKER_ID))
+            assertTrue(ctrl.state.value.offlinePacks.first { it.id == "speaker" }.downloaded)
+
+            // Removing speaker pack deletes file and invokes release callback
+            ctrl.removeOfflinePack("speaker")
+            assertEquals(1, removedCallbackCount)
+            assertFalse(registry.isKindReady(ModelPackKind.OFFLINE_SPEAKER_ID))
+            assertFalse(ctrl.state.value.offlinePacks.first { it.id == "speaker" }.downloaded)
         } finally {
             server.shutdown()
             tempDir.deleteRecursively()

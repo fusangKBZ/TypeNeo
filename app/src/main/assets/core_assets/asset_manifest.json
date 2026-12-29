@@ -3,7 +3,7 @@
   "binary_spec_version": 1,
   "xiaohe_syllable_count": 410,
   "endianness": "little",
-  "asset_release_id": "prod_v1",
+  "asset_release_id": "prod_v2_lm20m",
   "xiaohe_syllable_table_sha256": "75eb3d4dda3edaa495283649a7c82bb8965219483f50cabfa4a9176172f20592",
   "core_dict": {
     "magic": "TNDAT1",
@@ -19,9 +19,9 @@
     "format_version": 1,
     "order": 3,
     "file": "lm.tngm1",
-    "sha256": "0922e2d24335aed4ad5a7c09d3ca0bf3880a5e5485b05c9ce8398558ab48cbda",
+    "sha256": "2a99c9ac451d1c9adb0c957e37ff27eae4b1b35b363d4cd31914ad1d3a5871d5",
     "quantization": "q16_ln",
-    "size_bytes_trend_only": 4191544
+    "size_bytes_trend_only": 20200280
   },
   "neural_rerank": null,
   "scoring_reference": {

@@ -25,11 +25,13 @@ use crate::xiaohe_table::{
 };
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub const BEAM_WIDTH: usize = 48;
 pub const LONG_SENTENCE_BEAM_WIDTH: usize = 64;
 pub const MAX_WORD_SYLS: usize = 16;
-pub const MAX_EDGES_PER_SPAN: usize = 16;
+pub const MAX_EDGES_PER_SPAN: usize = 24;
+pub const MAX_EDGES_PER_SPAN_LONG: usize = 16;
 pub const MAX_SINGLE_CHAR_EDGES_PER_SPAN: usize = 48;
 pub const MAX_LOCKED_EDGES_PER_SPAN: usize = 200;
 pub const MAX_CANDIDATES: usize = 64;
@@ -237,8 +239,8 @@ struct LatticeEdge {
     start_slot: usize,
     end_slot: usize,
     word_id: u32,
-    text: String,
-    code: String,
+    text: Arc<str>,
+    code: Arc<str>,
     syllable_path: Vec<String>,
     touch_ln: f64,
     base_log_prob_ln: f64,
@@ -250,8 +252,8 @@ struct LatticeEdge {
 #[derive(Debug, Clone)]
 struct BeamWord {
     slot_range: SlotRange,
-    text: String,
-    code: String,
+    text: Arc<str>,
+    code: Arc<str>,
     source_flags: u32,
     allowed_flows: u32,
 }
@@ -259,7 +261,7 @@ struct BeamWord {
 #[derive(Debug, Clone)]
 struct BeamState {
     history_ids: Vec<u32>,
-    prev_word_text: Option<String>,
+    prev_word_text: Option<Arc<str>>,
     words: Vec<BeamWord>,
     syllable_path: Vec<String>,
     touch_ln: f64,
@@ -319,8 +321,8 @@ impl BeamState {
                         end: utf16_cursor + len,
                     },
                     host_utf16_range: None,
-                    text: bw.text.clone(),
-                    code: bw.code.clone(),
+                    text: bw.text.to_string(),
+                    code: bw.code.to_string(),
                     source_flags: bw.source_flags,
                     allowed_flows: bw.allowed_flows,
                 };
@@ -659,6 +661,7 @@ pub fn decode_beam_with_fuzzy(
                 pos: usize,
                 start: usize,
                 max_end: usize,
+                num_slots: usize,
                 touch_sum: f64,
                 code_buf: &mut String,
                 syl_buf: &mut Vec<String>,
@@ -697,26 +700,29 @@ pub fn decode_beam_with_fuzzy(
                         );
                         let end_slot = pos + 1;
                         let mut span_edges = Vec::new();
-                        for e in entries {
-                            if !edge_satisfies_pins(start, &e.text, pinned_chars) {
-                                continue;
+                        if !entries.is_empty() {
+                            let span_code: Arc<str> = Arc::from(code_buf.as_str());
+                            for e in entries {
+                                if !edge_satisfies_pins(start, &e.text, pinned_chars) {
+                                    continue;
+                                }
+                                if e.text.chars().count() != (end_slot - start) {
+                                    continue;
+                                }
+                                span_edges.push(LatticeEdge {
+                                    start_slot: start,
+                                    end_slot,
+                                    word_id: e.word_id,
+                                    text: Arc::from(e.text),
+                                    code: Arc::clone(&span_code),
+                                    syllable_path: syl_buf.clone(),
+                                    touch_ln: new_touch,
+                                    base_log_prob_ln: e.base_log_prob_ln as f64,
+                                    ext_bonus_ln: e.ext_bonus_ln as f64,
+                                    source_flags: e.source_flags,
+                                    allowed_flows: e.allowed_flows,
+                                });
                             }
-                            if e.text.chars().count() != (end_slot - start) {
-                                continue;
-                            }
-                            span_edges.push(LatticeEdge {
-                                start_slot: start,
-                                end_slot,
-                                word_id: e.word_id,
-                                text: e.text,
-                                code: code_buf.clone(),
-                                syllable_path: syl_buf.clone(),
-                                touch_ln: new_touch,
-                                base_log_prob_ln: e.base_log_prob_ln as f64,
-                                ext_bonus_ln: e.ext_bonus_ln as f64,
-                                source_flags: e.source_flags,
-                                allowed_flows: e.allowed_flows,
-                            });
                         }
                         if !span_edges.is_empty() {
                             span_edges.sort_by(|a, b| {
@@ -753,6 +759,8 @@ pub fn decode_beam_with_fuzzy(
                                 MAX_LOCKED_EDGES_PER_SPAN
                             } else if span_len == 1 {
                                 MAX_SINGLE_CHAR_EDGES_PER_SPAN
+                            } else if num_slots >= 6 {
+                                MAX_EDGES_PER_SPAN_LONG
                             } else {
                                 MAX_EDGES_PER_SPAN
                             };
@@ -765,6 +773,7 @@ pub fn decode_beam_with_fuzzy(
                             pos + 1,
                             start,
                             max_end,
+                            num_slots,
                             new_touch,
                             code_buf,
                             syl_buf,
@@ -789,6 +798,7 @@ pub fn decode_beam_with_fuzzy(
                 start,
                 start,
                 max_end,
+                num_slots,
                 0.0,
                 &mut code_buf,
                 &mut syl_buf,
@@ -808,7 +818,7 @@ pub fn decode_beam_with_fuzzy(
 
     // 3. Beam Search DP over slot positions 0..=num_slots
     let max_hist = (lm.order() as usize).saturating_sub(1);
-    let init_prev_text = prev_word.filter(|s| !s.is_empty()).map(str::to_string);
+    let init_prev_text: Option<Arc<str>> = prev_word.filter(|s| !s.is_empty()).map(Arc::from);
     let init_prev_wid = init_prev_text
         .as_deref()
         .and_then(|pw| overlay.core().word_id_for_text(pw))
@@ -937,8 +947,8 @@ pub fn decode_beam_with_fuzzy(
                         start: edge.start_slot as u32,
                         end: edge.end_slot as u32,
                     },
-                    text: edge.text.clone(),
-                    code: edge.code.clone(),
+                    text: Arc::clone(&edge.text),
+                    code: Arc::clone(&edge.code),
                     source_flags: edge.source_flags,
                     allowed_flows: edge.allowed_flows,
                 });
@@ -981,7 +991,7 @@ pub fn decode_beam_with_fuzzy(
 
                 beams[next_pos].push(BeamState {
                     history_ids: next_hist,
-                    prev_word_text: Some(edge.text.clone()),
+                    prev_word_text: Some(Arc::clone(&edge.text)),
                     words: next_words,
                     syllable_path: next_syls,
                     touch_ln,
@@ -1008,8 +1018,27 @@ pub fn decode_beam_with_fuzzy(
                     .then_with(|| a.words.len().cmp(&b.words.len()))
             });
             // Keep beam diversity by deduplicating identical (visible_text, history_ids) pairs.
-            let mut seen_key: HashSet<(String, Vec<u32>)> = HashSet::new();
-            beams[pos + 1].retain(|st| seen_key.insert((st.visible_text(), st.history_ids.clone())));
+            #[derive(Hash, Eq, PartialEq)]
+            enum DedupHistKey {
+                Inline([u32; 4], u8),
+                Heap(Vec<u32>),
+            }
+            impl DedupHistKey {
+                #[inline]
+                fn from_slice(ids: &[u32]) -> Self {
+                    if ids.len() <= 4 {
+                        let mut buf = [0u32; 4];
+                        buf[..ids.len()].copy_from_slice(ids);
+                        Self::Inline(buf, ids.len() as u8)
+                    } else {
+                        Self::Heap(ids.to_vec())
+                    }
+                }
+            }
+            let mut seen_key: HashSet<(String, DedupHistKey)> = HashSet::new();
+            beams[pos + 1].retain(|st| {
+                seen_key.insert((st.visible_text(), DedupHistKey::from_slice(&st.history_ids)))
+            });
             let beam_width = if num_slots >= 5 {
                 LONG_SENTENCE_BEAM_WIDTH
             } else {
@@ -1960,7 +1989,7 @@ mod tests {
             )
         };
         // Build synthetic dict with "xuan fu chuang" -> "悬浮窗", "xuan fu" -> "悬浮",
-        // and >20 single chars for "fu" so MAX_EDGES_PER_SPAN=16 truncation is tested.
+        // and >24 single chars for "fu" so bypassing MAX_EDGES_PER_SPAN=24 when locked is tested.
         let mut words: Vec<(String, TndatWordEntry)> = vec![
             mk("xrfuil", "悬浮窗", 3, -1.0),
             mk("xrfu", "悬浮", 2, -1.2),
@@ -1968,8 +1997,8 @@ mod tests {
             mk("xr", "悬", 1, -0.8),
             mk("il", "窗", 1, -0.6),
         ];
-        // Add 22 single-char entries for "fu"
-        for (idx, ch) in "浮夫父福富府复副付负服妇附赴肤腐辐傅覆赋缚抚".chars().enumerate() {
+        // Add 26 unique single-char entries for "fu"
+        for (idx, ch) in "浮夫父福富府复副付负服妇附赴肤腐辐傅覆赋缚抚伏符扶阜".chars().enumerate() {
             words.push(mk("fu", &ch.to_string(), 1, -1.0 - (idx as f32) * 0.05));
         }
         let vocab_n = next_id as usize;
@@ -2037,7 +2066,7 @@ mod tests {
         assert!(xf_pos.unwrap() < 6, "locked prefix '悬浮' must surface near top, got {:?}", xf_pos);
         assert_eq!(out.items[xf_pos.unwrap()].consumed_keys.end, 4);
 
-        // Case 2: single syllable "fu" locked -> ALL 22 single-char entries surfaced (> 16!)
+        // Case 2: single syllable "fu" locked -> ALL 26 single-char entries surfaced (> MAX_EDGES_PER_SPAN=24!)
         let keys1 = [
             KeyInput::PhysicalKey { ch: "f".into(), monotonic_ts_ms: 1 },
             KeyInput::PhysicalKey { ch: "u".into(), monotonic_ts_ms: 2 },
@@ -2054,7 +2083,7 @@ mod tests {
             .filter(|c| c.text.chars().count() == 1 && !c.is_en_whitelist)
             .map(|c| c.text.as_str())
             .collect();
-        assert!(single_chars.len() >= 22, "expected all 22 single chars for locked 'fu', got {}", single_chars.len());
+        assert!(single_chars.len() >= 26, "expected all 26 single chars for locked 'fu', got {}", single_chars.len());
     }
 
     #[test]
@@ -2767,5 +2796,136 @@ mod tests {
         assert_eq!(hh_en_out.items[2].text, "hh");
         assert!(hh_en_out.items[2].is_en_whitelist);
         assert_eq!(hh_en_out.default_candidate_id, Some(hh_en_out.items[0].candidate_id));
+    }
+
+    #[test]
+    fn adaptive_edge_cap_uses_24_short_and_16_long() {
+        use std::collections::BTreeMap;
+        use crate::binary_format::{
+            CommonHeader, TndatWordEntry, TngmFile, TngmQuantMode, TngmUnigram, FORMAT_VERSION_V1,
+            MAGIC_TNGM1, TNGM1_HEADER_SIZE,
+        };
+        use crate::overlay_trie::CoreDict;
+        use crate::xiaohe_table::xiaohe_table_sha256;
+
+        let special = vec![
+            TndatWordEntry { word_id: 0, text: "<unk>".into(), syllable_count: 0, base_log_prob_ln: -10.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 1, text: "<bos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 2, text: "<eos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+        ];
+        let mut next_id = 3u32;
+        let mut mk = |code: &str, text: &str, syls: u8, lp: f32| {
+            let id = next_id;
+            next_id += 1;
+            (
+                code.to_string(),
+                TndatWordEntry {
+                    word_id: id,
+                    text: text.to_string(),
+                    syllable_count: syls,
+                    base_log_prob_ln: lp,
+                    source_flags: SOURCE_CORE,
+                    allowed_flows: FLOW_LOCAL_DECODE,
+                },
+            )
+        };
+
+        let mut words: Vec<(String, TndatWordEntry)> = Vec::new();
+        let pairs = [
+            "你好", "尼豪", "你号", "尼好", "妮好", "泥好", "逆好", "拟好",
+            "匿好", "腻好", "霓好", "呢好", "倪好", "溺好", "睨好", "祢好",
+            "你浩", "你耗", "你毫", "你嚎", "你镐", "你蒿", "你蚝", "你貉",
+            "你皓", "你灏",
+        ];
+        for (idx, w) in pairs.iter().enumerate() {
+            words.push(mk("nihc", w, 2, -1.0 - (idx as f32) * 0.01));
+        }
+        for (code, ch) in [("de", "的"), ("me", "么"), ("ba", "吧"), ("ma", "吗")] {
+            words.push(mk(code, ch, 1, -0.5));
+        }
+        let vocab_n = next_id as usize;
+        let tndat = CoreDict::build_tndat_file(special, words);
+        let core = CoreDict::from_bytes(&tndat.encode()).unwrap();
+        let overlay = OverlayTrie::new(core, None);
+        let lm = TngmLm::from_file(TngmFile {
+            common: CommonHeader {
+                magic: MAGIC_TNGM1.into(),
+                format_version: FORMAT_VERSION_V1,
+                header_size: TNGM1_HEADER_SIZE as u32,
+                flags: 0,
+                payload_size: 0,
+                xiaohe_table_sha256: xiaohe_table_sha256(),
+            },
+            order: 2,
+            quant_mode: TngmQuantMode::F32Ln,
+            vocab_size: vocab_n as u32,
+            unk_word_id: 0,
+            bos_word_id: 1,
+            eos_word_id: 2,
+            quant_params: vec![],
+            unigrams: (0..vocab_n)
+                .map(|_| TngmUnigram {
+                    prob_ln: -2.0,
+                    bow_ln: 0.0,
+                })
+                .collect(),
+            higher_orders: vec![vec![]],
+            higher_order_counts: vec![0],
+            higher_order_slot_counts: vec![0],
+        });
+        let touch = TouchModel::default();
+        let cfg = SessionConfig::default();
+        let weights = ScoringWeights::default();
+
+        struct NoPersonal;
+        impl PersonalLookup for NoPersonal {
+            fn unigram_freq(&self, _: &str) -> f64 { 0.0 }
+            fn bigram_freq(&self, _: &str, _: &str) -> f64 { 0.0 }
+            fn penalty_count(&self, _: &str) -> f64 { 0.0 }
+            fn user_words_for_code(&self, _: &str) -> Vec<(String, f32, u32, u32)> { Vec::new() }
+            fn has_user_prefix(&self, _: &str) -> bool { false }
+        }
+
+        let mk_keys = |s: &str| -> Vec<KeyInput> {
+            s.chars()
+                .enumerate()
+                .map(|(i, c)| KeyInput::PhysicalKey {
+                    ch: c.to_string(),
+                    monotonic_ts_ms: (i + 1) as u64,
+                })
+                .collect()
+        };
+
+        // 4 slots (< 6): MAX_EDGES_PER_SPAN = 24
+        let out_short = decode_beam(
+            &mk_keys("nihcdeme"),
+            &cfg,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &overlay,
+            &lm,
+            &touch,
+            &NoPersonal,
+            &weights,
+        );
+        let short_full = out_short.items.iter().filter(|c| c.is_full_coverage).count();
+        assert_eq!(short_full, MAX_EDGES_PER_SPAN);
+
+        // 6 slots (>= 6): MAX_EDGES_PER_SPAN_LONG = 16
+        let out_long = decode_beam(
+            &mk_keys("nihcdemebama"),
+            &cfg,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &overlay,
+            &lm,
+            &touch,
+            &NoPersonal,
+            &weights,
+        );
+        let long_full = out_long.items.iter().filter(|c| c.is_full_coverage).count();
+        assert_eq!(long_full, MAX_EDGES_PER_SPAN_LONG);
     }
 }

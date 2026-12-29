@@ -48,7 +48,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import build_eval_v2 as bev2  # noqa: E402
 import build_prod_assets as bpa  # noqa: E402
 import corpus_dedup_v2 as cdv2  # noqa: E402
-from binary_compiler import sha256_hex  # noqa: E402
+from binary_compiler import sha256_hex, unpack_bigram_key  # noqa: E402
 from xiaohe_encoder import DEFAULT_XIAOHE_TABLE_PATH, XiaoheTable  # noqa: E402
 
 POOL_K = 8
@@ -171,7 +171,7 @@ def build_p2_train_and_eval_v3(
         for key, val in decoder.lm_maps[2].items():
             if not isinstance(key, int):
                 continue
-            w1_id, w2_id = int(key >> 32), int(key & 0xFFFFFFFF)
+            w1_id, w2_id = unpack_bigram_key(key)
             if w1_id < 3 or w2_id < 3 or w1_id >= len(we) or w2_id >= len(we):
                 continue
             w1 = str(we[w1_id]["text"])

@@ -210,6 +210,11 @@ def pack_bigram_key(w1: int, w2: int) -> int:
     return remap_sentinel_key(raw)
 
 
+def unpack_bigram_key(key: int) -> tuple[int, int]:
+    """Inverse of `pack_bigram_key(w1, w2)`: low 32 bits = w1 (prev), high 32 bits = w2 (cur)."""
+    return int(key & 0xFFFF_FFFF), int((key >> 32) & 0xFFFF_FFFF)
+
+
 def hash_ngram_key(word_ids: Sequence[int]) -> int:
     """Deterministic key encoding matching binary_format_spec.md §3.3."""
     if len(word_ids) == 2:

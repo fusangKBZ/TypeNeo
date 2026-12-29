@@ -9,6 +9,101 @@ import org.json.JSONObject
 import java.io.File
 
 /**
+ * Tracks recently used symbols persisted in `SharedPreferences` sorted by usage frequency
+ * descending, breaking ties by most recent timestamp descending.
+ */
+class RecentSymbolStore(
+    private val prefs: SharedPreferences? = null,
+    private val maxCount: Int = 48,
+) {
+    private data class Entry(var count: Int, var lastUsedMs: Long)
+
+    private val entries = LinkedHashMap<String, Entry>()
+
+    init {
+        loadFromPrefs()
+    }
+
+    @Synchronized
+    fun recordUse(symbol: String, nowMs: Long = System.currentTimeMillis()) {
+        if (symbol.isEmpty()) return
+        val existing = entries[symbol]
+        if (existing != null) {
+            existing.count += 1
+            existing.lastUsedMs = nowMs
+        } else {
+            entries[symbol] = Entry(count = 1, lastUsedMs = nowMs)
+        }
+        pruneLocked()
+        persistLocked()
+    }
+
+    @Synchronized
+    fun orderedSymbols(): List<String> =
+        entries.entries
+            .sortedWith(
+                compareByDescending<Map.Entry<String, Entry>> { it.value.count }
+                    .thenByDescending { it.value.lastUsedMs },
+            )
+            .map { it.key }
+
+    private fun pruneLocked() {
+        if (maxCount <= 0) {
+            entries.clear()
+            return
+        }
+        if (entries.size <= maxCount) return
+        val keep = entries.entries
+            .sortedWith(
+                compareByDescending<Map.Entry<String, Entry>> { it.value.count }
+                    .thenByDescending { it.value.lastUsedMs },
+            )
+            .take(maxCount)
+            .associate { it.key to it.value }
+        entries.clear()
+        entries.putAll(keep)
+    }
+
+    private fun loadFromPrefs() {
+        val raw = prefs?.getString(KEY_RECENT_SYMBOLS, null) ?: return
+        runCatching {
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val sym = keys.next()
+                val item = obj.optJSONObject(sym) ?: continue
+                val c = item.optInt("c", 0)
+                val t = item.optLong("t", 0L)
+                if (sym.isNotEmpty() && c > 0) {
+                    entries[sym] = Entry(count = c, lastUsedMs = t)
+                }
+            }
+            pruneLocked()
+        }
+    }
+
+    private fun persistLocked() {
+        val sp = prefs ?: return
+        runCatching {
+            val obj = JSONObject()
+            for ((sym, entry) in entries) {
+                obj.put(
+                    sym,
+                    JSONObject()
+                        .put("c", entry.count)
+                        .put("t", entry.lastUsedMs),
+                )
+            }
+            sp.edit().putString(KEY_RECENT_SYMBOLS, obj.toString()).apply()
+        }
+    }
+
+    companion object {
+        const val KEY_RECENT_SYMBOLS = "recent_symbols_v1"
+    }
+}
+
+/**
  * Display placement for the composing pinyin strip.
  * - [FIXED_SLOT]: reserves a constant 28dp slot at the top edge so the IME never jumps height.
  * - [INLINE_TOPBAR]: collapses the top slot permanently and embeds composing pinyin inside the 42dp TopBar.
@@ -16,6 +111,36 @@ import java.io.File
 enum class PinyinBarStyle(val label: String) {
     FIXED_SLOT("固定留白（防跳动）"),
     INLINE_TOPBAR("内嵌进顶栏（省空间）"),
+}
+
+/**
+ * Selectable on-device P3.5 ctx=24 FP16 neural reranker profile.
+ * - [FULL_6X384]: default winning bundle (`eval_v4` +14.58 pp, P95 ~14.5 ms).
+ * - [FAST_4X384]: optional lightweight bundle (`eval_v4` +10.42 pp, P95 ~6.6 ms).
+ */
+enum class RerankModelProfile(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String,
+) {
+    FULL_6X384(
+        id = "full_6x384",
+        label = "精准版 6×384（推荐）",
+        shortLabel = "精准版 6×384 · 24字 FP16",
+        subtitle = "24字长上下文精度 +14.58% · P95 ~14.5ms",
+    ),
+    FAST_4X384(
+        id = "fast_4x384",
+        label = "轻量版 4×384（极速）",
+        shortLabel = "轻量版 4×384 · 24字 FP16",
+        subtitle = "更低延迟与内存 · P95 ~6.6ms",
+    );
+
+    companion object {
+        fun fromStored(raw: String?): RerankModelProfile =
+            entries.firstOrNull { it.id == raw || it.name == raw } ?: FULL_6X384
+    }
 }
 
 /**
@@ -136,6 +261,18 @@ class ExtraImePrefsStore(
     )
     val offlineAsrMirrorBaseUrl: StateFlow<String> = _offlineAsrMirrorBaseUrl.asStateFlow()
 
+    private val _whisperPickupOn = MutableStateFlow(
+        prefs?.getBoolean(KEY_WHISPER_PICKUP_ON, false) ?: false,
+    )
+    val whisperPickupOn: StateFlow<Boolean> = _whisperPickupOn.asStateFlow()
+
+    private val _rerankModelProfile = MutableStateFlow(
+        RerankModelProfile.fromStored(prefs?.getString(KEY_RERANK_MODEL_PROFILE, null)),
+    )
+    val rerankModelProfile: StateFlow<RerankModelProfile> = _rerankModelProfile.asStateFlow()
+
+    val recentSymbolStore: RecentSymbolStore = RecentSymbolStore(prefs)
+
     init {
         // Ensure default fuzzy_pinyin.json exists on disk for Rust core on first run.
         fuzzyFile?.let { file ->
@@ -200,6 +337,16 @@ class ExtraImePrefsStore(
         prefs?.edit()?.putString(KEY_OFFLINE_ASR_MIRROR_URL, cleaned)?.apply()
     }
 
+    fun setWhisperPickupOn(enabled: Boolean) {
+        _whisperPickupOn.value = enabled
+        prefs?.edit()?.putBoolean(KEY_WHISPER_PICKUP_ON, enabled)?.apply()
+    }
+
+    fun setRerankModelProfile(profile: RerankModelProfile) {
+        _rerankModelProfile.value = profile
+        prefs?.edit()?.putString(KEY_RERANK_MODEL_PROFILE, profile.id)?.apply()
+    }
+
     fun updateFuzzyPinyin(transform: (FuzzyPinyinConfig) -> FuzzyPinyinConfig): FuzzyPinyinConfig {
         val next = transform(_fuzzyPinyin.value)
         _fuzzyPinyin.value = next
@@ -219,6 +366,8 @@ class ExtraImePrefsStore(
         const val KEY_DAILY_HOTWORDS_COUNT = "daily_hotwords_count"
         const val KEY_DAILY_HOTWORDS_URL = "daily_hotwords_url"
         const val KEY_OFFLINE_ASR_MIRROR_URL = "offline_asr_mirror_base_url"
+        const val KEY_WHISPER_PICKUP_ON = "whisper_pickup_on"
+        const val KEY_RERANK_MODEL_PROFILE = "extra_rerank_model_profile"
         const val DEFAULT_SOUND_VOLUME = 0.55f
         const val DEFAULT_HAPTIC_STRENGTH = 0.32f
 

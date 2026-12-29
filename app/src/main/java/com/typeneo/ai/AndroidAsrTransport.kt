@@ -14,6 +14,7 @@ import com.typeneo.contracts.AsrStreamListener
 import com.typeneo.contracts.ProviderConfig
 import com.typeneo.contracts.worker.IAiWorkerService
 import com.typeneo.contracts.worker.IAsrWorkerCallback
+import com.typeneo.ime.voice.PcmAudioPreProcessor
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -305,6 +306,9 @@ class AndroidAsrSessionTransport(
     private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val asrModelOverrideProvider: (providerId: String) -> String? = { null },
     private val fallbackAsrModelOverrideProvider: (providerId: String) -> String? = { null },
+    private val whisperModeProvider: () -> Boolean = { false },
+    private val audioCompressor: AudioUploadCompressor? = AndroidAacAudioCompressor,
+    private val normalizeQuietPcm: Boolean = true,
 ) : AsrSessionTransport {
 
     private data class SystemSession(
@@ -860,12 +864,25 @@ class AndroidAsrSessionTransport(
             return
         }
 
+        val effectivePcm = if (normalizeQuietPcm) {
+            PcmAudioPreProcessor.normalizePcm16Le(pcmBytes, SAMPLE_RATE_HZ, whisperModeProvider())
+        } else {
+            pcmBytes
+        }
+        val kind = resolveCloudAsrKind(provider, asrModel)
+        val supportsM4a = supportsM4aUpload(kind)
+        val m4aBytes = if (supportsM4a) {
+            audioCompressor?.compressPcmToM4aOrNull(effectivePcm, SAMPLE_RATE_HZ)
+        } else {
+            null
+        }
         val wavBytes = buildWavBytes(
-            pcmBytes = pcmBytes,
+            pcmBytes = effectivePcm,
             sampleRateHz = SAMPLE_RATE_HZ,
             channelCount = CHANNEL_COUNT,
             bitsPerSample = PCM_BIT_DEPTH,
         )
+        val uploadAsM4a = m4aBytes != null
 
         val request = try {
             buildCloudAsrRequest(
@@ -875,6 +892,7 @@ class AndroidAsrSessionTransport(
                 wavBytes = wavBytes,
                 hotwords = hotwords,
                 requestSpeakerInfo = false,
+                m4aBytes = m4aBytes,
             )
         } catch (e: DeepSeekPayloadTooLargeException) {
             bufferedPcmBySession.remove(key)
@@ -910,7 +928,29 @@ class AndroidAsrSessionTransport(
         }
 
         try {
-            call.execute().use { response ->
+            var activeResponse = call.execute()
+            try {
+                if (session.terminated.get()) return
+                if (!activeResponse.isSuccessful && uploadAsM4a && (activeResponse.code == 400 || activeResponse.code == 415)) {
+                    activeResponse.close()
+                    val wavRetryRequest = buildCloudAsrRequest(
+                        provider = provider,
+                        apiKey = apiKey,
+                        asrModel = asrModel,
+                        wavBytes = wavBytes,
+                        hotwords = hotwords,
+                        requestSpeakerInfo = false,
+                        m4aBytes = null,
+                    )
+                    val retryCall = httpClient.newCall(wavRetryRequest)
+                    session.httpCall = retryCall
+                    if (session.terminated.get()) {
+                        retryCall.cancel()
+                        return
+                    }
+                    activeResponse = retryCall.execute()
+                }
+                val response = activeResponse
                 if (session.terminated.get()) return
                 if (!response.isSuccessful) {
                     val errorKind = ByokGateway.mapHttpStatusToErrorKind(response.code)
@@ -926,7 +966,7 @@ class AndroidAsrSessionTransport(
                     return
                 }
 
-                val doubaoStatus = if (resolveCloudAsrKind(provider, asrModel) == CloudAsrProviderKind.DOUBAO_FLASH) {
+                val doubaoStatus = if (kind == CloudAsrProviderKind.DOUBAO_FLASH) {
                     response.header("X-Api-Status-Code")?.takeIf { it.isNotBlank() && it != "20000000" }
                 } else {
                     null
@@ -969,6 +1009,8 @@ class AndroidAsrSessionTransport(
                         monotonicClockMs(),
                     )
                 }
+            } finally {
+                runCatching { activeResponse.close() }
             }
         } catch (e: IOException) {
             if (isFallback) bufferedPcmBySession.remove(key)
@@ -996,6 +1038,10 @@ class AndroidAsrSessionTransport(
         wavBytes: ByteArray,
         providerId: String,
         hotwords: List<String> = emptyList(),
+        modelIdOverride: String? = null,
+        requestSpeakerInfo: Boolean = true,
+        callTimeoutMs: Long? = null,
+        alreadyNormalized: Boolean = false,
     ): Result<AsrTranscribeResult> {
         if (wavBytes.isEmpty()) {
             return Result.failure(IllegalArgumentException("EMPTY_AUDIO"))
@@ -1005,46 +1051,93 @@ class AndroidAsrSessionTransport(
             return Result.failure(IllegalStateException("${auth.errorKind}: ${auth.detail}"))
         }
         val (provider, apiKey) = auth as CredentialAuthResult.Authorized
-        val asrModel = asrModelOverrideProvider(providerId)?.takeIf { it.isNotBlank() }
+        val asrModel = modelIdOverride?.takeIf { it.isNotBlank() }
+            ?: asrModelOverrideProvider(providerId)?.takeIf { it.isNotBlank() }
             ?: provider.asrModelId?.takeIf { it.isNotBlank() }
             ?: return Result.failure(IllegalStateException("UNSUPPORTED_ASR: Provider '$providerId' has no asrModelId"))
+
+        val client = if (callTimeoutMs != null) {
+            httpClient.newBuilder()
+                .callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+        } else {
+            httpClient
+        }
+
+        val kind = resolveCloudAsrKind(provider, asrModel)
+        val extractedPcm = extractPcm16FromWavOrNull(wavBytes)
+        val effectivePcm = if (extractedPcm != null) {
+            if (!alreadyNormalized && normalizeQuietPcm) {
+                PcmAudioPreProcessor.normalizePcm16Le(extractedPcm, SAMPLE_RATE_HZ, whisperModeProvider())
+            } else {
+                extractedPcm
+            }
+        } else {
+            null
+        }
+        val effectiveWav = if (effectivePcm != null && extractedPcm != null && effectivePcm !== extractedPcm) {
+            buildWavBytes(effectivePcm, SAMPLE_RATE_HZ, CHANNEL_COUNT, PCM_BIT_DEPTH)
+        } else {
+            wavBytes
+        }
+        val m4aBytes = if (effectivePcm != null && supportsM4aUpload(kind)) {
+            audioCompressor?.compressPcmToM4aOrNull(effectivePcm, SAMPLE_RATE_HZ)
+        } else {
+            null
+        }
 
         return try {
             val request = buildCloudAsrRequest(
                 provider = provider,
                 apiKey = apiKey,
                 asrModel = asrModel,
-                wavBytes = wavBytes,
+                wavBytes = effectiveWav,
                 hotwords = hotwords,
-                requestSpeakerInfo = true,
+                requestSpeakerInfo = requestSpeakerInfo,
+                m4aBytes = m4aBytes,
             )
-            httpClient.newCall(request).execute().use { response ->
+            var activeResp = client.newCall(request).execute()
+            try {
+                // Retry once with WAV when an M4A upload is rejected with HTTP 400 or 415.
+                if (!activeResp.isSuccessful && m4aBytes != null && (activeResp.code == 400 || activeResp.code == 415)) {
+                    activeResp.close()
+                    val wavRetryReq = buildCloudAsrRequest(
+                        provider = provider,
+                        apiKey = apiKey,
+                        asrModel = asrModel,
+                        wavBytes = effectiveWav,
+                        hotwords = hotwords,
+                        requestSpeakerInfo = requestSpeakerInfo,
+                        m4aBytes = null,
+                    )
+                    activeResp = client.newCall(wavRetryReq).execute()
+                }
+                // MiniMax verbose_json graceful fallback to json if server rejects verbose_json
+                if (!activeResp.isSuccessful &&
+                    requestSpeakerInfo &&
+                    kind == CloudAsrProviderKind.MINIMAX &&
+                    activeResp.code == 400
+                ) {
+                    activeResp.close()
+                    val retryReq = buildCloudAsrRequest(
+                        provider = provider,
+                        apiKey = apiKey,
+                        asrModel = asrModel,
+                        wavBytes = effectiveWav,
+                        hotwords = hotwords,
+                        requestSpeakerInfo = false,
+                        m4aBytes = null,
+                    )
+                    activeResp = client.newCall(retryReq).execute()
+                }
+
+                val response = activeResp
                 val bodyText = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    // MiniMax verbose_json graceful fallback to json if server rejects verbose_json
-                    if (resolveCloudAsrKind(provider, asrModel) == CloudAsrProviderKind.MINIMAX && response.code == 400) {
-                        val retryReq = buildCloudAsrRequest(
-                            provider = provider,
-                            apiKey = apiKey,
-                            asrModel = asrModel,
-                            wavBytes = wavBytes,
-                            hotwords = hotwords,
-                            requestSpeakerInfo = false,
-                        )
-                        httpClient.newCall(retryReq).execute().use { retryResp ->
-                            if (!retryResp.isSuccessful) {
-                                return Result.failure(IOException("CLOUD_ASR_HTTP_${retryResp.code}: ${retryResp.message}"))
-                            }
-                            val retryBody = retryResp.body?.string().orEmpty()
-                            val parsed = parseCloudAsrResponse(provider, asrModel, retryBody)
-                                ?: return Result.failure(IOException("CLOUD_ASR_INVALID_RESPONSE"))
-                            return Result.success(parsed)
-                        }
-                    }
                     val errorKind = ByokGateway.mapHttpStatusToErrorKind(response.code)
                     return Result.failure(IOException("CLOUD_ASR_HTTP_${response.code} ($errorKind): ${response.message}"))
                 }
-                val doubaoStatus = if (resolveCloudAsrKind(provider, asrModel) == CloudAsrProviderKind.DOUBAO_FLASH) {
+                val doubaoStatus = if (kind == CloudAsrProviderKind.DOUBAO_FLASH) {
                     response.header("X-Api-Status-Code")?.takeIf { it.isNotBlank() && it != "20000000" }
                 } else {
                     null
@@ -1055,6 +1148,8 @@ class AndroidAsrSessionTransport(
                 val parsed = parseCloudAsrResponse(provider, asrModel, bodyText)
                     ?: return Result.failure(IOException("CLOUD_ASR_INVALID_RESPONSE"))
                 Result.success(parsed)
+            } finally {
+                runCatching { activeResp.close() }
             }
         } catch (e: Throwable) {
             Result.failure(e)
@@ -1093,7 +1188,87 @@ class AndroidAsrSessionTransport(
         const val MAX_FALLBACK_PCM_BYTES = 16 * 1024 * 1024
         private const val PIPE_READ_BUFFER_SIZE = 4096
         private val WAV_MEDIA_TYPE = "audio/wav".toMediaType()
+        private val MP4_MEDIA_TYPE = "audio/mp4".toMediaType()
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        internal fun supportsM4aUpload(kind: CloudAsrProviderKind): Boolean = when (kind) {
+            CloudAsrProviderKind.SILICONFLOW,
+            CloudAsrProviderKind.MINIMAX,
+            CloudAsrProviderKind.OPENAI_COMPAT,
+            -> true
+            CloudAsrProviderKind.DEEPSEEK_ASR,
+            CloudAsrProviderKind.DOUBAO_FLASH,
+            CloudAsrProviderKind.DASHSCOPE_QWEN3,
+            -> false
+        }
+
+        internal fun extractPcm16FromWavOrNull(wavBytes: ByteArray): ByteArray? {
+            if (wavBytes.size <= WAV_HEADER_SIZE_BYTES) return null
+            if (wavBytes[0] != 'R'.code.toByte() ||
+                wavBytes[1] != 'I'.code.toByte() ||
+                wavBytes[2] != 'F'.code.toByte() ||
+                wavBytes[3] != 'F'.code.toByte() ||
+                wavBytes[8] != 'W'.code.toByte() ||
+                wavBytes[9] != 'A'.code.toByte() ||
+                wavBytes[10] != 'V'.code.toByte() ||
+                wavBytes[11] != 'E'.code.toByte()
+            ) {
+                return null
+            }
+            var offset = 12
+            var fmtValid = false
+            var dataStart = -1
+            var dataEnd = -1
+            val buf = ByteBuffer.wrap(wavBytes).order(ByteOrder.LITTLE_ENDIAN)
+            while (offset + 8 <= wavBytes.size) {
+                val chunkSize = buf.getInt(offset + 4).toLong() and 0xFFFF_FFFFL
+                val payloadStart = offset + 8
+                val isFmt = wavBytes[offset] == 'f'.code.toByte() &&
+                    wavBytes[offset + 1] == 'm'.code.toByte() &&
+                    wavBytes[offset + 2] == 't'.code.toByte() &&
+                    wavBytes[offset + 3] == ' '.code.toByte()
+                val isData = wavBytes[offset] == 'd'.code.toByte() &&
+                    wavBytes[offset + 1] == 'a'.code.toByte() &&
+                    wavBytes[offset + 2] == 't'.code.toByte() &&
+                    wavBytes[offset + 3] == 'a'.code.toByte()
+
+                if (isFmt) {
+                    if (chunkSize < 16L || payloadStart.toLong() + 16L > wavBytes.size.toLong()) {
+                        return null
+                    }
+                    val audioFormat = buf.getShort(payloadStart).toInt() and 0xFFFF
+                    val numChannels = buf.getShort(payloadStart + 2).toInt() and 0xFFFF
+                    val sampleRate = buf.getInt(payloadStart + 4)
+                    val bitsPerSample = buf.getShort(payloadStart + 14).toInt() and 0xFFFF
+                    if (audioFormat != 1 ||
+                        numChannels != CHANNEL_COUNT ||
+                        sampleRate != SAMPLE_RATE_HZ ||
+                        bitsPerSample != PCM_BIT_DEPTH
+                    ) {
+                        return null
+                    }
+                    fmtValid = true
+                } else if (isData) {
+                    if (payloadStart >= wavBytes.size) return null
+                    val end = minOf(wavBytes.size.toLong(), payloadStart.toLong() + chunkSize).toInt()
+                    if (end <= payloadStart) return null
+                    dataStart = payloadStart
+                    dataEnd = end
+                }
+
+                if (fmtValid && dataStart >= 0) {
+                    return wavBytes.copyOfRange(dataStart, dataEnd)
+                }
+                val next = payloadStart.toLong() + chunkSize + (chunkSize and 1L)
+                if (next <= offset.toLong() || next > wavBytes.size.toLong()) break
+                offset = next.toInt()
+            }
+            return if (fmtValid && dataStart >= 0 && dataEnd > dataStart) {
+                wavBytes.copyOfRange(dataStart, dataEnd)
+            } else {
+                null
+            }
+        }
 
         class DeepSeekPayloadTooLargeException(message: String) : IOException(message)
 
@@ -1144,6 +1319,7 @@ class AndroidAsrSessionTransport(
             wavBytes: ByteArray,
             hotwords: List<String>,
             requestSpeakerInfo: Boolean,
+            m4aBytes: ByteArray? = null,
         ): Request {
             val normalized = ByokGateway.normalizeBaseUrl(provider.baseUrl)
             val kind = resolveCloudAsrKind(provider, asrModel)
@@ -1264,12 +1440,16 @@ class AndroidAsrSessionTransport(
                         CloudAsrProviderKind.MINIMAX -> asrModel.ifBlank { "asr-1.0" }
                         else -> asrModel
                     }
+                    val useM4a = m4aBytes != null && m4aBytes.isNotEmpty()
+                    val fileName = if (useM4a) "audio.m4a" else "audio.wav"
+                    val fileBytes = if (useM4a) m4aBytes!! else wavBytes
+                    val fileMediaType = if (useM4a) MP4_MEDIA_TYPE else WAV_MEDIA_TYPE
                     val multipartBuilder = MultipartBody.Builder()
                         .setType(MultipartBody.FORM)
                         .addFormDataPart(
                             "file",
-                            "audio.wav",
-                            wavBytes.toRequestBody(WAV_MEDIA_TYPE),
+                            fileName,
+                            fileBytes.toRequestBody(fileMediaType),
                         )
                         .addFormDataPart("model", modelToUse)
                     if (isMiniMax) {
@@ -1512,6 +1692,7 @@ class AndroidAsrSessionTransport(
         }
 
         fun defaultCloudAsrHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectionPool(okhttp3.ConnectionPool(6, 5, TimeUnit.MINUTES))
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)

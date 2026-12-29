@@ -35,7 +35,7 @@ REPO_ROOT = PIPELINE_DIR.parent
 if str(PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(PIPELINE_DIR))
 
-from binary_compiler import DEFAULT_MANIFEST_SCHEMA_PATH, sha256_hex, validate_manifest
+from binary_compiler import DEFAULT_MANIFEST_SCHEMA_PATH, sha256_hex, unpack_bigram_key, validate_manifest
 
 POOL_TOP_K_FULL_ONLY = 8
 POOL_BOUNDARY_STRICT = True
@@ -463,6 +463,7 @@ def build_neural_rerank_manifest_block(
     layers: int = 6,
     hidden_dim: int = 384,
     max_context_tokens: int = 64,
+    max_prev_ctx_chars: int = 8,
 ) -> dict[str, object]:
     """Build a self-describing `neural_rerank` block matching `asset_manifest.schema.json`."""
     if runtime not in ("onnxruntime", "mnn", "llama_cpp"):
@@ -478,6 +479,7 @@ def build_neural_rerank_manifest_block(
         "layers": int(layers),
         "hidden_dim": int(hidden_dim),
         "max_context_tokens": int(max_context_tokens),
+        "max_prev_ctx_chars": int(max(1, min(32, max_prev_ctx_chars))),
         "pool_top_k_full_only": POOL_TOP_K_FULL_ONLY,
         "pool_boundary_strict": POOL_BOUNDARY_STRICT,
         "size_bytes_trend_only": len(model_bytes),
@@ -675,6 +677,7 @@ def main() -> int:
     parser.add_argument("--hidden-dim", type=int, default=128)
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--max-context-tokens", type=int, default=64)
+    parser.add_argument("--max-prev-ctx-chars", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=6)
     parser.add_argument("--pretrain-corpus-samples", type=int, default=0, help="Open-source ZH Wikipedia sentences for causal LM pre-training (0=skip)")
     parser.add_argument("--pretrain-corpus-file", type=Path, default=None, help="Plain UTF-8 lines corpus file produced by corpus_dedup_v2.py")
@@ -712,6 +715,7 @@ def main() -> int:
             hidden_dim=args.hidden_dim,
             num_heads=args.num_heads,
             max_context_tokens=args.max_context_tokens,
+            max_prev_ctx_chars=args.max_prev_ctx_chars,
             epochs=args.epochs,
             pretrain_corpus_samples=args.pretrain_corpus_samples,
             pretrain_corpus_file=args.pretrain_corpus_file,
@@ -771,7 +775,12 @@ class CharVocab:
     BOS = "<bos>"
     EOS = "<eos>"
 
-    def __init__(self, tokens: Sequence[str], max_context_tokens: int = 64) -> None:
+    def __init__(
+        self,
+        tokens: Sequence[str],
+        max_context_tokens: int = 64,
+        max_prev_ctx_chars: int = 8,
+    ) -> None:
         specials = [self.PAD, self.UNK, self.BOS, self.EOS]
         dedup: list[str] = list(specials)
         seen = set(specials)
@@ -786,6 +795,7 @@ class CharVocab:
         self.bos_id = 2
         self.eos_id = 3
         self.max_context_tokens = int(max_context_tokens)
+        self.max_prev_ctx_chars = max(1, min(32, int(max_prev_ctx_chars)))
 
     def __len__(self) -> int:
         return len(self.id_to_token)
@@ -793,7 +803,11 @@ class CharVocab:
     def encode_candidate(self, text: str, context_prev: str = "") -> tuple[list[int], list[int]]:
         """Encode `[<bos>, ctx..., cand..., <eos>]` padded/truncated to >= 2 tokens."""
         max_body = max(1, self.max_context_tokens - 2)
-        ctx_chars = list(context_prev)[-min(8, max_body // 3) :] if context_prev else []
+        ctx_cap = min(
+            self.max_prev_ctx_chars,
+            max_body // 2 if self.max_prev_ctx_chars > 8 else max_body // 3,
+        )
+        ctx_chars = list(context_prev)[-ctx_cap:] if (context_prev and ctx_cap > 0) else []
         cand_chars = list(text)
         body = (ctx_chars + cand_chars)[-max_body:]
         ids = [self.bos_id] + [self.token_to_id.get(ch, self.unk_id) for ch in body] + [self.eos_id]
@@ -818,6 +832,7 @@ class CharVocab:
             "bos_id": self.bos_id,
             "eos_id": self.eos_id,
             "max_context_tokens": self.max_context_tokens,
+            "max_prev_ctx_chars": self.max_prev_ctx_chars,
             "vocab_size": len(self.id_to_token),
             "tokens": self.id_to_token,
         }
@@ -825,7 +840,11 @@ class CharVocab:
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> "CharVocab":
         tokens = [str(t) for t in data["tokens"]]
-        return cls(tokens[4:], max_context_tokens=int(data.get("max_context_tokens", 64)))
+        return cls(
+            tokens[4:],
+            max_context_tokens=int(data.get("max_context_tokens", 64)),
+            max_prev_ctx_chars=int(data.get("max_prev_ctx_chars", 8)),
+        )
 
 
 def build_char_causal_lm_reranker(
@@ -1282,7 +1301,7 @@ def _mine_extra_disjoint_ctx_bigram_groups(
         for key, val in decoder.lm_maps[2].items():
             if not isinstance(key, int):
                 continue
-            w1_id, w2_id = int(key >> 32), int(key & 0xFFFFFFFF)
+            w1_id, w2_id = unpack_bigram_key(key)
             if w1_id < 3 or w2_id < 3 or w1_id >= len(we) or w2_id >= len(we):
                 continue
             w1 = str(we[w1_id]["text"])
@@ -1533,6 +1552,7 @@ def _convert_fp32_to_fp16_safe(fp32_model):
                 fp16_consumers.setdefault(inp, []).append(n)
 
     def _restore_init_or_const_to_float(tname: str) -> None:
+        restored = False
         if tname in fp16_init_map:
             init = fp16_init_map[tname]
             if init.data_type == onnx.TensorProto.FLOAT16:
@@ -1541,6 +1561,7 @@ def _convert_fp32_to_fp16_safe(fp32_model):
                 else:
                     arr = numpy_helper.to_array(init).astype(np.float32)
                     init.CopyFrom(numpy_helper.from_array(arr, name=tname))
+                restored = True
         elif tname in fp16_const_map:
             cnode = fp16_const_map[tname]
             for a in cnode.attribute:
@@ -1550,6 +1571,15 @@ def _convert_fp32_to_fp16_safe(fp32_model):
                     else:
                         arr = numpy_helper.to_array(a.t).astype(np.float32)
                         a.t.CopyFrom(numpy_helper.from_array(arr, name=a.t.name))
+                    restored = True
+        if restored:
+            for vi in graph.value_info:
+                if (
+                    vi.name == tname
+                    and vi.type.HasField("tensor_type")
+                    and vi.type.tensor_type.elem_type == onnx.TensorProto.FLOAT16
+                ):
+                    vi.type.tensor_type.elem_type = onnx.TensorProto.FLOAT
 
     def _is_only_tail_consumer(tname: str, skip_node=None) -> bool:
         return all(
@@ -1587,6 +1617,9 @@ def _convert_fp32_to_fp16_safe(fp32_model):
         n = graph.node[idx_n]
         if n.op_type == "Cast" and all(o not in used_tensors for o in n.output):
             del graph.node[idx_n]
+    for vi_i in range(len(graph.value_info) - 1, -1, -1):
+        if graph.value_info[vi_i].name not in used_tensors:
+            del graph.value_info[vi_i]
 
     # 6. Collapse Cast(to=FLOAT16) -> Cast(to=FLOAT) round-trips introduced by
     #    onnxconverter_common at fan-out points inside the blocked FP32 tail
@@ -1676,7 +1709,7 @@ def _convert_fp32_to_fp16_safe(fp32_model):
                 if id(c) not in seen_ls:
                     q_ls.append(c)
 
-    onnx.checker.check_model(fp16_model)
+    onnx.checker.check_model(fp16_model, full_check=True)
     for out_vi in fp16_model.graph.output:
         if out_vi.name in fp32_float_outputs:
             assert out_vi.type.tensor_type.elem_type == onnx.TensorProto.FLOAT, (
@@ -1720,6 +1753,7 @@ def train_and_export_neural_reranker(
     hidden_dim: int = 128,
     num_heads: int = 4,
     max_context_tokens: int = 64,
+    max_prev_ctx_chars: int = 8,
     epochs: int = 6,
     pretrain_corpus_samples: int = 0,
     pretrain_corpus_file: Path | None = None,
@@ -2106,12 +2140,17 @@ def train_and_export_neural_reranker(
                 f"Stage A checkpoint vocab max_context_tokens mismatch: "
                 f"{vocab.max_context_tokens} != {max_context_tokens}"
             )
+        vocab.max_prev_ctx_chars = max(1, min(32, int(max_prev_ctx_chars)))
     else:
         train_extra_chars: list[str] = []
         for g in train_combined:
             train_extra_chars.extend(list(g.target_text))
             train_extra_chars.extend(list(g.context_prev))
-        vocab = CharVocab(list(vocab_seed_chars) + train_extra_chars, max_context_tokens=max_context_tokens)
+        vocab = CharVocab(
+            list(vocab_seed_chars) + train_extra_chars,
+            max_context_tokens=max_context_tokens,
+            max_prev_ctx_chars=max_prev_ctx_chars,
+        )
 
     model = build_char_causal_lm_reranker(
         vocab_size=len(vocab),
@@ -2695,6 +2734,7 @@ def train_and_export_neural_reranker(
         "hidden_dim": int(hidden_dim),
         "num_heads": int(num_heads),
         "max_context_tokens": int(max_context_tokens),
+        "max_prev_ctx_chars": int(max(1, min(32, max_prev_ctx_chars))),
         "pool_top_k_full_only": POOL_TOP_K_FULL_ONLY,
         "pool_boundary_strict": POOL_BOUNDARY_STRICT,
         "size_bytes_trend_only": int(canonical_var["size_bytes"]),
@@ -2789,6 +2829,7 @@ def train_and_export_neural_reranker(
             "hidden_dim": int(hidden_dim),
             "num_heads": int(num_heads),
             "max_context_tokens": int(max_context_tokens),
+            "max_prev_ctx_chars": int(max(1, min(32, max_prev_ctx_chars))),
             "vocab_size": len(vocab),
         },
         "split_sizes": {k: len(v) for k, v in splits.items()},

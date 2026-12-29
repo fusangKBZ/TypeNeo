@@ -44,4 +44,34 @@ class FloatCapsuleSensitiveSuppressionTest {
         assertEquals(CapsuleSyncState.VISIBLE, controller.sync(suppressForSensitiveInput = false))
         assertTrue(host.isShowing)
     }
+
+    @Test
+    fun computeFloatingIconTuckOffsetPxFollowsDockAndDragState() {
+        val sizePx = 100
+        assertEquals(
+            52f,
+            computeFloatingIconTuckOffsetPx(sizePx = sizePx, dockedRight = true, dragging = false),
+            0.001f,
+        )
+        assertEquals(
+            -52f,
+            computeFloatingIconTuckOffsetPx(sizePx = sizePx, dockedRight = false, dragging = false),
+            0.001f,
+        )
+        assertEquals(
+            0f,
+            computeFloatingIconTuckOffsetPx(sizePx = sizePx, dockedRight = true, dragging = true),
+            0.001f,
+        )
+        assertEquals(
+            0f,
+            computeFloatingIconTuckOffsetPx(sizePx = sizePx, dockedRight = false, dragging = true),
+            0.001f,
+        )
+        assertEquals(
+            0f,
+            computeFloatingIconTuckOffsetPx(sizePx = 0, dockedRight = false, dragging = false),
+            0.0f,
+        )
+    }
 }

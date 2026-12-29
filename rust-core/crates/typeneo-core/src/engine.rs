@@ -715,8 +715,10 @@ impl ExportSnapshotHandle {
     }
 }
 
+const RERANK_DEBOUNCE_MS: u64 = 45;
+
 struct AsyncRerankQueue {
-    pending_targets: HashMap<InputTarget, Weak<Mutex<SessionInner>>>,
+    pending_targets: HashMap<InputTarget, (Weak<Mutex<SessionInner>>, std::time::Instant)>,
     shutdown: bool,
 }
 
@@ -780,15 +782,30 @@ impl AsyncRerankDispatcher {
                 loop {
                     let item = {
                         let mut q = lock.lock().unwrap();
-                        while q.pending_targets.is_empty() && !q.shutdown {
-                            q = cvar.wait(q).unwrap();
+                        loop {
+                            if q.shutdown {
+                                return;
+                            }
+                            if q.pending_targets.is_empty() {
+                                q = cvar.wait(q).unwrap();
+                                continue;
+                            }
+                            let now = std::time::Instant::now();
+                            let earliest = q
+                                .pending_targets
+                                .iter()
+                                .map(|(&t, (_, ready_at))| (t, *ready_at))
+                                .min_by_key(|(_, ready_at)| *ready_at)
+                                .unwrap();
+                            if earliest.1 <= now {
+                                let (weak_session, _) =
+                                    q.pending_targets.remove(&earliest.0).unwrap();
+                                break (earliest.0, weak_session);
+                            }
+                            let wait_dur = earliest.1.saturating_duration_since(now);
+                            let (next_q, _) = cvar.wait_timeout(q, wait_dur).unwrap();
+                            q = next_q;
                         }
-                        if q.shutdown {
-                            break;
-                        }
-                        let target = *q.pending_targets.keys().next().unwrap();
-                        let weak_session = q.pending_targets.remove(&target).unwrap();
-                        (target, weak_session)
                     };
                     let (target, weak_session) = item;
                     let Some(core_arc) = weak_core.upgrade() else {
@@ -796,7 +813,22 @@ impl AsyncRerankDispatcher {
                     };
                     let maybe_job = {
                         let mut st = core_arc.lock().unwrap();
-                        st.rerank_scheduler.take_next_job(target)
+                        let stale_rev = match weak_session.upgrade() {
+                            Some(session_arc) => {
+                                let s = session_arc.lock().unwrap();
+                                st.rerank_scheduler
+                                    .pending_input_rev(target)
+                                    .map(|rev| rev != s.input_rev)
+                                    .unwrap_or(false)
+                            }
+                            None => true,
+                        };
+                        if stale_rev {
+                            st.rerank_scheduler.cancel_target(target);
+                            None
+                        } else {
+                            st.rerank_scheduler.take_next_job(target)
+                        }
                     };
                     let Some(job) = maybe_job else {
                         continue;
@@ -863,9 +895,17 @@ impl AsyncRerankDispatcher {
             if q.shutdown {
                 return;
             }
-            q.pending_targets.insert(target, session);
+            let ready_at =
+                std::time::Instant::now() + std::time::Duration::from_millis(RERANK_DEBOUNCE_MS);
+            q.pending_targets.insert(target, (session, ready_at));
         }
         cvar.notify_one();
+    }
+
+    fn cancel(&self, target: InputTarget) {
+        let (lock, _cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        q.pending_targets.remove(&target);
     }
 
     fn shutdown(&self) {
@@ -1940,15 +1980,20 @@ impl SessionInner {
     }
 
     fn maybe_enqueue_rerank(&self, st: &mut CoreState, batch: &CandidateBatch) -> Option<InputTarget> {
+        if batch.has_odd_tail_key {
+            st.rerank_scheduler.cancel_target(self.target);
+            return None;
+        }
         if self.config.allow_neural_rerank
             && st.rerank_scheduler.is_loaded()
             && !st.rerank_scheduler.is_paused_for_latency()
         {
+            let max_prev_ctx = st.rerank_scheduler.max_prev_ctx_chars();
             let rerank_prev = if self.config.allow_personal_rank {
                 richer_neural_context(
                     self.last_context_before.as_deref(),
                     self.prev_word.as_deref(),
-                    8,
+                    max_prev_ctx,
                 )
             } else {
                 self.prev_word.clone()
@@ -2057,6 +2102,8 @@ impl EngineSession {
         if let Some(target) = notify_target {
             self.async_rerank
                 .notify(target, Arc::downgrade(&self.inner));
+        } else if batch.has_odd_tail_key {
+            self.async_rerank.cancel(batch.target);
         }
         Ok(batch)
     }
@@ -2085,6 +2132,8 @@ impl EngineSession {
         if let Some(target) = notify_target {
             self.async_rerank
                 .notify(target, Arc::downgrade(&self.inner));
+        } else if batch.has_odd_tail_key {
+            self.async_rerank.cancel(batch.target);
         }
         Ok(batch)
     }
@@ -2186,6 +2235,8 @@ impl EngineSession {
                     if let Some(target) = notify_target {
                         self.async_rerank
                             .notify(target, Arc::downgrade(&self.inner));
+                    } else if batch.has_odd_tail_key {
+                        self.async_rerank.cancel(batch.target);
                     }
                     Ok(batch)
                 }
@@ -2295,6 +2346,8 @@ impl EngineSession {
         if let Some(target) = notify_target {
             self.async_rerank
                 .notify(target, Arc::downgrade(&self.inner));
+        } else if batch.has_odd_tail_key {
+            self.async_rerank.cancel(batch.target);
         }
         Ok(batch)
     }
@@ -2374,9 +2427,13 @@ impl EngineSession {
     }
 
     pub fn cancel_rerank(&self) {
-        let mut st = self.core_state.lock().unwrap();
-        let s = self.inner.lock().unwrap();
-        st.rerank_scheduler.cancel_target(s.target);
+        let target = {
+            let mut st = self.core_state.lock().unwrap();
+            let s = self.inner.lock().unwrap();
+            st.rerank_scheduler.cancel_target(s.target);
+            s.target
+        };
+        self.async_rerank.cancel(target);
     }
 
     pub fn clear_composing_with_snapshot(&self) -> u64 {
@@ -4773,5 +4830,196 @@ mod tests {
             display_path_for_items(&[spurious], Some(42), &["ni".into(), "hz".into()], 1),
             vec!["le".to_string()]
         );
+    }
+
+    #[test]
+    fn maybe_enqueue_rerank_skips_odd_tail_and_enqueues_even_keys() {
+        struct DummyBackend;
+        impl RerankBackend for DummyBackend {
+            fn score_candidates(
+                &self,
+                _pool: &[CandidateItem],
+                _prev_word: Option<&str>,
+            ) -> HashMap<u64, f64> {
+                HashMap::new()
+            }
+        }
+
+        let core = make_core();
+        core.set_rerank_backend(Arc::new(DummyBackend), 1.0, 500.0);
+        let cfg = SessionConfig {
+            allow_neural_rerank: true,
+            ..SessionConfig::default()
+        };
+        let s = core.open_session(InputTarget::HostEditor, 7, cfg).unwrap();
+
+        // Odd key (1st key): must NOT enqueue rerank.
+        let b1 = s.push_key(phys('n', 1), None, None).unwrap();
+        assert!(b1.has_odd_tail_key);
+        assert!(s.run_pending_rerank().is_none());
+
+        // Even key (2nd key = "ni"): MUST enqueue rerank.
+        let b2 = s.push_key(phys('i', 2), None, None).unwrap();
+        assert!(!b2.has_odd_tail_key);
+        let r2 = s.run_pending_rerank().expect("even key should enqueue rerank");
+        assert_eq!(r2.input_rev, b2.input_rev);
+        assert!(r2.is_reranked);
+
+        // Odd key (3rd key): must NOT enqueue rerank AND must cancel prior even-key job!
+        let b2b = s.push_key(phys('n', 3), None, None).unwrap();
+        assert!(b2b.has_odd_tail_key);
+        assert!(s.run_pending_rerank().is_none());
+
+        // Push even key again, verify queued, then verify an immediate odd-tail key cancels it.
+        let b_even = s.push_key(phys('i', 4), None, None).unwrap();
+        assert!(!b_even.has_odd_tail_key);
+        let b_odd_cancel = s.push_key(phys('h', 5), None, None).unwrap();
+        assert!(b_odd_cancel.has_odd_tail_key);
+        assert!(
+            s.run_pending_rerank().is_none(),
+            "odd-tail key must cancel previously queued even-key rerank"
+        );
+
+        // Even key (6th key = "ninihc"): MUST enqueue rerank.
+        let b4 = s.push_key(phys('c', 6), None, None).unwrap();
+        assert!(!b4.has_odd_tail_key);
+        let r4 = s.run_pending_rerank().expect("even key should enqueue rerank");
+        assert_eq!(r4.input_rev, b4.input_rev);
+        assert!(r4.is_reranked);
+    }
+
+    #[test]
+    fn async_odd_tail_cancels_previous_even_key_without_scoring() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct CountingBackend {
+            calls: Arc<AtomicUsize>,
+        }
+        impl RerankBackend for CountingBackend {
+            fn score_candidates(
+                &self,
+                _pool: &[CandidateItem],
+                _prev_word: Option<&str>,
+            ) -> HashMap<u64, f64> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                HashMap::new()
+            }
+        }
+
+        struct ChannelCallback {
+            tx: mpsc::Sender<CandidateBatch>,
+        }
+        impl RerankCallback for ChannelCallback {
+            fn on_rerank_batch(&self, batch: CandidateBatch) {
+                let _ = self.tx.send(batch);
+            }
+        }
+
+        let core = make_core();
+        let calls = Arc::new(AtomicUsize::new(0));
+        core.set_rerank_backend(
+            Arc::new(CountingBackend {
+                calls: Arc::clone(&calls),
+            }),
+            1.0,
+            500.0,
+        );
+        let (tx, rx) = mpsc::channel();
+        let cfg = SessionConfig {
+            allow_neural_rerank: true,
+            ..SessionConfig::default()
+        };
+        let s = core.open_session(InputTarget::HostEditor, 11, cfg).unwrap();
+        s.set_rerank_callback(Some(Box::new(ChannelCallback { tx })));
+
+        // Type even syllable "ni", then immediately odd key "h" before the 45ms debounce matures.
+        s.push_key(phys('n', 1), None, None).unwrap();
+        s.push_key(phys('i', 2), None, None).unwrap();
+        let odd = s.push_key(phys('h', 3), None, None).unwrap();
+        assert!(odd.has_odd_tail_key);
+
+        // Wait well past debounce window; neither callback nor scoring should fire.
+        assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "odd-tail key must cancel even-key rerank before ONNX scoring runs"
+        );
+    }
+
+    #[test]
+    fn async_rerank_dispatcher_coalesces_rapid_bursts_and_delivers_latest_rev() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct CountingBackend {
+            calls: Arc<AtomicUsize>,
+        }
+        impl RerankBackend for CountingBackend {
+            fn score_candidates(
+                &self,
+                _pool: &[CandidateItem],
+                _prev_word: Option<&str>,
+            ) -> HashMap<u64, f64> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                HashMap::new()
+            }
+        }
+
+        struct ChannelCallback {
+            tx: mpsc::Sender<CandidateBatch>,
+        }
+        impl RerankCallback for ChannelCallback {
+            fn on_rerank_batch(&self, batch: CandidateBatch) {
+                let _ = self.tx.send(batch);
+            }
+        }
+
+        let core = make_core();
+        let calls = Arc::new(AtomicUsize::new(0));
+        core.set_rerank_backend(
+            Arc::new(CountingBackend {
+                calls: Arc::clone(&calls),
+            }),
+            1.0,
+            500.0,
+        );
+        let (tx, rx) = mpsc::channel();
+        let cfg = SessionConfig {
+            allow_neural_rerank: true,
+            ..SessionConfig::default()
+        };
+        let s = core.open_session(InputTarget::HostEditor, 9, cfg).unwrap();
+        s.set_rerank_callback(Some(Box::new(ChannelCallback { tx })));
+
+        // Rapidly type 8 keys ("xnheulpb" -> "小鹤双拼") well inside the 45ms debounce window.
+        let started = Instant::now();
+        let mut latest_rev = 0u64;
+        for (i, ch) in "xnheulpb".chars().enumerate() {
+            let b = s.push_key(phys(ch, i as u64), None, None).unwrap();
+            latest_rev = b.input_rev;
+        }
+
+        let delivered = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected debounced rerank callback");
+        let elapsed = started.elapsed();
+        assert_eq!(delivered.input_rev, latest_rev);
+        assert!(delivered.is_reranked);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "rapid 8-key burst should coalesce into a single rerank pass"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(RERANK_DEBOUNCE_MS.saturating_sub(15)),
+            "expected debounce delay before firing, got {elapsed:?}"
+        );
+
+        // No trailing stale callbacks should arrive.
+        assert!(rx.recv_timeout(Duration::from_millis(120)).is_err());
     }
 }

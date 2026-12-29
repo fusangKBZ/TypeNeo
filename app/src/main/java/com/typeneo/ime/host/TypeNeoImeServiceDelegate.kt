@@ -100,6 +100,7 @@ import com.typeneo.ime.topbar.TopBarStateMachine
 import com.typeneo.ime.topbar.TopBarUiState
 import com.typeneo.ime.voice.ImePcmRecorder
 import com.typeneo.ime.voice.VoiceInsetsHelper
+import com.typeneo.ime.voice.VoiceLanguageMeta
 import com.typeneo.ime.voice.VoiceOverlayView
 import com.typeneo.ime.voice.VoiceSessionController
 import com.typeneo.ime.voice.VoiceSessionObserver
@@ -118,6 +119,39 @@ import uniffi.rust_ime_core.CandidateBatch
 import uniffi.rust_ime_core.KeyInput
 import uniffi.rust_ime_core.RerankCallback
 import kotlin.math.roundToInt
+
+internal const val MAX_TOPBAR_CANDIDATES = 18
+internal const val MAX_TOPBAR_CANDIDATES_LOCKED = 24
+
+internal data class TopBarCandidateFingerprint(
+    val mode: TopBarMode,
+    val isDark: Boolean,
+    val defaultCandidateId: Long?,
+    val visibleItems: List<Pair<Long, String>>,
+)
+
+internal fun computeTopBarCandidateFingerprint(
+    state: TopBarUiState,
+    isDark: Boolean,
+): TopBarCandidateFingerprint? {
+    if (state.mode != TopBarMode.CANDIDATE) return null
+    val cap = if (state.pinyinSegments.any { it.isLocked }) {
+        MAX_TOPBAR_CANDIDATES_LOCKED
+    } else {
+        MAX_TOPBAR_CANDIDATES
+    }
+    val visible = ArrayList<Pair<Long, String>>(minOf(state.candidates.size, cap))
+    for (i in 0 until minOf(state.candidates.size, cap)) {
+        val c = state.candidates[i]
+        visible.add(c.candidateId.toLong() to c.text)
+    }
+    return TopBarCandidateFingerprint(
+        mode = state.mode,
+        isDark = isDark,
+        defaultCandidateId = state.defaultCandidateId,
+        visibleItems = visible,
+    )
+}
 
 /**
  * Coordinates the IME lifecycle, keyboard canvas, 42dp TopBar state machine,
@@ -193,6 +227,7 @@ class TypeNeoImeServiceDelegate(
             dispatcher = editorGuard,
             asrRouter = asrRouter,
             asrFinishDeadlineMs = 12_000L,
+            postProcessTimeoutMs = 10_000L,
             observer = object : VoiceSessionObserver {
                 override fun onPartialPreview(voiceTxnId: Long, captureId: Long, text: String, hostSupportsComposing: Boolean) {
                     scope.launch {
@@ -220,7 +255,7 @@ class TypeNeoImeServiceDelegate(
                             event.terminalState == VoiceTerminalState.ASR_INCOMPLETE_NO_AUTO_COMMIT ->
                                 "语音识别未完成（${event.reason}），请重试"
                             event.terminalState == VoiceTerminalState.POST_PROCESS_FALLBACK_RAW ->
-                                "语音后处理失败，已保留原始转写"
+                                "语音后处理失败（${event.reason}），已保留原始转写"
                             event.terminalState == VoiceTerminalState.INTERRUPTED && event.reason == "OWNERSHIP_LOST_BEFORE_COMMIT" ->
                                 "输入框状态变化，未写入语音结果"
                             else -> null
@@ -236,6 +271,8 @@ class TypeNeoImeServiceDelegate(
         ImePcmRecorder(
             asrRouter = asrRouter,
             onPipeError = { vTxnId, cId, reason -> voiceController.onPipeError(vTxnId, cId, reason) },
+            skipStartupMs = 60L,
+            whisperModeProvider = { extraPrefsStore.whisperPickupOn.value },
         )
     }
 
@@ -276,6 +313,7 @@ class TypeNeoImeServiceDelegate(
             if (wasAsk) {
                 editorGuard.switchTarget(InputTarget.HOST_EDITOR)
                 topBarMachine.switchTarget(InputTarget.HOST_EDITOR)
+                invalidateComposingContextCache()
             }
         }
 
@@ -329,6 +367,7 @@ class TypeNeoImeServiceDelegate(
         }
 
         override fun onPerformEnterAction(target: InputTarget) {
+            invalidateComposingContextCache()
             val info = currentEditorInfo
             val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_UNSPECIFIED
             if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
@@ -360,6 +399,12 @@ class TypeNeoImeServiceDelegate(
     private var lastTopBarMode: TopBarMode = TopBarMode.IDLE
     private var lastCandLockSignature: String = ""
     private var lastCandSegmentCount: Int = 0
+    private val candTextViewPool = ArrayList<TextView>(MAX_TOPBAR_CANDIDATES_LOCKED)
+    private var lastRenderedCandFingerprint: TopBarCandidateFingerprint? = null
+    private var lastCandThemeDark: Boolean? = null
+    private var hasCachedComposingContext: Boolean = false
+    private var cachedComposingContext: String? = null
+    private var cachedComposingContextTarget: InputTarget? = null
     private var candExpandBtnView: FrameLayout? = null
     private var candExpandIconView: ImageView? = null
     private var badgeView: TextView? = null
@@ -866,6 +911,17 @@ class TypeNeoImeServiceDelegate(
                         com.typeneo.ime.voice.VoiceOrbAction.TRANSLATE_RIGHT -> prefStore.prefs.value.voiceRightLang
                         else -> null
                     }
+                    when (action) {
+                        com.typeneo.ime.voice.VoiceOrbAction.POLISH ->
+                            Toast.makeText(service, "正在润色…", Toast.LENGTH_SHORT).show()
+                        com.typeneo.ime.voice.VoiceOrbAction.TRANSLATE_LEFT,
+                        com.typeneo.ime.voice.VoiceOrbAction.TRANSLATE_RIGHT,
+                        -> {
+                            val meta = VoiceLanguageMeta.resolve(lang.orEmpty())
+                            Toast.makeText(service, "正在译为${meta.plainName}…", Toast.LENGTH_SHORT).show()
+                        }
+                        else -> Unit
+                    }
                     voiceController.finishRecording(action?.toVoicePostActionOrNull(), targetLangCode = lang)
                 }
                 hideOverlay()
@@ -885,6 +941,9 @@ class TypeNeoImeServiceDelegate(
         topBarRow = topBar
         candScrollView = candScroll
         candidateRow = candRow
+        candTextViewPool.clear()
+        lastRenderedCandFingerprint = null
+        lastCandThemeDark = null
         candExpandBtnView = expandBtn
         candExpandIconView = expandIcon
         badgeView = badge
@@ -918,6 +977,7 @@ class TypeNeoImeServiceDelegate(
 
         currentEditorInfo = info
         cancelPendingAssociation()
+        invalidateComposingContextCache()
         val prefs = prefStore.prefs.value
         val policy = policySynthesizer.synthesize(
             editorInfo = info,
@@ -974,6 +1034,7 @@ class TypeNeoImeServiceDelegate(
         topBarMachine.attachSession(InputTarget.HOST_EDITOR, managed.sessionId, managed.session, policy)
         topBarMachine.attachSession(InputTarget.ASK_PANEL, askManaged.sessionId, askManaged.session, policy)
         topBarMachine.switchTarget(InputTarget.HOST_EDITOR)
+        invalidateComposingContextCache()
         applyOrientationMetrics()
         renderTopBarState(topBarMachine.uiState.value)
 
@@ -1018,6 +1079,14 @@ class TypeNeoImeServiceDelegate(
             candidatesStart = candidatesStart,
             candidatesEnd = candidatesEnd,
         )
+        if (topBarMachine.uiState.value.composingPhase != ComposingPhase.IDLE &&
+            candidatesStart < 0 &&
+            candidatesEnd < 0 &&
+            (oldSelStart != newSelStart || oldSelEnd != newSelEnd) &&
+            editorGuard.pendingOptimisticCount() == 0
+        ) {
+            invalidateComposingContextCache()
+        }
         if (topBarMachine.uiState.value.mode == TopBarMode.ASSOCIATION) {
             val selectionChanged = oldSelStart != newSelStart || oldSelEnd != newSelEnd
             val hasRangeSelection = newSelStart >= 0 && newSelEnd >= 0 && newSelStart != newSelEnd
@@ -1035,6 +1104,7 @@ class TypeNeoImeServiceDelegate(
     fun onFinishInputView(finishingInput: Boolean) {
         val now = SystemClock.elapsedRealtime()
         cancelPendingAssociation()
+        invalidateComposingContextCache()
         pcmRecorder.stop()
         voiceController.onExternalOrManualEdit(editorGuard.currentTarget(), "FINISH_INPUT_VIEW")
         voiceOverlayView?.hideOverlay()
@@ -1097,6 +1167,7 @@ class TypeNeoImeServiceDelegate(
                         curState.candidates.firstOrNull { it.candidateId.toLong() == id }?.text
                     }
                     val ok = topBarMachine.submitIntent(PendingIntentKind.SPACE_COMMIT, target = target)
+                    invalidateComposingContextCache()
                     if (target == InputTarget.ASK_PANEL) askController?.syncBufferSnapshot()
                     if (ok &&
                         keyboardView?.mode == KeyboardMode.ZH_14 &&
@@ -1113,6 +1184,7 @@ class TypeNeoImeServiceDelegate(
 
             KeyEvent.KEYCODE_DEL -> {
                 cancelPendingAssociation()
+                invalidateComposingContextCache()
                 if (topBarMachine.onBackspaceKeyInComposing(target = target)) {
                     if (target == InputTarget.ASK_PANEL) askController?.syncBufferSnapshot()
                     true
@@ -1128,6 +1200,10 @@ class TypeNeoImeServiceDelegate(
     fun onDestroy() {
         // End ONLY this IME service's sessions; never close the shared TypeNeoAppGraph singleton rustCore!
         cancelPendingAssociation()
+        invalidateComposingContextCache()
+        candTextViewPool.clear()
+        lastRenderedCandFingerprint = null
+        lastCandThemeDark = null
         if (clipListenerRegistered) {
             systemClipboard.removeOnPrimaryClipChangedListener(clipChangedListener)
             clipListenerRegistered = false
@@ -1189,6 +1265,7 @@ class TypeNeoImeServiceDelegate(
                     val pickedText = curState.candidates.getOrNull(quickPickIdx)?.text
                     val outcome = topBarMachine.commitCandidateAtIndex(quickPickIdx, target)
                     if (outcome != null) {
+                        invalidateComposingContextCache()
                         if (target == InputTarget.ASK_PANEL) {
                             askController?.syncBufferSnapshot()
                         } else {
@@ -1204,6 +1281,7 @@ class TypeNeoImeServiceDelegate(
                 }
             }
             topBarMachine.submitIntent(PendingIntentKind.PUNCTUATION_AFTER_COMMIT, payload = text, target = target)
+            invalidateComposingContextCache()
             if (target == InputTarget.ASK_PANEL) {
                 askController?.syncBufferSnapshot()
             } else {
@@ -1216,6 +1294,7 @@ class TypeNeoImeServiceDelegate(
             cancelPendingAssociation()
             val target = editorGuard.currentTarget()
             topBarMachine.submitIntent(PendingIntentKind.SWIPE_UP_SYMBOL_AFTER_COMMIT, payload = symbol, target = target)
+            invalidateComposingContextCache()
             if (target == InputTarget.ASK_PANEL) {
                 askController?.syncBufferSnapshot()
             } else {
@@ -1237,6 +1316,7 @@ class TypeNeoImeServiceDelegate(
                 null
             }
             val ok = topBarMachine.submitIntent(PendingIntentKind.SPACE_COMMIT, target = target)
+            invalidateComposingContextCache()
             if (target == InputTarget.ASK_PANEL) {
                 askController?.syncBufferSnapshot()
             } else {
@@ -1252,6 +1332,7 @@ class TypeNeoImeServiceDelegate(
 
         override fun onSpaceCursorSwipe(deltaSteps: Int) {
             cancelPendingAssociation()
+            invalidateComposingContextCache()
             val target = editorGuard.currentTarget()
             topBarMachine.dismissAssociations(target)
             editorGuard.moveCursorByGraphemes(target, deltaSteps, extendSelection = false)
@@ -1295,6 +1376,17 @@ class TypeNeoImeServiceDelegate(
                     com.typeneo.ime.voice.VoiceOrbAction.TRANSLATE_RIGHT -> prefStore.prefs.value.voiceRightLang
                     else -> null
                 }
+                when (selected) {
+                    com.typeneo.ime.voice.VoiceOrbAction.POLISH ->
+                        Toast.makeText(service, "正在润色…", Toast.LENGTH_SHORT).show()
+                    com.typeneo.ime.voice.VoiceOrbAction.TRANSLATE_LEFT,
+                    com.typeneo.ime.voice.VoiceOrbAction.TRANSLATE_RIGHT,
+                    -> {
+                        val meta = VoiceLanguageMeta.resolve(lang.orEmpty())
+                        Toast.makeText(service, "正在译为${meta.plainName}…", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> Unit
+                }
                 voiceController.finishRecording(selected?.toVoicePostActionOrNull(), targetLangCode = lang)
             }
             overlay.hideOverlay()
@@ -1302,6 +1394,7 @@ class TypeNeoImeServiceDelegate(
 
         override fun onBackspaceTap() {
             cancelPendingAssociation()
+            invalidateComposingContextCache()
             val target = editorGuard.currentTarget()
             if (!topBarMachine.onBackspaceKeyInComposing(target = target)) {
                 topBarMachine.clearUndoState(target)
@@ -1325,6 +1418,7 @@ class TypeNeoImeServiceDelegate(
 
         override fun onBackspaceClearComposing() {
             cancelPendingAssociation()
+            invalidateComposingContextCache()
             val target = editorGuard.currentTarget()
             topBarMachine.onClearComposingWithSnapshot(target = target)
             keyboardView?.isComposing = false
@@ -1341,6 +1435,7 @@ class TypeNeoImeServiceDelegate(
 
         override fun onBackspaceClearAllHostText() {
             cancelPendingAssociation()
+            invalidateComposingContextCache()
             val target = editorGuard.currentTarget()
             topBarMachine.dismissAssociations(target)
             val snapId = topBarMachine.onClearComposingWithSnapshot(target = target)
@@ -1364,6 +1459,7 @@ class TypeNeoImeServiceDelegate(
 
         override fun onToggleLanguage() {
             cancelPendingAssociation()
+            invalidateComposingContextCache()
             val kbd = keyboardView ?: return
             val target = editorGuard.currentTarget()
             topBarMachine.dismissAssociations(target)
@@ -1386,6 +1482,7 @@ class TypeNeoImeServiceDelegate(
 
         override fun onEnterOrResetKey() {
             cancelPendingAssociation()
+            invalidateComposingContextCache()
             val target = editorGuard.currentTarget()
             if (topBarMachine.uiState.value.composingPhase != com.typeneo.ime.topbar.ComposingPhase.IDLE) {
                 topBarMachine.onClearComposingWithSnapshot(target = target)
@@ -1398,8 +1495,28 @@ class TypeNeoImeServiceDelegate(
             }
         }
 
+        override fun onEnterSwipeLeftNewline() {
+            cancelPendingAssociation()
+            invalidateComposingContextCache()
+            val target = editorGuard.currentTarget()
+            topBarMachine.clearUndoState(target)
+            if (topBarMachine.uiState.value.composingPhase != ComposingPhase.IDLE) {
+                if (topBarMachine.uiState.value.defaultCandidateId != null) {
+                    topBarMachine.submitIntent(PendingIntentKind.SPACE_COMMIT, target = target)
+                } else {
+                    editorGuard.finishComposingText(target)
+                }
+                keyboardView?.isComposing = topBarMachine.uiState.value.composingPhase != ComposingPhase.IDLE
+            }
+            editorGuard.commitText(target, "\n", 1)
+            if (target == InputTarget.ASK_PANEL) {
+                askController?.syncBufferSnapshot()
+            }
+        }
+
         override fun onEnterSwipeUpSend() {
             cancelPendingAssociation()
+            invalidateComposingContextCache()
             val target = editorGuard.currentTarget()
             topBarMachine.clearUndoState(target)
             if (target == InputTarget.ASK_PANEL) {
@@ -1555,6 +1672,7 @@ class TypeNeoImeServiceDelegate(
                         val clickedText = topBarMachine.uiState.value.candidates
                             .firstOrNull { it.candidateId.toLong() == candId }?.text
                         val outcome = topBarMachine.onCandidateClicked(candId, target = activeTarget)
+                        invalidateComposingContextCache()
                         if (outcome?.result == WriteResult.COMMITTED &&
                             keyboardView?.mode == KeyboardMode.ZH_14 &&
                             topBarMachine.uiState.value.composingPhase == ComposingPhase.IDLE
@@ -1576,7 +1694,7 @@ class TypeNeoImeServiceDelegate(
 
             SubPanelId.SYMBOLS -> SymbolsPanelView(
                 service,
-                SymbolsPanelController(originatingTarget, editorGuard, subPanelHost),
+                SymbolsPanelController(originatingTarget, editorGuard, subPanelHost, extraPrefsStore.recentSymbolStore),
                 tokens,
             )
 
@@ -1723,10 +1841,12 @@ class TypeNeoImeServiceDelegate(
                     clipboardStore = clipboardStore,
                     subPanelHost = subPanelHost,
                     onBatchRecomputeRequested = { target, _ ->
+                        invalidateComposingContextCache()
                         topBarMachine.switchTarget(target)
                         topBarMachine.redecode(target)
                     },
                     onTargetChanged = { nextTarget ->
+                        invalidateComposingContextCache()
                         editorGuard.switchTarget(nextTarget)
                         topBarMachine.switchTarget(nextTarget)
                     },
@@ -1916,32 +2036,61 @@ class TypeNeoImeServiceDelegate(
         val useInlineBar = forceInline || barStyle == com.typeneo.settings.PinyinBarStyle.INLINE_TOPBAR
 
         // TopBar single-row content
-        candRow.removeAllViews()
-        when (state.mode) {
-            TopBarMode.CANDIDATE -> {
-                val maxTopBarCands = if (state.pinyinSegments.any { it.isLocked }) 80 else 64
-                for (cand in state.candidates.take(maxTopBarCands)) {
+        if (lastCandThemeDark != isDark) {
+            lastRenderedCandFingerprint = null
+            lastCandThemeDark = isDark
+        }
+        if (state.mode == TopBarMode.CANDIDATE) {
+            val candFp = computeTopBarCandidateFingerprint(state, isDark)
+            if (candFp != lastRenderedCandFingerprint) {
+                if (lastRenderedCandFingerprint == null) {
+                    candRow.removeAllViews()
+                }
+                val visibleCount = candFp?.visibleItems?.size ?: 0
+                val padH = dp(10, density)
+                val padV = dp(4, density)
+                for (i in 0 until visibleCount) {
+                    val cand = state.candidates[i]
                     val isDefault = cand.candidateId.toLong() == state.defaultCandidateId
-                    val btn = TextView(service).apply {
-                        text = cand.text
-                        textSize = if (isDefault) 17f else 16f
-                        typeface = if (isDefault) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                        setTextColor(if (isDefault) accentColor else textColor)
-                        setPadding(dp(10, density), dp(4, density), dp(10, density), dp(4, density))
-                        setOnClickListener {
-                            val activeTarget = editorGuard.currentTarget()
-                            val outcome = topBarMachine.onCandidateClicked(cand.candidateId.toLong(), target = activeTarget)
-                            if (outcome?.result == WriteResult.COMMITTED &&
-                                keyboardView?.mode == KeyboardMode.ZH_14 &&
-                                topBarMachine.uiState.value.composingPhase == ComposingPhase.IDLE
-                            ) {
-                                scheduleAssociationRefresh(activeTarget, cand.text)
-                            }
+                    val btn = if (i < candTextViewPool.size) {
+                        candTextViewPool[i]
+                    } else {
+                        TextView(service).also {
+                            it.setPadding(padH, padV, padH, padV)
+                            candTextViewPool.add(it)
                         }
                     }
-                    candRow.addView(btn)
+                    btn.text = cand.text
+                    btn.textSize = if (isDefault) 17f else 16f
+                    btn.typeface = if (isDefault) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    btn.setTextColor(if (isDefault) accentColor else textColor)
+                    btn.setPadding(padH, padV, padH, padV)
+                    btn.setOnClickListener {
+                        val activeTarget = editorGuard.currentTarget()
+                        val outcome = topBarMachine.onCandidateClicked(cand.candidateId.toLong(), target = activeTarget)
+                        invalidateComposingContextCache()
+                        if (outcome?.result == WriteResult.COMMITTED &&
+                            keyboardView?.mode == KeyboardMode.ZH_14 &&
+                            topBarMachine.uiState.value.composingPhase == ComposingPhase.IDLE
+                        ) {
+                            scheduleAssociationRefresh(activeTarget, cand.text)
+                        }
+                    }
+                    if (i >= candRow.childCount) {
+                        candRow.addView(btn)
+                    }
                 }
+                if (candRow.childCount > visibleCount) {
+                    candRow.removeViews(visibleCount, candRow.childCount - visibleCount)
+                }
+                lastRenderedCandFingerprint = candFp
             }
+        } else {
+            lastRenderedCandFingerprint = null
+            candRow.removeAllViews()
+        }
+        when (state.mode) {
+            TopBarMode.CANDIDATE -> Unit
 
             TopBarMode.ASSOCIATION -> {
                 val chipBatchId = state.associationBatchId
@@ -1973,6 +2122,7 @@ class TypeNeoImeServiceDelegate(
                                 expectedBatchId = chipBatchId,
                                 expectedInputRev = chipInputRev,
                             )
+                            invalidateComposingContextCache()
                             if (outcome?.result == WriteResult.COMMITTED) {
                                 scheduleAssociationRefresh(activeTarget, cand.text)
                             }
@@ -2023,6 +2173,7 @@ class TypeNeoImeServiceDelegate(
                             }
                             setOnClickListener {
                                 topBarMachine.onSuffixAccepted(item)
+                                invalidateComposingContextCache()
                             }
                         }
                         candRow.addView(chip)
@@ -2419,6 +2570,7 @@ class TypeNeoImeServiceDelegate(
 
     private fun handleUndoClearClick() {
         cancelPendingAssociation()
+        invalidateComposingContextCache()
         val target = editorGuard.currentTarget()
         topBarMachine.dismissAssociations(target)
         val batch = topBarMachine.onUndoClear(target = target)
@@ -2474,6 +2626,7 @@ class TypeNeoImeServiceDelegate(
             return
         }
         if (forAskPanel && editorGuard.currentTarget() != InputTarget.ASK_PANEL) {
+            invalidateComposingContextCache()
             editorGuard.switchTarget(InputTarget.ASK_PANEL)
             topBarMachine.switchTarget(InputTarget.ASK_PANEL)
         }
@@ -2760,6 +2913,12 @@ class TypeNeoImeServiceDelegate(
         SubPanelId.KEYBOARD -> ""
     }
 
+    private fun invalidateComposingContextCache() {
+        hasCachedComposingContext = false
+        cachedComposingContext = null
+        cachedComposingContextTarget = null
+    }
+
     private fun readContextBeforeCursor(target: InputTarget): String? {
         if (!currentPolicy.allowPersonalRank ||
             !currentPolicy.allowContextRead ||
@@ -2769,8 +2928,16 @@ class TypeNeoImeServiceDelegate(
         ) {
             return null
         }
-        val res = editorGuard.getTextBeforeCursor(target, 24)
-        return (res as? ReadResult.Ok)?.text
+        val isComposing = topBarMachine.uiState.value.composingPhase != ComposingPhase.IDLE
+        if (isComposing && hasCachedComposingContext && cachedComposingContextTarget == target) {
+            return cachedComposingContext
+        }
+        val res = editorGuard.getTextBeforeCursor(target, 48)
+        val text = (res as? ReadResult.Ok)?.text
+        hasCachedComposingContext = true
+        cachedComposingContext = text
+        cachedComposingContextTarget = target
+        return text
     }
 
     private fun cancelPendingAssociation() {

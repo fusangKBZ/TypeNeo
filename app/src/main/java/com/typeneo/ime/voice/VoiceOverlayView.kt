@@ -137,9 +137,6 @@ class VoiceOrbGeometry(
      * Uses closest-center distance with priority tolerance radius & bias on center `CANCEL`.
      */
     fun hitTest(x: Float, y: Float): VoiceHitResult {
-        if (!layout.activeZone.contains(x, y)) {
-            return VoiceHitResult(action = VoiceOrbAction.CANCEL, leftZone = true)
-        }
         var bestAction: VoiceOrbAction? = null
         var bestScore = Float.POSITIVE_INFINITY
         for (orb in layout.orbs) {
@@ -152,7 +149,13 @@ class VoiceOrbGeometry(
                 }
             }
         }
-        return VoiceHitResult(action = bestAction, leftZone = false)
+        if (bestAction != null) {
+            return VoiceHitResult(action = bestAction, leftZone = false)
+        }
+        if (!layout.activeZone.contains(x, y)) {
+            return VoiceHitResult(action = VoiceOrbAction.CANCEL, leftZone = true)
+        }
+        return VoiceHitResult(action = null, leftZone = false)
     }
 
     /**

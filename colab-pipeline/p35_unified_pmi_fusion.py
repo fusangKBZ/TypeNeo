@@ -666,9 +666,12 @@ def main() -> int:
     parser.add_argument("--v2-backbone-dir", type=Path, default=REPO_ROOT / "assets-prebuilt/rerank_v2_500k")
     parser.add_argument("--eval-v2", type=Path, default=REPO_ROOT / "assets-prebuilt/eval_v2/eval_v2_stratified.json")
     parser.add_argument("--eval-v3", type=Path, default=REPO_ROOT / "assets-prebuilt/eval_v2/eval_v3_sentence.json")
+    parser.add_argument("--extra-eval-json", type=Path, action="append", default=[], help="Additional eval JSONs excluded from training & overlap check")
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "assets-prebuilt/rerank_v2_fusion")
     parser.add_argument("--pool-cache", type=Path, required=True)
     parser.add_argument("--extra-ctx-target", type=int, default=1600)
+    parser.add_argument("--max-prev-ctx-chars", type=int, default=8)
+    parser.add_argument("--manifest-tokenizer-file", default="../rerank_v2_500k/char_vocab.json")
     parser.add_argument("--seed", type=int, default=2026)
     args = parser.parse_args()
 
@@ -685,29 +688,39 @@ def main() -> int:
     table = XiaoheTable.load(DEFAULT_XIAOHE_TABLE_PATH)
     decoder = bpa.ProdBeamDecoder.from_dir(args.prod_dir, table=table)
     ctx_train_items = p3.build_extra_disjoint_ctx_train(
-        decoder, args.eval_v2, args.eval_v3, target_count=args.extra_ctx_target, seed=args.seed
+        decoder,
+        args.eval_v2,
+        args.eval_v3,
+        extra_eval_paths=args.extra_eval_json,
+        target_count=args.extra_ctx_target,
+        seed=args.seed,
     )
     decoded_ctx_train = p2.decode_rich_pools(
         decoder, funnel, ctx_train_items, layout_id="Standard14", seed=args.seed + 505
     )
     train_unified, merge_stats = merge_decoded_train_splits([decoded["train_Std14"], decoded_ctx_train])
-    overlap_report = assert_zero_eval_overlap(train_unified, [args.eval_v2, args.eval_v3])
+    overlap_report = assert_zero_eval_overlap(train_unified, [args.eval_v2, args.eval_v3, *args.extra_eval_json])
     print(f"  Merged train_unified stats: {merge_stats}", flush=True)
     print(f"  Disjointness assertion PASS: {overlap_report}", flush=True)
 
-    # Load existing P2 MLP head + manifest
+    # Load existing P2 MLP head + manifest (if present; fresh ctx24 bundles may skip P2 baseline)
     manifest_path = args.out_dir / "rerank_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    p2_tau_iso_short = float(manifest["fusion_head_mlp"]["short_word_gate_tau"])
-    p2_mlp_path = args.out_dir / manifest["fusion_head_mlp"]["file"]
-    p2_mlp_sess = p3._make_ort_session(p2_mlp_path)
+    has_p2_mlp = isinstance(manifest.get("fusion_head_mlp"), dict) and bool(manifest["fusion_head_mlp"].get("file"))
+    p2_tau_iso_short = float(manifest["fusion_head_mlp"]["short_word_gate_tau"]) if has_p2_mlp else 0.0
+    p2_mlp_sess = (
+        p3._make_ort_session(args.out_dir / manifest["fusion_head_mlp"]["file"])
+        if has_p2_mlp
+        else None
+    )
 
     # Score (cond_ln, uncond_ln) for train_unified + 8 eval splits, and raw for P2 baseline
-    print("[3/7] Scoring exact masked (cond, uncond) + raw baseline with rerank_v2_500k FP32...", flush=True)
+    print("[3/7] Scoring exact masked (cond, uncond) + raw baseline with backbone FP32...", flush=True)
     char_vocab_path = args.v2_backbone_dir / "char_vocab.json"
     char_vocab_bytes = char_vocab_path.read_bytes()
     char_vocab_doc = json.loads(char_vocab_bytes.decode("utf-8"))
     vocab = rerank_mod.CharVocab.from_dict(char_vocab_doc)
+    vocab.max_prev_ctx_chars = max(1, min(32, int(args.max_prev_ctx_chars)))
     fp32_sess = p3._make_ort_session(args.v2_backbone_dir / "rerank_fp32.onnx")
 
     t_s = time.time()
@@ -719,7 +732,8 @@ def main() -> int:
     uncond_scores: dict[str, list[float]] = {}
     for skey in EVAL_KEYS:
         flat_in = decoded[skey]["flat_inputs"]
-        raw_scores[skey] = p2._score_texts_ort(fp32_sess, vocab, flat_in, batch_size=128)
+        if p2_mlp_sess is not None:
+            raw_scores[skey] = p2._score_texts_ort(fp32_sess, vocab, flat_in, batch_size=128)
         cond_scores[skey], uncond_scores[skey] = p3.score_cond_and_uncond_ort(
             fp32_sess, vocab, flat_in, batch_size=128
         )
@@ -789,24 +803,24 @@ def main() -> int:
         flush=True,
     )
 
-    # Evaluate all 3 strategies under identical runtime-observable gating contract
-    strategy_specs = {
-        "p2_mlp_runtime_gated": (
+    # Evaluate strategies under identical runtime-observable gating contract
+    strategy_specs: dict[str, tuple] = {}
+    if p2_mlp_sess is not None:
+        strategy_specs["p2_mlp_runtime_gated"] = (
             lambda ek: make_p2_fn(raw_scores[ek]),
             p2_tau_iso_short,
             0.0,
-        ),
-        "p35_unified_pmi_linear": (
-            lambda ek: make_uni_lin_fn(cond_scores[ek], uncond_scores[ek]),
-            lin_tau_iso,
-            lin_tau_ctx,
-        ),
-        "p35_unified_pmi_mlp": (
-            lambda ek: make_uni_mlp_fn(cond_scores[ek], uncond_scores[ek]),
-            mlp_tau_iso,
-            mlp_tau_ctx,
-        ),
-    }
+        )
+    strategy_specs["p35_unified_pmi_linear"] = (
+        lambda ek: make_uni_lin_fn(cond_scores[ek], uncond_scores[ek]),
+        lin_tau_iso,
+        lin_tau_ctx,
+    )
+    strategy_specs["p35_unified_pmi_mlp"] = (
+        lambda ek: make_uni_mlp_fn(cond_scores[ek], uncond_scores[ek]),
+        mlp_tau_iso,
+        mlp_tau_ctx,
+    )
 
     strategy_results: dict[str, dict[str, object]] = {}
     print("\n=== P3.5 Runtime-Observable Gated Results (uses ONLY has_prev & len(zh[0])<=2) ===", flush=True)
@@ -845,7 +859,11 @@ def main() -> int:
     print(f"  Winner (dev-only selection): {winner_name}", flush=True)
 
     # Check re-plan conditions explicitly
-    p2_v2_dev = float(strategy_results["p2_mlp_runtime_gated"]["v2_Std14_dev"]["delta_top1"])
+    p2_v2_dev = (
+        float(strategy_results["p2_mlp_runtime_gated"]["v2_Std14_dev"]["delta_top1"])
+        if "p2_mlp_runtime_gated" in strategy_results
+        else 0.0
+    )
     lin_v2_dev = float(strategy_results["p35_unified_pmi_linear"]["v2_Std14_dev"]["delta_top1"])
     mlp_v2_dev = float(strategy_results["p35_unified_pmi_mlp"]["v2_Std14_dev"]["delta_top1"])
     both_guard_failed = (not lin_guard_ok) and (not mlp_guard_ok)
@@ -863,7 +881,7 @@ def main() -> int:
     uni_lin_payload = {
         "schema_version": 1,
         "head_type": "unified_pmi_pairwise_logistic_runtime_gated",
-        "backbone_model_id": "typeneo_char_causal_lm_6x384_v2_500k",
+        "backbone_model_id": str(manifest.get("model_id", "typeneo_char_causal_lm_6x384_v2_500k")),
         "feature_names": list(UNIFIED_FEATURE_NAMES),
         "weights_f32": [_f32(float(w)) for w in w_uni_lin],
         "intercept_f32": 0.0,
@@ -922,9 +940,10 @@ def main() -> int:
     )
 
     # Update rerank_manifest.json (preserving fusion_head_linear, fusion_head_mlp, p3_dual_regime)
+    manifest["max_prev_ctx_chars"] = max(1, min(32, int(args.max_prev_ctx_chars)))
     manifest["tokenizer"] = {
         "type": "char_level",
-        "file": "../rerank_v2_500k/char_vocab.json",
+        "file": args.manifest_tokenizer_file,
         "sha256": sha256_hex(char_vocab_bytes),
         "vocab_size": int(char_vocab_doc.get("vocab_size", len(char_vocab_doc["tokens"]))),
         "pad_id": int(char_vocab_doc["pad_id"]),

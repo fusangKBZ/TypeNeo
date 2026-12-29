@@ -294,6 +294,9 @@ class ImePcmRecorder(
     private val ringBufferCapacityBytes: Int = RING_BUFFER_CAPACITY_BYTES,
     private val readChunkBytes: Int = DEFAULT_CHUNK_BYTES,
     private val onPipeError: ((voiceTxnId: Long, captureId: Long, reason: String) -> Unit)? = null,
+    private val skipStartupMs: Long = 0L,
+    private val whisperModeProvider: () -> Boolean = { false },
+    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val active = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
@@ -508,10 +511,19 @@ class ImePcmRecorder(
         val temp = ByteArray(readChunkBytes)
         try {
             source.startRecording()
+            val captureStartMs = monotonicClockMs()
             while (active.get() && !stopping.get() && !pipeBroken.get()) {
                 val read = source.read(temp, 0, temp.size)
                 if (read > 0) {
-                    val droppedNow = buffer.write(temp, 0, read)
+                    if (skipStartupMs > 0L && (monotonicClockMs() - captureStartMs) < skipStartupMs) {
+                        continue
+                    }
+                    val droppedNow = if (whisperModeProvider()) {
+                        val boosted = PcmAudioPreProcessor.boostLivePcm16Le(temp, 0, read)
+                        buffer.write(boosted, 0, boosted.size)
+                    } else {
+                        buffer.write(temp, 0, read)
+                    }
                     if (droppedNow > 0L) {
                         val total = droppedFramesCounter.addAndGet(droppedNow)
                         asrRouter.reportDroppedFrames(voiceTxnId, captureId, total)
