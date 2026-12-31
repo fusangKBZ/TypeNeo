@@ -39,14 +39,23 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.typeneo.ai.AiConfigCryptoPortability
+import com.typeneo.ai.AiConfigImportMode
 import com.typeneo.ai.ByokGateway
+import com.typeneo.ai.DecryptedAiConfigBundle
 import com.typeneo.ai.gateway.AiGatewayCatalog
 import com.typeneo.ai.gateway.AiGatewayRoutingStore
 import com.typeneo.ai.gateway.ModelCapability
 import com.typeneo.ai.gateway.ModelOption
+import com.typeneo.ime.BuildConfig
+import com.typeneo.update.ApkDownloadResult
+import com.typeneo.update.AppUpdateManager
+import com.typeneo.update.UpdateCheckResult
+import com.typeneo.update.UpdateReleaseInfo
 import com.typeneo.contracts.ActiveRestoreRecord
 import com.typeneo.contracts.AiScene
 import com.typeneo.contracts.BackupCoordinatorPort
@@ -70,6 +79,7 @@ import com.typeneo.ime.scene.AppSceneKind
 import com.typeneo.ime.scene.AppSceneProfileResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
@@ -78,6 +88,8 @@ import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.text.Collator
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -204,8 +216,14 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var byokController: ByokGatewayController
     private lateinit var editorController: ProviderEditorController
     private lateinit var dictController: DictManagerController
+    private lateinit var updateManager: AppUpdateManager
 
     private var currentRoute: SettingsViewRoute = SettingsViewRoute.OVERVIEW
+    private var silentUpdateCheckTriggered: Boolean = false
+    private var latestUpdateReleaseInfo: UpdateReleaseInfo? = null
+    private var pendingAiConfigExportPassword: CharArray? = null
+    private var activeUpdateDialog: AlertDialog? = null
+    private var activeUpdateDownloadJob: Job? = null
     private var lastRenderedRoute: SettingsViewRoute? = null
     private var lastRenderedThemeKey: String? = null
     private val routeScrollY = mutableMapOf<SettingsViewRoute, Int>()
@@ -286,6 +304,50 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    private val exportMergedDictTxtLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        if (uri != null) {
+            executeExportMergedDictTxt(uri)
+        }
+    }
+
+    private val exportSettingsPrefsLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        if (uri != null) {
+            executeExportSettingsPrefs(uri)
+        }
+    }
+
+    private val pickSettingsPrefsLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            executePreviewSettingsPrefs(uri)
+        }
+    }
+
+    private val exportAiConfigLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        val pwd = pendingAiConfigExportPassword
+        pendingAiConfigExportPassword = null
+        if (uri != null && pwd != null) {
+            executeAiConfigExport(uri, pwd)
+        } else if (pwd != null) {
+            java.util.Arrays.fill(pwd, '\u0000')
+        }
+    }
+
+    private val pickAiConfigLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            promptImportAiConfigPassword(uri)
+        }
+    }
+
     private val requestContactsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -340,6 +402,7 @@ class SettingsActivity : AppCompatActivity() {
             },
             onSpeakerPackRemoved = SettingsDependencies.speakerPackRemovedAction,
             onStreamingAsrPackRemoved = SettingsDependencies.streamingAsrPackRemovedAction,
+            aiGatewayRoutingStore = SettingsDependencies.aiGatewayRoutingStore,
         )
         activityScope.launch {
             overviewController.state.collect { st ->
@@ -390,6 +453,14 @@ class SettingsActivity : AppCompatActivity() {
             prefStore = SettingsDependencies.prefStore,
             repository = SettingsDependencies.dictRepository,
             backupCoordinator = SettingsDependencies.backupCoordinator,
+        )
+        updateManager = AppUpdateManager(
+            context = applicationContext,
+            httpClient = TypeNeoAppGraph.get(applicationContext).sharedOkHttpClient.newBuilder()
+                .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .writeTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                .build(),
         )
 
         savedInstanceState?.getString(STATE_CURRENT_ROUTE)?.let { raw ->
@@ -462,6 +533,12 @@ class SettingsActivity : AppCompatActivity() {
         previewFeedbackDriver = null
         activeReauthDialog?.dismiss()
         activeReauthDialog = null
+        activeUpdateDownloadJob?.cancel()
+        activeUpdateDownloadJob = null
+        activeUpdateDialog?.dismiss()
+        activeUpdateDialog = null
+        pendingAiConfigExportPassword?.let { java.util.Arrays.fill(it, '\u0000') }
+        pendingAiConfigExportPassword = null
         activeSceneGridRefresher = null
         activeSkinPreviewView = null
         cachedPreviewCustomBgBmp = null
@@ -773,7 +850,38 @@ class SettingsActivity : AppCompatActivity() {
                 onClick = { navigateTo(SettingsViewRoute.PRIVACY_AND_DIAG) },
             ),
         )
+        navCard.addView(ZeroClipComponents.createDivider(this, theme))
+        val versionLabel = "v${BuildConfig.VERSION_NAME}"
+        val hasCachedUpdate = updateManager.shouldShowUpdateBadge(BuildConfig.VERSION_NAME)
+        val cachedTag = updateManager.getCachedLatestTag()
+        val updateBadgeText = if (hasCachedUpdate && cachedTag.isNotBlank()) {
+            "有新版本 v${AppUpdateManager.stripVersionPrefix(cachedTag)}"
+        } else {
+            versionLabel
+        }
+        val updateSubtitle = if (hasCachedUpdate && cachedTag.isNotBlank()) {
+            "当前 $versionLabel · 发现新版本，点击查看更新日志并下载安装"
+        } else {
+            "当前 $versionLabel · 点击检查 GitHub Releases 更新或配置镜像加速"
+        }
+        navCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "版本与更新",
+                subtitle = updateSubtitle,
+                trailing = ZeroClipComponents.createBadge(
+                    this,
+                    theme,
+                    updateBadgeText,
+                    if (hasCachedUpdate) BadgeTone.OK else BadgeTone.MUTED,
+                ),
+                onClick = { triggerManualUpdateCheck() },
+            ),
+        )
         container.addView(navCard)
+
+        maybeRunDailySilentUpdateCheck()
 
         st.statusMessage?.let { msg ->
             container.addView(ZeroClipComponents.createInfoBox(this, theme, msg, BadgeTone.BLUE))
@@ -1624,7 +1732,13 @@ class SettingsActivity : AppCompatActivity() {
         }
         val avatarResId = KeyboardSkinCatalog.resolveDrawableResId(spec.floatIcon.idleAvatarResName)
         if (avatarResId != 0) {
-            val avBmp = runCatching { android.graphics.BitmapFactory.decodeResource(resources, avatarResId) }.getOrNull()
+            val avSz = (32 * density).toInt().coerceAtLeast(32)
+            val avBmp = com.typeneo.ime.skin.SkinBitmapCache.decodeDrawable(
+                resources,
+                avatarResId,
+                reqWidthPx = avSz,
+                reqHeightPx = avSz,
+            )
             if (avBmp != null) {
                 miniRow.addView(ImageView(this@SettingsActivity).apply {
                     setImageBitmap(avBmp)
@@ -2297,13 +2411,52 @@ class SettingsActivity : AppCompatActivity() {
             !it.credRef.isNullOrBlank() && !it.asrModelId.isNullOrBlank()
         }
 
+        // Section 0: Active ASR capability & automatic deduplication/orchestration summary
+        val cap = st.activeAsrCapability
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "当前模型能力与自动编排"))
+        val capCard = ZeroClipComponents.createCard(this, theme)
+        capCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = st.asrActualLabel.ifBlank { "未配置语音引擎" },
+                subtitle = "流式预览：${cap.streamingOwnerLabel}\n声纹分离：${cap.diarizationOwnerLabel}",
+                trailing = ZeroClipComponents.createBadge(
+                    this,
+                    theme,
+                    cap.summaryBadge,
+                    if (cap.supportsNativeStreaming && cap.supportsSessionDiarization) BadgeTone.OK else BadgeTone.MUTED,
+                ),
+            ),
+        )
+        if (cap.orchestrationNote.isNotBlank()) {
+            capCard.addView(ZeroClipComponents.createDivider(this, theme))
+            capCard.addView(
+                ZeroClipComponents.createVerticalBlock(this).apply {
+                    addView(
+                        ZeroClipComponents.createBodyText(
+                            this@SettingsActivity,
+                            theme,
+                            cap.orchestrationNote,
+                            color = theme.subText,
+                        ),
+                    )
+                },
+            )
+        }
+        container.addView(capCard)
+
         // Section 1: Unified 4-Preset Selector
         container.addView(ZeroClipComponents.createSectionTitle(this, theme, "一键选择语音与离线整体方案"))
         val presetCard = ZeroClipComponents.createCard(this, theme)
         VoiceSolutionPreset.entries.forEachIndexed { idx, preset ->
             if (idx > 0) presetCard.addView(ZeroClipComponents.createDivider(this, theme))
             val isActive = preset == activePreset
-            val missingIds = OverviewSettingsController.missingPackIdsFor(preset, st.offlinePacks)
+            val missingIds = OverviewSettingsController.missingPackIdsFor(
+                preset = preset,
+                packs = st.offlinePacks,
+                activeCapability = st.activeAsrCapability,
+            )
             val missingMb = missingIds.sumOf { OverviewSettingsController.approxPackSizeMb(it) }
             presetCard.addView(
                 ZeroClipComponents.createRow(
@@ -2507,6 +2660,30 @@ class SettingsActivity : AppCompatActivity() {
                     }
                 },
             )
+            val redundantDownloadedPacks = st.offlinePacks.filter { it.downloaded && it.bypassedByActiveCloud }
+            if (redundantDownloadedPacks.isNotEmpty()) {
+                val reclaimMb = redundantDownloadedPacks.sumOf { OverviewSettingsController.approxPackSizeMb(it.id) }
+                workerCard.addView(ZeroClipComponents.createDivider(this, theme))
+                workerCard.addView(
+                    LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(
+                            ZeroClipComponents.dp(this@SettingsActivity, ZeroClipDefaults.ROW_HORIZONTAL_PADDING_DP),
+                            ZeroClipComponents.dp(this@SettingsActivity, 8),
+                            ZeroClipComponents.dp(this@SettingsActivity, ZeroClipDefaults.ROW_HORIZONTAL_PADDING_DP),
+                            ZeroClipComponents.dp(this@SettingsActivity, 8),
+                        )
+                        addView(
+                            ZeroClipComponents.createInfoBox(
+                                this@SettingsActivity,
+                                theme,
+                                "当前云端方案已自动旁路 ${redundantDownloadedPacks.size} 个本地包（约 ${reclaimMb} MB），可按需移除以释放手机存储空间；日后若切回离线/HTTP 方案可随时重新下载。",
+                                BadgeTone.BLUE,
+                            ),
+                        )
+                    },
+                )
+            }
             st.offlinePacks.forEach { pack ->
                 workerCard.addView(ZeroClipComponents.createDivider(this, theme))
                 val actionButton = ZeroClipComponents.createButton(
@@ -2521,18 +2698,35 @@ class SettingsActivity : AppCompatActivity() {
                     enabled = !pack.downloading,
                 ) {
                     if (pack.downloaded) {
-                        overviewController.removeOfflinePack(pack.id)
-                        renderCurrentRoute()
+                        if (pack.bypassedByActiveCloud) {
+                            android.app.AlertDialog.Builder(this@SettingsActivity)
+                                .setTitle("移除未启用模型包")
+                                .setMessage("「${pack.name}」当前已被云端模型能力接管且未参与运行，移除可释放约 ${OverviewSettingsController.approxPackSizeMb(pack.id)} MB 空间。是否确认移除？")
+                                .setNegativeButton("取消", null)
+                                .setPositiveButton("确认移除") { _, _ ->
+                                    overviewController.removeOfflinePack(pack.id)
+                                    renderCurrentRoute(preserveScroll = true)
+                                }
+                                .show()
+                        } else {
+                            overviewController.removeOfflinePack(pack.id)
+                            renderCurrentRoute()
+                        }
                     } else {
                         triggerSequentialPackDownloads(listOf(pack.id))
                     }
+                }
+                val statusLabel = when {
+                    pack.downloaded && pack.bypassedByActiveCloud -> "已就绪 · 当前方案未启用"
+                    pack.downloaded -> "已就绪"
+                    else -> "未下载"
                 }
                 workerCard.addView(
                     ZeroClipComponents.createRow(
                         this,
                         theme,
                         title = pack.name,
-                        subtitle = "${pack.sizeLabel} · ${if (pack.downloaded) "已就绪" else "未下载"} · 仅手动点击后下载",
+                        subtitle = "${pack.sizeLabel} · $statusLabel · 仅手动点击后下载",
                         trailing = actionButton,
                     ),
                 )
@@ -2808,6 +3002,63 @@ class SettingsActivity : AppCompatActivity() {
             )
         }
         container.addView(diagCard)
+
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "个性化配置迁移 (.tnprefs)"))
+        val prefsMigCard = ZeroClipComponents.createCard(this, theme)
+        prefsMigCard.addView(
+            ZeroClipComponents.createVerticalBlock(this).apply {
+                addView(
+                    ZeroClipComponents.createBodyText(
+                        this@SettingsActivity,
+                        theme,
+                        "一键导出/导入皮肤、背景图与悬浮图标（≤2MB）、字体、音效振动、模糊音、分应用开关、工具栏、改写风格与更新镜像。绝不包含任何 API Key、词库或本机触控校准。",
+                    ),
+                )
+                val expPrefsBtn = ZeroClipComponents.createButton(this@SettingsActivity, theme, "导出设置 (.tnprefs)", ButtonStyle.PRIMARY) {
+                    exportSettingsPrefsLauncher.launch(SettingsPortability.DEFAULT_FILE_NAME)
+                }
+                val impPrefsBtn = ZeroClipComponents.createButton(this@SettingsActivity, theme, "导入设置 (.tnprefs)", ButtonStyle.SECONDARY) {
+                    pickSettingsPrefsLauncher.launch(arrayOf("*/*"))
+                }
+                addView(ZeroClipComponents.createButtonRow(this@SettingsActivity, listOf(expPrefsBtn, impPrefsBtn)))
+            },
+        )
+        container.addView(prefsMigCard)
+
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "版本与更新"))
+        val aboutCard = ZeroClipComponents.createCard(this, theme)
+        val aboutMirror = updateManager.getMirrorPrefix()
+        val aboutVersion = "v${BuildConfig.VERSION_NAME}"
+        val aboutHasUpdate = updateManager.shouldShowUpdateBadge(BuildConfig.VERSION_NAME)
+        val aboutCachedTag = updateManager.getCachedLatestTag()
+        aboutCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "TypeNeo $aboutVersion",
+                subtitle = if (aboutHasUpdate && aboutCachedTag.isNotBlank()) {
+                    "检测到新版本 v${AppUpdateManager.stripVersionPrefix(aboutCachedTag)} · 包名 ${BuildConfig.APPLICATION_ID}"
+                } else {
+                    "包名 ${BuildConfig.APPLICATION_ID} · build ${BuildConfig.VERSION_CODE}"
+                },
+                trailing = ZeroClipComponents.createButton(this, theme, "立即检查更新", ButtonStyle.SECONDARY) {
+                    triggerManualUpdateCheck()
+                },
+            ),
+        )
+        aboutCard.addView(ZeroClipComponents.createDivider(this, theme))
+        aboutCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "更新加速镜像",
+                subtitle = if (aboutMirror.isBlank()) "当前：官方直连（GitHub）" else "当前：$aboutMirror",
+                trailing = ZeroClipComponents.createButton(this, theme, "镜像设置", ButtonStyle.SECONDARY) {
+                    showUpdateMirrorDialog()
+                },
+            ),
+        )
+        container.addView(aboutCard)
 
         st.statusMessage?.let { msg ->
             container.addView(ZeroClipComponents.createInfoBox(this, theme, msg, BadgeTone.BLUE))
@@ -3439,6 +3690,8 @@ class SettingsActivity : AppCompatActivity() {
         }
         container.addView(pCard)
 
+        renderAiConfigPortabilityCard(theme, container)
+
         // 帮写改写风格自定义（迁移至 AI 助手与云端网关页面）
         renderRewriteStylesCard(theme, container)
 
@@ -3472,137 +3725,246 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         // API Key input (NO sample key fill button)
-        card.addView(
-            ZeroClipComponents.createVerticalBlock(this).apply {
-                addView(
-                    ZeroClipComponents.createFormLabelRow(
-                        this@SettingsActivity,
-                        theme,
-                        label = "API Key",
-                        actionText = if (st.hasCredentialOrDraft) "清空凭据" else null,
-                        onAction = if (st.hasCredentialOrDraft) {
-                            {
-                                editorController.requestClearStoredKey()
-                                renderCurrentRoute()
-                            }
-                        } else {
-                            null
-                        },
-                    ),
-                )
-                val keyHint = if (!st.existingCredRef.isNullOrBlank() && !st.clearStoredKeyRequested) {
-                    "已安全保存凭据，留空则保持不变"
-                } else {
-                    "输入你的 API Key（受控存储在安全凭据库）"
-                }
-                val keyInput = ZeroClipComponents.createInput(
-                    this@SettingsActivity,
-                    theme,
-                    hint = keyHint,
-                    initialValue = st.apiKeyDraft,
-                    isPassword = true,
-                )
-                keyInput.addTextChangedListener(SimpleTextWatcher { editorController.updateApiKeyDraft(it) })
-                addView(keyInput)
-                addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 6))
-                addView(
-                    ZeroClipComponents.createBodyText(
-                        this@SettingsActivity,
-                        theme,
-                        "凭据仅通过受控句柄引用，绝不写入 .tnbak 备份文件。",
-                    ),
-                )
-            },
-        )
-        card.addView(ZeroClipComponents.createDivider(this, theme))
-
-        // Chat model ID
-        card.addView(
-            ZeroClipComponents.createVerticalBlock(this).apply {
-                addView(
-                    ZeroClipComponents.createFormLabelRow(
-                        this@SettingsActivity,
-                        theme,
-                        label = "对话模型 ID",
-                        actionText = if (st.supportsModelFetch) {
-                            if (st.isFetchingModels) "拉取中…" else "拉取在线模型 (/models)"
-                        } else {
-                            null
-                        },
-                        onAction = if (st.supportsModelFetch && !st.isFetchingModels) {
-                            {
-                                activityScope.launch {
-                                    val result = editorController.fetchRemoteModels()
-                                    if (editorController.state.value.reauthDialog != null) {
-                                        showEndpointReauthDialog(editorController.state.value.reauthDialog!!)
-                                    } else {
-                                        result.onSuccess { list ->
-                                            showToast("已拉取 ${list.size} 个可用模型")
-                                        }.onFailure { err ->
-                                            showToast(err.message ?: "拉取失败")
-                                        }
-                                        renderCurrentRoute(preserveScroll = true)
-                                    }
-                                }
-                            }
-                        } else {
-                            null
-                        },
-                    ),
-                )
-                val chatOptions = st.availableModels.filter { it.capability == ModelCapability.CHAT }
-                if (chatOptions.isNotEmpty()) {
+        if (st.providerId == "xfyun_asr") {
+            card.addView(
+                ZeroClipComponents.createVerticalBlock(this).apply {
                     addView(
-                        ZeroClipComponents.createButton(
+                        ZeroClipComponents.createFormLabelRow(
                             this@SettingsActivity,
                             theme,
-                            text = "从列表选择模型（共 ${chatOptions.size} 个）▾",
-                            style = ButtonStyle.SECONDARY,
-                        ) {
-                            showModelPickerDialog(
-                                title = "选择对话模型",
-                                options = chatOptions,
-                                currentId = st.chatModelId,
-                            ) { chosen ->
-                                editorController.updateChatModelId(chosen.id)
-                                renderCurrentRoute(preserveScroll = true)
-                            }
+                            label = "讯飞三要素凭据（APPID / APIKey / APISecret）",
+                            actionText = if (st.hasCredentialOrDraft) "清空凭据" else null,
+                            onAction = if (st.hasCredentialOrDraft) {
+                                {
+                                    editorController.requestClearStoredKey()
+                                    renderCurrentRoute()
+                                }
+                            } else {
+                                null
+                            },
+                        ),
+                    )
+                    val initialParts = if (st.apiKeyDraft.isNotBlank()) {
+                        val split = st.apiKeyDraft.split(':', limit = 3)
+                        Triple(
+                            split.getOrElse(0) { "" },
+                            split.getOrElse(1) { "" },
+                            split.getOrElse(2) { "" },
+                        )
+                    } else {
+                        Triple("", "", "")
+                    }
+                    var appIdDraft = initialParts.first
+                    var accessKeyIdDraft = initialParts.second
+                    var accessKeySecretDraft = initialParts.third
+                    fun syncXfyunDraft() {
+                        val a = appIdDraft.trim()
+                        val k = accessKeyIdDraft.trim()
+                        val s = accessKeySecretDraft.trim()
+                        if (a.isEmpty() && k.isEmpty() && s.isEmpty()) {
+                            editorController.updateApiKeyDraft("")
+                        } else {
+                            editorController.updateApiKeyDraft("$a:$k:$s")
+                        }
+                    }
+                    val hasStored = !st.existingCredRef.isNullOrBlank() && !st.clearStoredKeyRequested
+                    val storedHint = if (hasStored) "已安全保存，留空则保持不变" else null
+
+                    addView(ZeroClipComponents.createBodyText(this@SettingsActivity, theme, "APPID", color = theme.subText))
+                    val appIdInput = ZeroClipComponents.createInput(
+                        this@SettingsActivity,
+                        theme,
+                        hint = storedHint ?: "输入讯飞控制台 APPID",
+                        initialValue = appIdDraft,
+                    )
+                    appIdInput.addTextChangedListener(
+                        SimpleTextWatcher {
+                            appIdDraft = it
+                            syncXfyunDraft()
                         },
                     )
+                    addView(appIdInput)
+                    addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 8))
+
+                    addView(ZeroClipComponents.createBodyText(this@SettingsActivity, theme, "APIKey (accessKeyId)", color = theme.subText))
+                    val accessKeyIdInput = ZeroClipComponents.createInput(
+                        this@SettingsActivity,
+                        theme,
+                        hint = storedHint ?: "输入 accessKeyId（APIKey）",
+                        initialValue = accessKeyIdDraft,
+                        isPassword = true,
+                    )
+                    accessKeyIdInput.addTextChangedListener(
+                        SimpleTextWatcher {
+                            accessKeyIdDraft = it
+                            syncXfyunDraft()
+                        },
+                    )
+                    addView(accessKeyIdInput)
+                    addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 8))
+
+                    addView(ZeroClipComponents.createBodyText(this@SettingsActivity, theme, "APISecret (accessKeySecret)", color = theme.subText))
+                    val accessKeySecretInput = ZeroClipComponents.createInput(
+                        this@SettingsActivity,
+                        theme,
+                        hint = storedHint ?: "输入 accessKeySecret（APISecret）",
+                        initialValue = accessKeySecretDraft,
+                        isPassword = true,
+                    )
+                    accessKeySecretInput.addTextChangedListener(
+                        SimpleTextWatcher {
+                            accessKeySecretDraft = it
+                            syncXfyunDraft()
+                        },
+                    )
+                    addView(accessKeySecretInput)
                     addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 6))
-                }
-                val modelInput = ZeroClipComponents.createInput(
-                    this@SettingsActivity,
-                    theme,
-                    hint = "输入或点选预设对话模型 ID",
-                    initialValue = st.chatModelId,
-                )
-                modelInput.addTextChangedListener(SimpleTextWatcher { editorController.updateChatModelId(it) })
-                addView(modelInput)
-                if (st.presetModels.isNotEmpty()) {
-                    val chips = ZeroClipComponents.createChipGroup(this@SettingsActivity)
-                    st.presetModels.forEach { modelId ->
-                        chips.addView(
-                            ZeroClipComponents.createChip(this@SettingsActivity, theme, modelId, st.chatModelId == modelId) {
-                                editorController.updateChatModelId(modelId)
-                                renderCurrentRoute(preserveScroll = true)
+                    addView(
+                        ZeroClipComponents.createBodyText(
+                            this@SettingsActivity,
+                            theme,
+                            "保存时将自动打包为 appId:accessKeyId:accessKeySecret 存入安全凭据库，绝不写入 byok_state.json 或 .tnbak 备份。修改时三项全留空可保留原有凭据。",
+                        ),
+                    )
+                },
+            )
+        } else {
+            card.addView(
+                ZeroClipComponents.createVerticalBlock(this).apply {
+                    addView(
+                        ZeroClipComponents.createFormLabelRow(
+                            this@SettingsActivity,
+                            theme,
+                            label = "API Key",
+                            actionText = if (st.hasCredentialOrDraft) "清空凭据" else null,
+                            onAction = if (st.hasCredentialOrDraft) {
+                                {
+                                    editorController.requestClearStoredKey()
+                                    renderCurrentRoute()
+                                }
+                            } else {
+                                null
                             },
-                        )
+                        ),
+                    )
+                    val keyHint = if (!st.existingCredRef.isNullOrBlank() && !st.clearStoredKeyRequested) {
+                        "已安全保存凭据，留空则保持不变"
+                    } else {
+                        "输入你的 API Key（受控存储在安全凭据库）"
                     }
-                    addView(chips)
-                }
-            },
-        )
+                    val keyInput = ZeroClipComponents.createInput(
+                        this@SettingsActivity,
+                        theme,
+                        hint = keyHint,
+                        initialValue = st.apiKeyDraft,
+                        isPassword = true,
+                    )
+                    keyInput.addTextChangedListener(SimpleTextWatcher { editorController.updateApiKeyDraft(it) })
+                    addView(keyInput)
+                    addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 6))
+                    addView(
+                        ZeroClipComponents.createBodyText(
+                            this@SettingsActivity,
+                            theme,
+                            "凭据仅通过受控句柄引用，绝不写入 .tnbak 备份文件。",
+                        ),
+                    )
+                },
+            )
+        }
         card.addView(ZeroClipComponents.createDivider(this, theme))
 
-        // Optional ASR model ID
+        // Chat model ID (hidden for pure-ASR providers such as doubao_asr)
+        if (!st.isPureAsrProvider) {
+            card.addView(
+                ZeroClipComponents.createVerticalBlock(this).apply {
+                    addView(
+                        ZeroClipComponents.createFormLabelRow(
+                            this@SettingsActivity,
+                            theme,
+                            label = "对话模型 ID",
+                            actionText = if (st.supportsModelFetch) {
+                                if (st.isFetchingModels) "拉取中…" else "拉取在线模型 (/models)"
+                            } else {
+                                null
+                            },
+                            onAction = if (st.supportsModelFetch && !st.isFetchingModels) {
+                                {
+                                    activityScope.launch {
+                                        val result = editorController.fetchRemoteModels()
+                                        if (editorController.state.value.reauthDialog != null) {
+                                            showEndpointReauthDialog(editorController.state.value.reauthDialog!!)
+                                        } else {
+                                            result.onSuccess { list ->
+                                                showToast("已拉取 ${list.size} 个可用模型")
+                                            }.onFailure { err ->
+                                                showToast(err.message ?: "拉取失败")
+                                            }
+                                            renderCurrentRoute(preserveScroll = true)
+                                        }
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                        ),
+                    )
+                    val chatOptions = st.availableModels.filter { it.capability == ModelCapability.CHAT }
+                    if (chatOptions.isNotEmpty()) {
+                        addView(
+                            ZeroClipComponents.createButton(
+                                this@SettingsActivity,
+                                theme,
+                                text = "从列表选择模型（共 ${chatOptions.size} 个）▾",
+                                style = ButtonStyle.SECONDARY,
+                            ) {
+                                showModelPickerDialog(
+                                    title = "选择对话模型",
+                                    options = chatOptions,
+                                    currentId = st.chatModelId,
+                                ) { chosen ->
+                                    editorController.updateChatModelId(chosen.id)
+                                    renderCurrentRoute(preserveScroll = true)
+                                }
+                            },
+                        )
+                        addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 6))
+                    }
+                    val modelInput = ZeroClipComponents.createInput(
+                        this@SettingsActivity,
+                        theme,
+                        hint = "输入或点选预设对话模型 ID",
+                        initialValue = st.chatModelId,
+                    )
+                    modelInput.addTextChangedListener(SimpleTextWatcher { editorController.updateChatModelId(it) })
+                    addView(modelInput)
+                    if (st.presetModels.isNotEmpty()) {
+                        val chips = ZeroClipComponents.createChipGroup(this@SettingsActivity)
+                        st.presetModels.forEach { modelId ->
+                            chips.addView(
+                                ZeroClipComponents.createChip(this@SettingsActivity, theme, modelId, st.chatModelId == modelId) {
+                                    editorController.updateChatModelId(modelId)
+                                    renderCurrentRoute(preserveScroll = true)
+                                },
+                            )
+                        }
+                        addView(chips)
+                    }
+                },
+            )
+            card.addView(ZeroClipComponents.createDivider(this, theme))
+        }
+
+        // ASR model ID (required for pure-ASR providers, optional otherwise)
         card.addView(
             ZeroClipComponents.createVerticalBlock(this).apply {
-                addView(ZeroClipComponents.createFormLabelRow(this@SettingsActivity, theme, "可选 ASR 语音识别模型 ID"))
+                val asrLabel = if (st.isPureAsrProvider) "ASR 语音识别模型 ID" else "可选 ASR 语音识别模型 ID"
+                addView(ZeroClipComponents.createFormLabelRow(this@SettingsActivity, theme, asrLabel))
                 val asrHint = when (st.providerId) {
                     "siliconflow" -> "推荐 FunAudioLLM/SenseVoiceSmall 或 TeleAI/TeleSpeechASR"
                     "dashscope" -> "推荐 qwen3-asr-flash"
-                    "doubao_asr" -> "默认 volc.bigasr.auc_turbo（Key 支持单 Key 或 AppID:AccessKey）"
+                    "doubao_asr" -> "默认 seed-asr-realtime-2.5-261225（仅填单个 X-Api-Key 即可保存）"
+                    "xfyun_asr" -> "默认 rtasr-llm-autodialect（中英 + 202 种方言免切 + 角色分离）"
                     "minimax" -> "默认 asr-1.0"
                     "deepseek" -> "默认 deepseek-asr（官方 /v1/tools/asr，无需传 model）"
                     else -> "例如：FunAudioLLM/SenseVoiceSmall / qwen3-asr-flash（留空表示不提供 ASR）"
@@ -3639,7 +4001,16 @@ class SettingsActivity : AppCompatActivity() {
                 val asrPresets = when (st.providerId) {
                     "siliconflow" -> listOf("FunAudioLLM/SenseVoiceSmall", "TeleAI/TeleSpeechASR")
                     "dashscope" -> listOf("qwen3-asr-flash")
-                    "doubao_asr" -> listOf("volc.bigasr.auc_turbo")
+                    "doubao_asr" -> listOf(
+                        "seed-asr-realtime-2.5-261225",
+                        "seed-asr-realtime-2.0",
+                        "volc.seedasr.sauc.duration",
+                        "volc.bigasr.auc_turbo",
+                    )
+                    "xfyun_asr" -> listOf(
+                        "rtasr-llm-autodialect",
+                        "rtasr-llm-autominor",
+                    )
                     "minimax" -> listOf("asr-1.0")
                     "deepseek" -> listOf("deepseek-asr")
                     else -> emptyList()
@@ -3650,7 +4021,7 @@ class SettingsActivity : AppCompatActivity() {
                         asrChips.addView(
                             ZeroClipComponents.createChip(this@SettingsActivity, theme, preset, st.asrModelId == preset) {
                                 editorController.updateAsrModelId(preset)
-                                renderCurrentRoute()
+                                renderCurrentRoute(preserveScroll = true)
                             },
                         )
                     }
@@ -3662,7 +4033,17 @@ class SettingsActivity : AppCompatActivity() {
                         ZeroClipComponents.createBodyText(
                             this@SettingsActivity,
                             theme,
-                            "提示：火山豆包极速 ASR 支持原生说话人分离，API Key 可直接填 X-Api-Key 或填写「AppID:AccessKey」。",
+                            "提示：seed-asr-realtime-* 使用新版 Realtime JSON WebSocket 协议（仅需单个 X-Api-Key，原生支持逐字流式、主讲人降噪与会议声纹分离，自动旁路本地流式与声纹包）；sauc 型号保留旧版二进制流式兼容。",
+                            color = theme.subText,
+                        ),
+                    )
+                } else if (st.providerId == "xfyun_asr") {
+                    addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 4))
+                    addView(
+                        ZeroClipComponents.createBodyText(
+                            this@SettingsActivity,
+                            theme,
+                            "提示：讯飞实时转写大模型（rtasr_llm）原生支持逐字流式、方言/多语种免切与会议角色分离，已自动旁路本地流式与声纹包；rtasr-llm-autodialect 支持中英及 202 种方言免切，rtasr-llm-autominor 支持多语种免切。",
                             color = theme.subText,
                         ),
                     )
@@ -4383,7 +4764,7 @@ class SettingsActivity : AppCompatActivity() {
                     ZeroClipComponents.createBodyText(
                         this@SettingsActivity,
                         theme,
-                        "备份文件使用 Argon2id + AES-256-GCM 加密，不含任何 API Key。恢复支持合并或覆盖，默认不导入跨设备触控校准。",
+                        "备份文件使用 Argon2id + AES-256-GCM 加密，自动合并所有已导入的个人词库分片（ext_*）与自学习词/双字/短语（不含内置词包、通讯录、应用名、每日热词与 API Key），换机只需导出/导入一次。恢复默认不导入跨设备触控校准。",
                     ),
                 )
                 st.lastBackupSummary?.let { summary ->
@@ -4397,6 +4778,10 @@ class SettingsActivity : AppCompatActivity() {
                     pickBackupLauncher.launch(arrayOf("*/*"))
                 }
                 addView(ZeroClipComponents.createButtonRow(this@SettingsActivity, listOf(expBtn, resBtn)))
+                val expTxtBtn = ZeroClipComponents.createButton(this@SettingsActivity, theme, "导出合并词表 (.txt)", ButtonStyle.SECONDARY) {
+                    exportMergedDictTxtLauncher.launch("typeneo_personal_dict_merged.txt")
+                }
+                addView(expTxtBtn)
             },
         )
         container.addView(bakCard)
@@ -4748,6 +5133,767 @@ class SettingsActivity : AppCompatActivity() {
             }
             renderCurrentRoute()
         }
+    }
+
+    private fun maybeRunDailySilentUpdateCheck() {
+        if (silentUpdateCheckTriggered) return
+        if (!updateManager.shouldRunDailySilentCheck()) return
+        silentUpdateCheckTriggered = true
+        activityScope.launch {
+            val result = updateManager.checkLatestRelease(
+                currentVersion = BuildConfig.VERSION_NAME,
+                force = false,
+            )
+            if (result is UpdateCheckResult.Success && !isFinishing && !isDestroyed) {
+                latestUpdateReleaseInfo = result.info
+                if (result.info.hasUpdate && currentRoute == SettingsViewRoute.OVERVIEW) {
+                    renderCurrentRoute(preserveScroll = true)
+                }
+            }
+        }
+    }
+
+    private fun triggerManualUpdateCheck() {
+        showToast("正在检查更新…")
+        activityScope.launch {
+            val result = updateManager.checkLatestRelease(
+                currentVersion = BuildConfig.VERSION_NAME,
+                force = true,
+            )
+            if (isFinishing || isDestroyed) return@launch
+            when (result) {
+                is UpdateCheckResult.Success -> {
+                    latestUpdateReleaseInfo = result.info
+                    if (currentRoute == SettingsViewRoute.OVERVIEW || currentRoute == SettingsViewRoute.PRIVACY_AND_DIAG) {
+                        renderCurrentRoute(preserveScroll = true)
+                    }
+                    showUpdateReleaseDialog(result.info)
+                }
+                is UpdateCheckResult.Failed -> {
+                    val theme = currentTheme()
+                    val box = LinearLayout(this@SettingsActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(
+                            ZeroClipComponents.dp(this@SettingsActivity, 18),
+                            ZeroClipComponents.dp(this@SettingsActivity, 10),
+                            ZeroClipComponents.dp(this@SettingsActivity, 18),
+                            0,
+                        )
+                        addView(ZeroClipComponents.createBodyText(this@SettingsActivity, theme, result.message, color = theme.text))
+                    }
+                    activeUpdateDialog?.dismiss()
+                    activeUpdateDialog = AlertDialog.Builder(this@SettingsActivity)
+                        .setTitle("检查更新失败")
+                        .setView(box)
+                        .setNegativeButton("关闭", null)
+                        .setNeutralButton("镜像加速设置") { _, _ -> showUpdateMirrorDialog() }
+                        .setPositiveButton("前往 Releases 页面") { _, _ ->
+                            runCatching {
+                                startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(AppUpdateManager.RELEASES_PAGE_URL)),
+                                )
+                            }.onFailure { showToast("无法打开浏览器") }
+                        }
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun showUpdateReleaseDialog(info: UpdateReleaseInfo) {
+        val theme = currentTheme()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                ZeroClipComponents.dp(this@SettingsActivity, 18),
+                ZeroClipComponents.dp(this@SettingsActivity, 10),
+                ZeroClipComponents.dp(this@SettingsActivity, 18),
+                0,
+            )
+        }
+        val currentVer = "v${BuildConfig.VERSION_NAME}"
+        val remoteVer = "v${AppUpdateManager.stripVersionPrefix(info.tagName)}"
+        val summaryText = if (info.hasUpdate) {
+            "当前版本：$currentVer → 最新版本：$remoteVer"
+        } else {
+            "当前已是最新版本（$currentVer）"
+        }
+        box.addView(
+            ZeroClipComponents.createBadge(
+                this,
+                theme,
+                if (info.hasUpdate) "发现新版本 $remoteVer" else "已是最新",
+                if (info.hasUpdate) BadgeTone.OK else BadgeTone.BLUE,
+            ),
+        )
+        box.addView(ZeroClipComponents.createSpacer(this, 8))
+        box.addView(ZeroClipComponents.createBodyText(this, theme, summaryText, color = theme.text))
+        info.apkAsset?.let { asset ->
+            val sizeMb = asset.sizeBytes / (1024.0 * 1024.0)
+            val sizeText = if (sizeMb >= 0.1) String.format(Locale.ROOT, "%.1f MB", sizeMb) else "未知大小"
+            val shaLabel = if (info.expectedSha256 != null || info.sha256SidecarAsset != null) " · 含 SHA-256 校验" else ""
+            box.addView(ZeroClipComponents.createSpacer(this, 4))
+            box.addView(ZeroClipComponents.createBodyText(this, theme, "安装包：${asset.name}（$sizeText$shaLabel）"))
+        }
+
+        val notes = info.body.trim().ifBlank { "暂无更新说明" }
+        val notesScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ZeroClipComponents.dp(this@SettingsActivity, 160),
+            ).apply { topMargin = ZeroClipComponents.dp(this@SettingsActivity, 8) }
+            addView(ZeroClipComponents.createBodyText(this@SettingsActivity, theme, notes, color = theme.text))
+        }
+        box.addView(notesScroll)
+
+        val mirrorRowText = updateManager.getMirrorPrefix().ifBlank { "官方直连" }
+        val mirrorBtn = ZeroClipComponents.createButton(
+            this,
+            theme,
+            "镜像加速设置（当前：$mirrorRowText）",
+            ButtonStyle.SECONDARY,
+        ) {
+            activeUpdateDialog?.dismiss()
+            showUpdateMirrorDialog { showUpdateReleaseDialog(info) }
+        }
+        box.addView(ZeroClipComponents.createSpacer(this, 8))
+        box.addView(mirrorBtn)
+
+        val progressBar = ZeroClipComponents.createProgressBar(this, 0, theme).apply {
+            visibility = View.GONE
+        }
+        val progressLabel = ZeroClipComponents.createBodyText(this, theme, "").apply {
+            visibility = View.GONE
+        }
+        box.addView(progressBar)
+        box.addView(progressLabel)
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(if (info.hasUpdate) "发现新版本：${info.title}" else "版本与更新")
+            .setView(box)
+            .setNegativeButton("关闭", null)
+            .setNeutralButton("浏览器下载") { _, _ ->
+                runCatching {
+                    startActivity(updateManager.buildBrowserDownloadIntent(info))
+                }.onFailure { showToast("无法打开浏览器下载") }
+            }
+
+        if (info.hasUpdate && info.apkAsset != null) {
+            builder.setPositiveButton("应用内下载安装", null)
+        } else if (info.hasUpdate) {
+            builder.setPositiveButton("忽略此版本") { _, _ ->
+                updateManager.setIgnoredVersion(info.tagName)
+                showToast("已忽略 $remoteVer")
+                renderCurrentRoute(preserveScroll = true)
+            }
+        }
+
+        val dialog = builder.create()
+        activeUpdateDownloadJob?.cancel()
+        activeUpdateDownloadJob = null
+        activeUpdateDialog?.dismiss()
+        activeUpdateDialog = dialog
+        var localDownloadJob: Job? = null
+        dialog.setOnDismissListener {
+            localDownloadJob?.cancel()
+            if (activeUpdateDownloadJob === localDownloadJob) {
+                activeUpdateDownloadJob = null
+            }
+            if (activeUpdateDialog === dialog) {
+                activeUpdateDialog = null
+            }
+        }
+        dialog.show()
+
+        if (info.hasUpdate && info.apkAsset != null) {
+            val installBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            installBtn?.setOnClickListener {
+                installBtn.isEnabled = false
+                installBtn.text = "下载中…"
+                progressBar.visibility = View.VISIBLE
+                progressLabel.visibility = View.VISIBLE
+                progressBar.isIndeterminate = false
+                progressBar.progress = 0
+                progressLabel.text = "正在连接下载服务器…"
+
+                localDownloadJob?.cancel()
+                val job = activityScope.launch {
+                    val dlRes = updateManager.downloadApk(
+                        releaseInfo = info,
+                        onProgress = { downloaded, total ->
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                                if (total > 0L) {
+                                    progressBar.isIndeterminate = false
+                                    val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                                    progressBar.progress = pct
+                                    val dlMb = downloaded / (1024.0 * 1024.0)
+                                    progressLabel.text = String.format(Locale.ROOT, "下载中 %d%%（%.1f / %.1f MB）", pct, dlMb, total / (1024.0 * 1024.0))
+                                } else {
+                                    progressBar.isIndeterminate = true
+                                    val dlMb = downloaded / (1024.0 * 1024.0)
+                                    progressLabel.text = String.format(Locale.ROOT, "已下载 %.1f MB", dlMb)
+                                }
+                            }
+                        },
+                    )
+                    if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
+                    progressBar.isIndeterminate = false
+                    when (dlRes) {
+                        is ApkDownloadResult.Success -> {
+                            progressBar.progress = 100
+                            val verifiedMsg = if (dlRes.sha256Verified) "（SHA-256 校验通过）" else ""
+                            progressLabel.text = "下载完成$verifiedMsg"
+                            installBtn.isEnabled = true
+                            installBtn.text = "立即安装"
+                            launchApkInstallFlow(dlRes.file)
+                            installBtn.setOnClickListener { launchApkInstallFlow(dlRes.file) }
+                        }
+                        is ApkDownloadResult.Failed -> {
+                            progressLabel.text = dlRes.message
+                            installBtn.isEnabled = true
+                            installBtn.text = "重试下载"
+                            showToast(dlRes.message)
+                        }
+                    }
+                }
+                localDownloadJob = job
+                activeUpdateDownloadJob = job
+            }
+        }
+    }
+
+    private fun launchApkInstallFlow(apkFile: File) {
+        if (!updateManager.canRequestPackageInstalls()) {
+            showToast("请先授予「安装未知应用」权限，返回后再次点击安装")
+            runCatching {
+                startActivity(updateManager.createUnknownSourcesSettingsIntent())
+            }.onFailure {
+                showToast("无法打开权限设置，请手动在系统设置中允许安装未知应用")
+            }
+            return
+        }
+        runCatching {
+            startActivity(updateManager.buildInstallIntent(apkFile))
+        }.onFailure {
+            showToast("唤起安装器失败：${it.message ?: it::class.java.simpleName}")
+        }
+    }
+
+    private fun showUpdateMirrorDialog(onSaved: (() -> Unit)? = null) {
+        val theme = currentTheme()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                ZeroClipComponents.dp(this@SettingsActivity, 18),
+                ZeroClipComponents.dp(this@SettingsActivity, 10),
+                ZeroClipComponents.dp(this@SettingsActivity, 18),
+                0,
+            )
+        }
+        val currentPrefix = updateManager.getMirrorPrefix()
+        val input = ZeroClipComponents.createInput(
+            this,
+            theme,
+            hint = "留空为官方直连，例如 https://gh-proxy.com/",
+            initialValue = currentPrefix,
+        )
+        box.addView(ZeroClipComponents.createBodyText(this, theme, "可选 GitHub 下载加速镜像前缀（仅用于下载 APK 与校验文件）："))
+        box.addView(ZeroClipComponents.createSpacer(this, 8))
+        val chipGroup = ZeroClipComponents.createChipGroup(this)
+        AppUpdateManager.MIRROR_PRESETS.forEach { (label, prefix) ->
+            chipGroup.addView(
+                ZeroClipComponents.createChip(this, theme, label, currentPrefix == prefix) {
+                    input.setText(prefix)
+                },
+            )
+        }
+        box.addView(chipGroup)
+        box.addView(ZeroClipComponents.createSpacer(this, 8))
+        box.addView(input)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("更新加速镜像设置")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存", null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            val rawPrefix = input.text?.toString().orEmpty().trim()
+            if (!AppUpdateManager.isValidMirrorPrefix(rawPrefix)) {
+                showToast("镜像地址无效，请输入 http:// 或 https:// 开头的域名（或留空直连）")
+                return@setOnClickListener
+            }
+            updateManager.setMirrorPrefix(rawPrefix)
+            val saved = updateManager.getMirrorPrefix()
+            dialog.dismiss()
+            showToast(if (saved.isBlank()) "已切换为官方直连" else "已保存镜像：$saved")
+            if (currentRoute == SettingsViewRoute.PRIVACY_AND_DIAG || currentRoute == SettingsViewRoute.OVERVIEW) {
+                renderCurrentRoute(preserveScroll = true)
+            }
+            onSaved?.invoke()
+        }
+    }
+
+    private fun renderAiConfigPortabilityCard(theme: ZeroClipTheme, container: LinearLayout) {
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "跨设备配置迁移（密码加密导出 / 导入）"))
+        val card = ZeroClipComponents.createCard(this, theme)
+        card.addView(
+            ZeroClipComponents.createVerticalBlock(this).apply {
+                addView(
+                    ZeroClipComponents.createBodyText(
+                        this@SettingsActivity,
+                        theme,
+                        "使用独立密码与 AES-256-GCM 打包供应商、API Key、场景路由与模型覆盖为 .tnaicfg 文件；与零密钥 .tnbak 词库备份完全隔离。",
+                        color = theme.subText,
+                    ),
+                )
+            },
+        )
+        card.addView(ZeroClipComponents.createDivider(this, theme))
+        card.addView(
+            ZeroClipComponents.createVerticalBlock(this).apply {
+                val exportBtn = ZeroClipComponents.createButton(
+                    this@SettingsActivity,
+                    theme,
+                    "设置密码导出 .tnaicfg",
+                    ButtonStyle.SECONDARY,
+                ) {
+                    promptExportAiConfigPassword()
+                }
+                val importBtn = ZeroClipComponents.createButton(
+                    this@SettingsActivity,
+                    theme,
+                    "导入 .tnaicfg 配置",
+                    ButtonStyle.SECONDARY,
+                ) {
+                    pickAiConfigLauncher.launch(arrayOf("*/*"))
+                }
+                addView(ZeroClipComponents.createButtonRow(this@SettingsActivity, listOf(exportBtn, importBtn)))
+            },
+        )
+        container.addView(card)
+    }
+
+    private fun promptExportAiConfigPassword() {
+        val gateway = SettingsDependencies.byokGateway as? ByokGateway
+        if (gateway == null) {
+            showToast("当前网关实例不支持加密导出")
+            return
+        }
+        val theme = currentTheme()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                ZeroClipComponents.dp(this@SettingsActivity, 18),
+                ZeroClipComponents.dp(this@SettingsActivity, 10),
+                ZeroClipComponents.dp(this@SettingsActivity, 18),
+                0,
+            )
+        }
+        val pwd1 = ZeroClipComponents.createInput(this, theme, hint = "设置导出密码（至少 6 位）", isPassword = true)
+        val pwd2 = ZeroClipComponents.createInput(this, theme, hint = "再次输入确认密码", isPassword = true)
+        box.addView(ZeroClipComponents.createBodyText(this, theme, "请妥善保管此密码；导入到其他手机时必须输入完全相同的密码。"))
+        box.addView(ZeroClipComponents.createSpacer(this, 8))
+        box.addView(pwd1)
+        box.addView(ZeroClipComponents.createSpacer(this, 8))
+        box.addView(pwd2)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("导出 .tnaicfg 加密配置")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("下一步：选择保存位置", null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            val s1 = pwd1.text?.toString().orEmpty()
+            val s2 = pwd2.text?.toString().orEmpty()
+            when {
+                s1.length < AiConfigCryptoPortability.MIN_PASSWORD_LENGTH -> {
+                    showToast("密码长度至少需要 ${AiConfigCryptoPortability.MIN_PASSWORD_LENGTH} 位")
+                }
+                s1 != s2 -> {
+                    showToast("两次输入的密码不一致")
+                }
+                else -> {
+                    pendingAiConfigExportPassword?.let { java.util.Arrays.fill(it, '\u0000') }
+                    pendingAiConfigExportPassword = s1.toCharArray()
+                    pwd1.setText("")
+                    pwd2.setText("")
+                    dialog.dismiss()
+                    val dateTag = SimpleDateFormat("yyyyMMdd", Locale.ROOT).format(Date())
+                    exportAiConfigLauncher.launch("TypeNeo_AI_Config_$dateTag.tnaicfg")
+                }
+            }
+        }
+    }
+
+    private fun executeAiConfigExport(uri: Uri, password: CharArray) {
+        val gateway = SettingsDependencies.byokGateway as? ByokGateway
+        if (gateway == null) {
+            java.util.Arrays.fill(password, '\u0000')
+            showToast("当前网关实例不支持加密导出")
+            return
+        }
+        val exportJob = activityScope.launch {
+            val dateTag = SimpleDateFormat("yyyyMMdd", Locale.ROOT).format(Date())
+            val fileName = "TypeNeo_AI_Config_$dateTag.tnaicfg"
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val bundle = AiConfigCryptoPortability.exportBundle(
+                        byokGateway = gateway,
+                        routingStore = SettingsDependencies.aiGatewayRoutingStore,
+                        appVersion = BuildConfig.VERSION_NAME,
+                    )
+                    val encrypted = AiConfigCryptoPortability.encrypt(bundle, password).getOrThrow()
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(encrypted)
+                        out.flush()
+                    } ?: error("无法写入目标文件")
+                    val tempShare = AiConfigCryptoPortability.writeTempExportFile(cacheDir, encrypted, fileName)
+                    Result.success(Triple(tempShare, bundle.providers.size, bundle.providers.count { !it.apiKey.isNullOrBlank() }))
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                } finally {
+                    java.util.Arrays.fill(password, '\u0000')
+                }
+            }
+            if (isFinishing || isDestroyed) return@launch
+            result.onSuccess { (shareFile, provCount, keyCount) ->
+                AlertDialog.Builder(this@SettingsActivity)
+                    .setTitle("加密导出成功")
+                    .setMessage("已导出 $provCount 个渠道（含 $keyCount 个加密密钥）及场景路由配置。\n\n如需立刻迁移到另一部手机，可一键分享发送此加密文件。")
+                    .setNegativeButton("完成", null)
+                    .setPositiveButton("分享发送到其他手机") { _, _ ->
+                        shareExportedAiConfigFile(shareFile)
+                    }
+                    .show()
+            }.onFailure { err ->
+                showToast("导出失败：${err.message ?: err::class.java.simpleName}")
+            }
+        }
+        exportJob.invokeOnCompletion { java.util.Arrays.fill(password, '\u0000') }
+    }
+
+    private fun executeExportMergedDictTxt(uri: Uri) {
+        val repo = SettingsDependencies.dictRepository as? com.typeneo.dict.RustPersonalDictRepository
+        if (repo == null) {
+            showToast("个人词库引擎尚未初始化")
+            return
+        }
+        showToast("正在合并导出个人词表…")
+        activityScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val tmp = File(cacheDir, "merged_personal_${System.currentTimeMillis()}.txt")
+                    try {
+                        val count = repo.exportMergedPersonalDictTsv(tmp).getOrThrow()
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            tmp.inputStream().use { input -> input.copyTo(out) }
+                        } ?: error("无法写入目标文件")
+                        count
+                    } finally {
+                        runCatching { tmp.delete() }
+                    }
+                }
+            }
+            result.onSuccess { count ->
+                showToast("已导出合并词表（$count 条唯一词条）")
+            }.onFailure { err ->
+                showToast("导出合并词表失败：${err.message ?: err::class.java.simpleName}")
+            }
+        }
+    }
+
+    private fun executeExportSettingsPrefs(uri: Uri) {
+        val graph = TypeNeoAppGraph.get(this)
+        activityScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bundle = SettingsPortability.exportBundle(
+                        prefStore = SettingsDependencies.prefStore,
+                        extraPrefsStore = SettingsDependencies.extraPrefsStore,
+                        rewriteStyleStore = SettingsDependencies.rewriteStyleStore,
+                        customEnWhitelistStore = graph.customEnWhitelistStore,
+                        updateMirrorPrefix = updateManager.getMirrorPrefix(),
+                        customBgFile = CustomSkinMediaStore.keyboardBackgroundFile(this@SettingsActivity),
+                        customFloatIconFile = CustomSkinMediaStore.floatIconFile(this@SettingsActivity),
+                        appVersion = BuildConfig.VERSION_NAME,
+                    )
+                    val bytes = SettingsPortability.encode(bundle).getOrThrow()
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    } ?: error("无法写入目标文件")
+                    val shareFile = SettingsPortability.writeTempExportFile(
+                        cacheDir,
+                        bytes,
+                        SettingsPortability.DEFAULT_FILE_NAME,
+                    )
+                    Triple(bytes.size, shareFile, bundle)
+                }
+            }
+            res.onSuccess { (sizeBytes, shareFile, bundle) ->
+                val kb = (sizeBytes / 1024.0).coerceAtLeast(0.1)
+                val extras = buildList {
+                    if (bundle.customBgJpegB64 != null) add("含背景图")
+                    if (bundle.customFloatIconPngB64 != null) add("含悬浮图标")
+                    if (bundle.extraPrefs.perAppSceneOverrides.isNotEmpty()) add("分应用 ${bundle.extraPrefs.perAppSceneOverrides.size} 项")
+                    if (bundle.rewriteStyles.isNotEmpty()) add("改写风格 ${bundle.rewriteStyles.size} 项")
+                }.joinToString(" · ")
+                val msg = "已导出设置（${"%.1f".format(Locale.ROOT, kb)} KB）" +
+                    if (extras.isNotEmpty()) "\n$extras" else ""
+                AlertDialog.Builder(this@SettingsActivity)
+                    .setTitle("个性化设置已导出")
+                    .setMessage(msg + "\n\n不含任何 API Key、个人词库或本机触控校准。")
+                    .setNegativeButton("完成", null)
+                    .setPositiveButton("直接分享") { _, _ ->
+                        runCatching {
+                            val shareUri = FileProvider.getUriForFile(
+                                this@SettingsActivity,
+                                "${packageName}.fileprovider",
+                                shareFile,
+                            )
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "application/octet-stream"
+                                putExtra(Intent.EXTRA_STREAM, shareUri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            startActivity(Intent.createChooser(sendIntent, "发送 .tnprefs 个性化设置"))
+                        }.onFailure { e -> showToast("分享失败：${e.message}") }
+                    }
+                    .show()
+            }.onFailure { err ->
+                showToast("导出设置失败：${err.message ?: err::class.java.simpleName}")
+            }
+        }
+    }
+
+    private fun executePreviewSettingsPrefs(uri: Uri) {
+        val graph = TypeNeoAppGraph.get(this)
+        activityScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                        readBoundedBytes(input, SettingsPortability.MAX_FILE_SIZE_BYTES)
+                    } ?: error("无法读取所选文件")
+                    SettingsPortability.decodeAndPreview(bytes).getOrThrow()
+                }
+            }
+            res.onSuccess { decoded ->
+                val p = decoded.preview
+                val detail = buildString {
+                    appendLine("来源版本：v${p.appVersion.ifBlank { "未知" }}")
+                    appendLine("主题皮肤：${p.skinLabel}")
+                    appendLine("自定义背景：${if (p.hasCustomBg) "包含" else "无"} · 悬浮图标：${if (p.hasCustomFloatIcon) "包含" else "无"}")
+                    appendLine("工具栏：${p.toolbarCount} 项 · 分应用规则：${p.sceneOverrideCount} 项")
+                    appendLine("改写风格：${p.rewriteStyleCount} 项 · 自定义英文词：${p.customEnWordCount} 个")
+                    if (p.hasUpdateMirror) appendLine("更新镜像：包含")
+                    append("\n导入将保留本机 API Key、个人词库及触控校准。")
+                }
+                AlertDialog.Builder(this@SettingsActivity)
+                    .setTitle("确认导入个性化设置")
+                    .setMessage(detail)
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("一键应用") { _, _ ->
+                        activityScope.launch {
+                            val summary = withContext(Dispatchers.IO) {
+                                SettingsPortability.applyImport(
+                                    bundle = decoded.bundle,
+                                    prefStore = SettingsDependencies.prefStore,
+                                    extraPrefsStore = SettingsDependencies.extraPrefsStore,
+                                    rewriteStyleStore = SettingsDependencies.rewriteStyleStore,
+                                    customEnWhitelistStore = graph.customEnWhitelistStore,
+                                    updateMirrorSetter = { mirror -> updateManager.setMirrorPrefix(mirror) },
+                                    customBgFile = CustomSkinMediaStore.keyboardBackgroundFile(this@SettingsActivity),
+                                    customFloatIconFile = CustomSkinMediaStore.floatIconFile(this@SettingsActivity),
+                                )
+                            }
+                            graph.syncMeetingFloatCapsule(suppressForSensitiveInput = false)
+                            showToast("已应用：${summary.skinApplied}" +
+                                (if (summary.customBgRestored) " · 已恢复背景图" else "") +
+                                (if (summary.customFloatIconRestored) " · 已恢复悬浮图标" else ""))
+                            renderCurrentRoute(preserveScroll = true)
+                        }
+                    }
+                    .show()
+            }.onFailure { err ->
+                showToast("读取设置失败：${err.message ?: err::class.java.simpleName}")
+            }
+        }
+    }
+
+    private fun shareExportedAiConfigFile(file: File) {
+        runCatching {
+            val shareUri = FileProvider.getUriForFile(
+                this,
+                "${packageName}.fileprovider",
+                file,
+            )
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/octet-stream"
+                putExtra(Intent.EXTRA_STREAM, shareUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(sendIntent, "发送 .tnaicfg 加密配置"))
+        }.onFailure { err ->
+            showToast("分享失败：${err.message ?: err::class.java.simpleName}")
+        }
+    }
+
+    private fun promptImportAiConfigPassword(uri: Uri) {
+        val gateway = SettingsDependencies.byokGateway as? ByokGateway
+        if (gateway == null) {
+            showToast("当前网关实例不支持加密导入")
+            return
+        }
+        val theme = currentTheme()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                ZeroClipComponents.dp(this@SettingsActivity, 18),
+                ZeroClipComponents.dp(this@SettingsActivity, 10),
+                ZeroClipComponents.dp(this@SettingsActivity, 18),
+                0,
+            )
+        }
+        val pwdInput = ZeroClipComponents.createInput(this, theme, hint = "输入 .tnaicfg 解密密码（至少 6 位）", isPassword = true)
+        box.addView(pwdInput)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("导入 .tnaicfg 加密配置")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("解密并预览", null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            val pwd = pwdInput.text?.toString().orEmpty()
+            if (pwd.length < AiConfigCryptoPortability.MIN_PASSWORD_LENGTH) {
+                showToast("密码长度至少需要 ${AiConfigCryptoPortability.MIN_PASSWORD_LENGTH} 位")
+                return@setOnClickListener
+            }
+            val pwdChars = pwd.toCharArray()
+            pwdInput.setText("")
+            dialog.dismiss()
+            val importJob = activityScope.launch {
+                val decryptResult = withContext(Dispatchers.IO) {
+                    try {
+                        val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                            readBoundedBytes(input, AiConfigCryptoPortability.MAX_FILE_SIZE_BYTES)
+                        } ?: error("无法读取所选文件")
+                        AiConfigCryptoPortability.decryptAndPreview(bytes, pwdChars)
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    } finally {
+                        java.util.Arrays.fill(pwdChars, '\u0000')
+                    }
+                }
+                if (isFinishing || isDestroyed) return@launch
+                decryptResult.onSuccess { decrypted ->
+                    showAiConfigImportPreviewDialog(decrypted, gateway)
+                }.onFailure { err ->
+                    showToast("解密失败：${err.message ?: err::class.java.simpleName}")
+                }
+            }
+            importJob.invokeOnCompletion { java.util.Arrays.fill(pwdChars, '\u0000') }
+        }
+    }
+
+    private fun showAiConfigImportPreviewDialog(
+        decrypted: DecryptedAiConfigBundle,
+        gateway: ByokGateway,
+    ) {
+        val preview = decrypted.preview
+        val dateStr = if (preview.exportedAtEpochMs > 0L) {
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).format(Date(preview.exportedAtEpochMs))
+        } else {
+            "未知时间"
+        }
+        val providerSummary = if (preview.providerNames.isEmpty()) {
+            "无"
+        } else {
+            preview.providerNames.joinToString("、")
+        }
+        val message = buildString {
+            append("导出版本：v").append(preview.appVersion.ifBlank { "未知" }).append('\n')
+            append("导出时间：").append(dateStr).append("\n\n")
+            append("渠道数量：").append(preview.providerCount)
+            if (preview.customProviderCount > 0) {
+                append("（含 ").append(preview.customProviderCount).append(" 个自定义渠道）")
+            }
+            append('\n')
+            append("渠道列表：").append(providerSummary).append('\n')
+            append("包含密钥：").append(preview.credentialCount).append(" 个（预览不显示明文 Key）\n")
+            append("场景路由：").append(preview.sceneBindingCount).append(" 个绑定\n")
+            append("模型覆盖：").append(preview.routingOverrideCount).append(" 项 · 兜底 ").append(preview.fallbackCount).append(" 项\n")
+            append("Ask AI 思考深度：").append(preview.askAiEffort)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("确认导入配置（非敏感预览）")
+            .setMessage(message)
+            .setNegativeButton("取消", null)
+            .setNeutralButton("完整覆盖", null)
+            .setPositiveButton("合并导入（推荐）", null)
+            .create()
+
+        fun executeApply(mode: AiConfigImportMode) {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.isEnabled = false
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.isEnabled = false
+            activityScope.launch {
+                val applyResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        AiConfigCryptoPortability.applyImport(
+                            bundle = decrypted.bundle,
+                            byokGateway = gateway,
+                            routingStore = SettingsDependencies.aiGatewayRoutingStore,
+                            mode = mode,
+                        )
+                    }
+                }
+                if (isFinishing || isDestroyed) return@launch
+                dialog.dismiss()
+                applyResult.onSuccess { summary ->
+                    byokController.refresh()
+                    overviewController.refresh()
+                    val modeText = if (mode == AiConfigImportMode.MERGE) "合并导入" else "完整覆盖"
+                    showToast(
+                        "$modeText 完成：${summary.providersImported} 渠道 / ${summary.credentialsImported} 密钥 / ${summary.scenesBound} 路由",
+                    )
+                    renderCurrentRoute(preserveScroll = true)
+                }.onFailure { err ->
+                    showToast("导入失败：${err.message ?: err::class.java.simpleName}")
+                }
+            }
+        }
+
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            executeApply(AiConfigImportMode.OVERWRITE)
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            executeApply(AiConfigImportMode.MERGE)
+        }
+    }
+
+    private fun readBoundedBytes(input: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                error("文件过大（超过 ${maxBytes / (1024 * 1024)}MB），请确认选择的是 .tnaicfg 文件")
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
     }
 
     private fun promptExportPassphrase(uri: Uri) {

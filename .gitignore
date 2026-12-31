@@ -9,6 +9,12 @@ __pycache__/
 *.pyc
 .DS_Store
 
+# Release signing secrets (never commit!)
+keystore/
+*.jks
+*.keystore
+keystore.properties
+
 # Large GPU-trained ONNX weights (kept locally in assets-prebuilt/rerank_*/, excluded from git history)
 assets-prebuilt/rerank_v1/*.onnx
 assets-prebuilt/rerank_v2_500k/*.onnx

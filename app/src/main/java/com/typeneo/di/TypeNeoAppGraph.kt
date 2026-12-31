@@ -4,9 +4,12 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import com.typeneo.ai.AiTextClient
 import com.typeneo.ai.AidlAiWorkerServiceAdapter
 import com.typeneo.ai.AiWorkerServicePort
@@ -272,6 +275,64 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         Thread(r, "typeneo-rerank-loader").apply { isDaemon = true }
     }
     private val rerankLoadLock = Any()
+    private val idleRerankHandler = Handler(Looper.getMainLooper())
+    private val idleRerankUnloadDelayMs = 4L * 60L * 1000L // 4 min idle after IME closes
+
+    @Volatile
+    private var imeVisible: Boolean = false
+
+    private val idleRerankUnloadRunnable = Runnable {
+        if (!imeVisible && neuralRerankLoaded) {
+            rerankModelExecutor.execute {
+                unloadRerankModelIfIdle()
+            }
+        }
+    }
+
+    private val idleLocalAsrUnloadRunnable = Runnable {
+        if (!meetingRecorderController.isActivelyListening() &&
+            !meetingRecorderController.state.value.isRecording
+        ) {
+            aiWorkerClient.releaseIdleAsrIfBound()
+            releaseIdleLocalModelsIfInitialized()
+        }
+    }
+
+    private val screenOffReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: android.content.Intent?) {
+            if (intent?.action != android.content.Intent.ACTION_SCREEN_OFF) return
+            if (!imeVisible && neuralRerankLoaded) {
+                idleRerankHandler.removeCallbacks(idleRerankUnloadRunnable)
+                rerankModelExecutor.execute {
+                    unloadRerankModelIfIdle()
+                }
+            }
+            if (!meetingRecorderController.isActivelyListening() &&
+                !meetingRecorderController.state.value.isRecording
+            ) {
+                idleRerankHandler.removeCallbacks(idleLocalAsrUnloadRunnable)
+                aiWorkerClient.releaseIdleAsrIfBound()
+                releaseIdleLocalModelsIfInitialized()
+            }
+        }
+    }
+
+    @Volatile
+    private var streamingAsrInitialized: Boolean = false
+
+    @Volatile
+    private var speakerBackendInitialized: Boolean = false
+
+    /**
+     * Single shared OkHttp base client so BYOK probes, LLM streams, cloud ASR, and model downloads
+     * reuse one ConnectionPool and Dispatcher instead of spawning redundant pools/threads.
+     * Sub-components MUST use `.newBuilder()` and NEVER shut down this dispatcher.
+     */
+    val sharedOkHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
 
     @Volatile
     var neuralRerankLoaded: Boolean = false
@@ -307,7 +368,14 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         AiGatewayRoutingStore(File(storageDir, AiGatewayRoutingStore.FILE_NAME))
 
     val modelPackRegistry: ModelPackRegistry = ModelPackRegistry(modelsDir)
-    val modelDownloader: ModelDownloader = ModelDownloader(modelPackRegistry)
+    val modelDownloader: ModelDownloader = ModelDownloader(
+        registry = modelPackRegistry,
+        httpClient = sharedOkHttpClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build(),
+    )
 
     val credentialVault: CredentialVault = AndroidKeystoreCredentialVault(storageDir)
     val revocationStore: LegacyRevocationStore =
@@ -317,6 +385,12 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
 
     val byokGateway: ByokGateway = ByokGateway(
         vault = credentialVault,
+        httpClient = sharedOkHttpClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build(),
         prefsProvider = { prefStore.prefs.value },
         offlinePackReadyProvider = { scene ->
             prefStore.prefs.value.workerEnabled && when (scene) {
@@ -334,18 +408,34 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     val aiTextClient: AiTextClient = AiTextClient(
         gateway = byokGateway,
         sanitizer = privacySanitizer,
+        httpClient = sharedOkHttpClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build(),
         rewritePromptResolver = { id -> rewriteStyleStore.findById(id)?.promptInstruction },
         routingStore = aiGatewayRoutingStore,
     )
 
     val aiWorkerClient: AiWorkerBinderClient = AiWorkerBinderClient(appContext)
     val streamingAsrEngine: com.typeneo.worker.SherpaStreamingAsrEngine by lazy {
+        streamingAsrInitialized = true
         com.typeneo.worker.SherpaStreamingAsrEngine(modelPackRegistry)
     }
     val asrTransport: AndroidAsrSessionTransport = AndroidAsrSessionTransport(
         gateway = byokGateway,
         workerProvider = { aiWorkerClient.getServicePortOrBind() },
         systemRecognizerFactory = { AndroidSystemSpeechRecognizer(appContext) },
+        httpClient = sharedOkHttpClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(45, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build(),
         asrModelOverrideProvider = { providerId ->
             val primary = byokGateway.getBinding(AiScene.ONLINE_ASR) as? RouteBinding.Provider
             if (primary?.providerId == providerId) {
@@ -388,6 +478,7 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
             }
         },
         bufferedPcmProvider = { txnId, capId -> asrTransport.getBufferedPcm(txnId, capId) },
+        bufferedPcmCleaner = { txnId, capId -> asrTransport.clearBufferedPcm(txnId, capId) },
     )
 
     val rustCore: TypeNeoCore? = runCatching {
@@ -446,6 +537,7 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     private var meetingPanelExpanded: Boolean = false
 
     val speakerEmbeddingBackend: com.typeneo.ime.meeting.SherpaSpeakerEmbeddingBackend by lazy {
+        speakerBackendInitialized = true
         com.typeneo.ime.meeting.SherpaSpeakerEmbeddingBackend(modelPackRegistry)
     }
 
@@ -510,8 +602,39 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         }
         if (com.typeneo.worker.AsrMemoryPressure.isSystemMemoryTight(appCtx)) {
             aiWorkerClient.releaseIdleAsrIfBound()
-            streamingAsrEngine.release()
-            speakerEmbeddingBackend.release()
+            releaseIdleLocalModelsIfInitialized()
+        }
+    }
+
+    private fun releaseIdleLocalModelsIfInitialized() {
+        if (streamingAsrInitialized) {
+            runCatching { streamingAsrEngine.release() }
+        }
+        if (speakerBackendInitialized) {
+            runCatching { speakerEmbeddingBackend.release() }
+        }
+    }
+
+    private fun unloadRerankModelIfIdle() = synchronized(rerankLoadLock) {
+        if (imeVisible || !neuralRerankLoaded) return@synchronized
+        val core = rustCore ?: return@synchronized
+        runCatching { core.unloadRerankModel() }
+        neuralRerankLoaded = false
+        updateNeuralRerankStatus("待机已休眠（弹起键盘自动恢复）")
+        Log.i("TypeNeo", "Idle timeout reached (4m/screen-off): unloaded neural rerank model")
+    }
+
+    fun onImeVisibilityChanged(visible: Boolean) {
+        imeVisible = visible
+        idleRerankHandler.removeCallbacks(idleRerankUnloadRunnable)
+        idleRerankHandler.removeCallbacks(idleLocalAsrUnloadRunnable)
+        if (visible) {
+            ensureNeuralRerankLoadedIfEnabled()
+        } else {
+            if (prefStore.prefs.value.neuralRerankOn && neuralRerankLoaded) {
+                idleRerankHandler.postDelayed(idleRerankUnloadRunnable, idleRerankUnloadDelayMs)
+            }
+            idleRerankHandler.postDelayed(idleLocalAsrUnloadRunnable, idleRerankUnloadDelayMs)
         }
     }
 
@@ -558,6 +681,12 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         com.typeneo.ai.AndroidAacAudioCompressor.tempDirProvider = { appCtx.cacheDir }
         runCatching { backupCoordinator.reconcileOnStartup() }
             .onFailure { t -> Log.w("TypeNeo", "Startup restore reconciliation failed", t) }
+        (dictRepository as? RustPersonalDictRepository)?.let { repo ->
+            Thread({ repo.refreshStaleBuiltinShardsOnce(appCtx) }, "typeneo-builtin-refresh").apply {
+                isDaemon = true
+                start()
+            }
+        }
         graphScope.launch {
             prefStore.prefs
                 .map { it.neuralRerankOn }
@@ -566,14 +695,27 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
                     syncNeuralRerankModel(enabled)
                 }
         }
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                appCtx,
+                screenOffReceiver,
+                android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_OFF),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
         graphScope.launch {
             kotlinx.coroutines.flow.combine(
+                prefStore.prefs.map { it.floatCapsuleOn }.distinctUntilChanged(),
                 extraPrefsStore.skinId,
                 extraPrefsStore.customFloatIconEnabled,
                 extraPrefsStore.customFloatIconRevision,
-            ) { skinId, customEnabled, rev ->
-                Triple(skinId, customEnabled, rev)
-            }.collect { (skinId, customEnabled, _) ->
+            ) { floatOn, skinId, customEnabled, rev ->
+                arrayOf<Any>(floatOn, skinId, customEnabled, rev)
+            }.collect { state ->
+                val floatOn = state[0] as Boolean
+                if (!floatOn) return@collect
+                val skinId = state[1] as String
+                val customEnabled = state[2] as Boolean
                 val skin = com.typeneo.settings.KeyboardSkinCatalog.byId(skinId)
                 val customBmp = if (customEnabled) {
                     kotlinx.coroutines.withContext(Dispatchers.IO) {
@@ -620,9 +762,10 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
             return@synchronized true
         }
 
-        updateNeuralRerankStatus("正在加载（6×384 · 24字 FP16）…")
+        updateNeuralRerankStatus("正在加载（v6 口语 · 6×384 · 24字 FP16）…")
         return@synchronized runCatching {
             val initialManifest = ensureBundledRerankExtracted()
+                ?: File(modelsDir, "rerank_v6_ctx24/rerank_manifest.json").takeIf { it.isFile }
                 ?: File(modelsDir, "rerank_v5_ctx24/rerank_manifest.json").takeIf { it.isFile }
                 ?: File(modelsDir, "rerank_v2_fusion/rerank_manifest.json").takeIf { it.isFile }
                 ?: run {
@@ -649,9 +792,10 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
             neuralRerankLoaded = true
             val statusDetail = when (loadedManifest.parentFile?.name) {
+                "rerank_v6_ctx24" -> "v6 口语 · 6×384 · 24字 FP16"
                 "rerank_v5_ctx24" -> "6×384 · 24字 FP16"
                 "rerank_v2_fusion" -> "P3.5 上下文 PMI · FP16"
-                else -> "6×384 · 24字 FP16"
+                else -> "v6 口语 · 6×384 · 24字 FP16"
             }
             updateNeuralRerankStatus("已加载（$statusDetail）")
             Log.i(
@@ -667,6 +811,48 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     }
 
     private fun ensureBundledRerankExtracted(forceReextract: Boolean = false): File? {
+        val v6DirName = "rerank_v6_ctx24"
+        val v6ManifestBytes = runCatching {
+            appCtx.assets.open("models/$v6DirName/rerank_manifest.json").use { it.readBytes() }
+        }.getOrNull()
+
+        if (v6ManifestBytes != null) {
+            val bundledFiles = listOf(
+                "$v6DirName/rerank_fp16.onnx",
+                "$v6DirName/char_vocab.json",
+                "$v6DirName/rerank_manifest.json",
+                "$v6DirName/fusion_head_unified_pmi_mlp.onnx",
+                "$v6DirName/fusion_head_unified_pmi_linear.json",
+            )
+            val normalizedManifest = normalizeJsonLineEndings(v6ManifestBytes)
+            val stampFile = File(modelsDir, ".v6_colloquial_6x384_lf_stamp")
+            val stamp = normalizedManifest.contentHashCode().toString() + ":" + normalizedManifest.size
+            val upToDate = stampFile.isFile &&
+                runCatching { stampFile.readText(Charsets.UTF_8) }.getOrNull() == stamp &&
+                bundledFiles.all { rel ->
+                    val f = File(modelsDir, rel)
+                    f.isFile && f.length() > 0L
+                }
+            if (forceReextract || !upToDate) {
+                extractBundledFiles(bundledFiles)
+                stampFile.writeText(stamp, Charsets.UTF_8)
+            }
+            // Remove stale v5 and legacy model directories/stamps so device storage stays clean.
+            runCatching { File(modelsDir, "rerank_v5_ctx24").deleteRecursively() }
+            runCatching { File(modelsDir, ".v5_full_6x384_lf_v2_stamp").delete() }
+            runCatching { File(modelsDir, ".v5_full_6x384_stamp").delete() }
+            runCatching { File(modelsDir, "rerank_v5_4x384_ctx24").deleteRecursively() }
+            runCatching { File(modelsDir, ".v5_fast_4x384_stamp").delete() }
+            runCatching { File(modelsDir, "rerank_v2_500k").deleteRecursively() }
+            runCatching { File(modelsDir, "rerank_v2_fusion").deleteRecursively() }
+            runCatching { File(modelsDir, "rerank_v4_2m").deleteRecursively() }
+            runCatching { File(modelsDir, "rerank_v3_b2").deleteRecursively() }
+            runCatching { File(modelsDir, ".p35_v2_fusion_manifest_stamp").delete() }
+            runCatching { File(modelsDir, ".v4_2m_manifest_stamp").delete() }
+            runCatching { File(modelsDir, ".v3_b2_manifest_stamp").delete() }
+            return File(modelsDir, "$v6DirName/rerank_manifest.json")
+        }
+
         val dirName = "rerank_v5_ctx24"
         val manifestBytes = runCatching {
             appCtx.assets.open("models/$dirName/rerank_manifest.json").use { it.readBytes() }
@@ -770,11 +956,19 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
     }
 
     /**
-     * Propagates Android system memory pressure to Rust core & `:ai_worker` under `rerankLoadLock`.
+     * Propagates Android system memory pressure to Rust core, skin cache, local ASR/speaker & `:ai_worker`.
      */
     fun onMemoryPressure(level: Int) = synchronized(rerankLoadLock) {
         val clamped = level.coerceIn(0, 255)
         runCatching { rustCore?.onMemoryPressure(clamped.toUByte()) }
+        if (clamped >= 1) {
+            com.typeneo.ime.skin.SkinBitmapCache.clear()
+            if (!meetingRecorderController.isActivelyListening() &&
+                !meetingRecorderController.state.value.isRecording
+            ) {
+                releaseIdleLocalModelsIfInitialized()
+            }
+        }
         if (clamped >= 2) {
             val wasLoaded = neuralRerankLoaded
             neuralRerankLoaded = false
@@ -873,15 +1067,18 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
                 dictRepository = graph.dictRepository,
                 backupCoordinator = graph.backupCoordinator,
                 workerReclaimAction = {
-                    graph.speakerEmbeddingBackend.release()
-                    graph.streamingAsrEngine.release()
+                    graph.releaseIdleLocalModelsIfInitialized()
                     graph.reclaimWorker()
                 },
                 speakerPackRemovedAction = {
-                    graph.speakerEmbeddingBackend.release()
+                    if (graph.speakerBackendInitialized) {
+                        runCatching { graph.speakerEmbeddingBackend.release() }
+                    }
                 },
                 streamingAsrPackRemovedAction = {
-                    graph.streamingAsrEngine.release()
+                    if (graph.streamingAsrInitialized) {
+                        runCatching { graph.streamingAsrEngine.release() }
+                    }
                     graph.aiWorkerClient.releaseIdleAsrIfBound()
                 },
                 modelPackRegistry = graph.modelPackRegistry,

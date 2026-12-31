@@ -77,6 +77,23 @@ class FloatCapsuleSensitiveSuppressionTest {
             computeFloatingIconTuckOffsetPx(sizePx = 0, dockedRight = false, dragging = false),
             0.0f,
         )
+        // Expanded from edge (tucked = false) keeps full icon visible on both sides
+        assertEquals(
+            0f,
+            computeFloatingIconTuckOffsetPx(sizePx = sizePx, dockedRight = true, dragging = false, tucked = false),
+            0.0f,
+        )
+        assertEquals(
+            0f,
+            computeFloatingIconTuckOffsetPx(sizePx = sizePx, dockedRight = false, dragging = false, tucked = false),
+            0.0f,
+        )
+    }
+
+    @Test
+    fun resolveFloatIconTapActionRequiresTwoStepWhenTucked() {
+        assertEquals(FloatIconTapAction.EXPAND_FROM_EDGE, resolveFloatIconTapAction(currentlyTucked = true))
+        assertEquals(FloatIconTapAction.OPEN_PANEL, resolveFloatIconTapAction(currentlyTucked = false))
     }
 
     @Test

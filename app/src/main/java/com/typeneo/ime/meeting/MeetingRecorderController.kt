@@ -20,9 +20,14 @@ import androidx.core.content.ContextCompat
 import com.typeneo.ai.AiWorkerServicePort
 import com.typeneo.ai.AndroidAsrSessionTransport
 import com.typeneo.ai.AndroidSystemSpeechRecognizer
+import com.typeneo.ai.AsrCapabilityProfile
+import com.typeneo.ai.AsrCapabilityResolver
 import com.typeneo.ai.AsrTranscribeResult
+import com.typeneo.ai.AsrTransportProtocol
 import com.typeneo.ai.ByokGateway
+import com.typeneo.ai.CloudStreamingAsrSession
 import com.typeneo.ai.CredentialAuthResult
+import com.typeneo.ai.DoubaoSaucWebSocketClient
 import com.typeneo.ai.PrivacySanitizer
 import com.typeneo.ai.SystemSpeechRecognizerCallback
 import com.typeneo.ai.WorkerBinderAsrCallback
@@ -330,18 +335,30 @@ class MeetingRecorderController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val cloudUploadExecutor = Executors.newFixedThreadPool(3) { r ->
-        Thread(r, "typeneo-meeting-cloud").apply { isDaemon = true }
-    }
-    private val offlineDecodeExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "typeneo-meeting-offline").apply { isDaemon = true }
-    }
-    private val partialDecodeExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "typeneo-meeting-partial").apply { isDaemon = true }
-    }
-    private val pipeWriterExecutor = Executors.newCachedThreadPool { r ->
-        Thread(r, "typeneo-meeting-pipe").apply { isDaemon = true }
-    }
+    private val cloudUploadExecutor = newIdleReclaimingPool(
+        coreSize = 3,
+        maxSize = 3,
+        keepAliveSec = 30L,
+        threadName = "typeneo-meeting-cloud",
+    )
+    private val offlineDecodeExecutor = newIdleReclaimingPool(
+        coreSize = 1,
+        maxSize = 1,
+        keepAliveSec = 30L,
+        threadName = "typeneo-meeting-offline",
+    )
+    private val partialDecodeExecutor = newIdleReclaimingPool(
+        coreSize = 1,
+        maxSize = 1,
+        keepAliveSec = 30L,
+        threadName = "typeneo-meeting-partial",
+    )
+    private val pipeWriterExecutor = newIdleReclaimingPool(
+        coreSize = 4,
+        maxSize = 4,
+        keepAliveSec = 30L,
+        threadName = "typeneo-meeting-pipe",
+    )
 
     private val clusterer = MeetingSpeakerClusterer(
         sampleRateHz = SAMPLE_RATE_HZ,
@@ -381,7 +398,16 @@ class MeetingRecorderController(
             activeEngineBinding = effectiveEngineBinding(byokGateway),
             availableEngines = buildEngineOptions(byokGateway, modelPackRegistry, aiGatewayRoutingStore),
             whisperPickupOn = whisperModeProvider(),
-        ),
+        ).let { base ->
+            val cap = resolveActiveCapability(
+                resolveCaptureModeForState(byokGateway, prefStore, modelPackRegistry, aiGatewayRoutingStore),
+            )
+            base.copy(
+                cloudDiarizationActive = cap.supportsSessionDiarization,
+                activeCapabilityBadge = cap.summaryBadge,
+                activeCapabilityNote = cap.orchestrationNote,
+            )
+        },
     )
     val state: StateFlow<MeetingState> = _state.asStateFlow()
 
@@ -391,6 +417,12 @@ class MeetingRecorderController(
     private var pausedCaptureThread: Thread? = null
     @Volatile
     private var activeAudioRecord: AudioRecord? = null
+    @Volatile
+    private var activeSaucSession: CloudStreamingAsrSession? = null
+    @Volatile
+    private var persistedSpeakerContextProviderId: String? = null
+    @Volatile
+    private var persistedSpeakerContextId: String? = null
     @Volatile
     private var activeCaptureMode: MeetingCaptureMode = MeetingCaptureMode.SystemAsr
     @Volatile
@@ -422,15 +454,19 @@ class MeetingRecorderController(
         val options = buildEngineOptions(byokGateway, modelPackRegistry, aiGatewayRoutingStore)
         val activeLabel = computeActiveEngineLabel(byokGateway, modelPackRegistry, aiGatewayRoutingStore)
         val activeBinding = effectiveEngineBinding(byokGateway)
+        val cap = resolveActiveCapability(resolveCaptureMode())
         val neuralReady = speakerEmbeddingProvider?.isAvailable == true
         val whisperOn = whisperModeProvider()
         updateState {
             it.copy(
                 neuralSpeakerIdReady = neuralReady,
+                cloudDiarizationActive = cap.supportsSessionDiarization,
                 availableEngines = options,
                 activeEngineLabel = activeLabel,
                 activeEngineBinding = activeBinding,
                 whisperPickupOn = whisperOn,
+                activeCapabilityBadge = cap.summaryBadge,
+                activeCapabilityNote = cap.orchestrationNote,
             )
         }
     }
@@ -464,6 +500,7 @@ class MeetingRecorderController(
         val activeBinding = effectiveEngineBinding(byokGateway)
         val neuralReady = speakerEmbeddingProvider?.isAvailable == true
         val newMode = resolveCaptureMode()
+        val newCap = resolveActiveCapability(newMode)
 
         if (recordingFlag.get()) {
             // Bump generation BEFORE stopping previous capture so oldThread never flushes stale audio
@@ -484,9 +521,12 @@ class MeetingRecorderController(
                         audioLevel = 0f,
                         livePartialText = "",
                         neuralSpeakerIdReady = neuralReady,
+                        cloudDiarizationActive = newCap.supportsSessionDiarization,
                         activeEngineLabel = activeLabel,
                         activeEngineBinding = activeBinding,
                         availableEngines = options,
+                        activeCapabilityBadge = newCap.summaryBadge,
+                        activeCapabilityNote = newCap.orchestrationNote,
                         errorMessage = newMode.reason,
                         statusText = newMode.reason,
                     )
@@ -501,9 +541,12 @@ class MeetingRecorderController(
             updateState {
                 it.copy(
                     neuralSpeakerIdReady = neuralReady,
+                    cloudDiarizationActive = newCap.supportsSessionDiarization,
                     activeEngineLabel = activeLabel,
                     activeEngineBinding = activeBinding,
                     availableEngines = options,
+                    activeCapabilityBadge = newCap.summaryBadge,
+                    activeCapabilityNote = newCap.orchestrationNote,
                     livePartialText = "",
                     errorMessage = null,
                     statusText = if (pausedFlag.get()) "已暂停 · $activeLabel" else statusLabelForMode(newMode),
@@ -520,9 +563,12 @@ class MeetingRecorderController(
             updateState {
                 it.copy(
                     neuralSpeakerIdReady = neuralReady,
+                    cloudDiarizationActive = newCap.supportsSessionDiarization,
                     activeEngineLabel = activeLabel,
                     activeEngineBinding = activeBinding,
                     availableEngines = options,
+                    activeCapabilityBadge = newCap.summaryBadge,
+                    activeCapabilityNote = newCap.orchestrationNote,
                     errorMessage = null,
                     statusText = if (_state.value.segments.isEmpty()) {
                         "已切换：$activeLabel"
@@ -570,17 +616,24 @@ class MeetingRecorderController(
             synchronized(clusterLock) { committer.reset() }
             val prevThread = stopActiveCaptureOnly() ?: pausedCaptureThread
             pausedCaptureThread = null
+            val cap = resolveActiveCapability(resolvedMode)
             updateState {
                 it.copy(
                     isPaused = false,
+                    cloudDiarizationActive = cap.supportsSessionDiarization,
+                    activeCapabilityBadge = cap.summaryBadge,
+                    activeCapabilityNote = cap.orchestrationNote,
                     errorMessage = null,
                     statusText = statusLabelForMode(resolvedMode),
                 )
             }
+            registerScreenOffReceiver()
             onRecordingStateChanged(true)
             if (shouldPrewarmOfflineWorker(resolvedMode)) {
                 runCatching { prewarmOfflineWorker() }
             }
+            mainHandler.removeCallbacks(timerRunnable)
+            mainHandler.postDelayed(timerRunnable, 500L)
             launchCaptureForMode(resolvedMode, mySessionGen, myCaptureGen, prevThread)
             return
         }
@@ -606,6 +659,8 @@ class MeetingRecorderController(
                 stablePartial.reset()
             }
             elapsedBeforePauseMs = 0L
+            persistedSpeakerContextProviderId = null
+            persistedSpeakerContextId = null
         } else {
             synchronized(clusterLock) {
                 committer.reset()
@@ -624,12 +679,16 @@ class MeetingRecorderController(
             runCatching { prewarmOfflineWorker() }
         }
 
+        val startCap = resolveActiveCapability(resolvedMode)
         updateState {
             it.copy(
                 isRecording = true,
                 isPaused = false,
                 startedAtMillis = startedAt,
                 neuralSpeakerIdReady = speakerEmbeddingProvider?.isAvailable == true,
+                cloudDiarizationActive = startCap.supportsSessionDiarization,
+                activeCapabilityBadge = startCap.summaryBadge,
+                activeCapabilityNote = startCap.orchestrationNote,
                 whisperPickupOn = whisperModeProvider(),
                 errorMessage = null,
                 statusText = statusLabelForMode(resolvedMode),
@@ -668,6 +727,7 @@ class MeetingRecorderController(
         utteranceGen.incrementAndGet()
         synchronized(clusterLock) { stablePartial.reset() }
         unregisterScreenOffReceiver()
+        mainHandler.removeCallbacks(timerRunnable)
         // Release AudioRecord / mic and system recognizer immediately while paused.
         pausedCaptureThread = stopActiveCaptureOnly()
         updateState { it.copy(isPaused = true, audioLevel = 0f, livePartialText = "", statusText = statusText) }
@@ -768,12 +828,18 @@ class MeetingRecorderController(
             committer.reset()
         }
         elapsedBeforePauseMs = 0L
+        persistedSpeakerContextProviderId = null
+        persistedSpeakerContextId = null
+        val resetCap = resolveActiveCapability(resolveCaptureMode())
         _state.value = MeetingState(
             neuralSpeakerIdReady = speakerEmbeddingProvider?.isAvailable == true,
+            cloudDiarizationActive = resetCap.supportsSessionDiarization,
             activeEngineLabel = computeActiveEngineLabel(byokGateway, modelPackRegistry, aiGatewayRoutingStore),
             activeEngineBinding = effectiveEngineBinding(byokGateway),
             availableEngines = buildEngineOptions(byokGateway, modelPackRegistry, aiGatewayRoutingStore),
             whisperPickupOn = whisperModeProvider(),
+            activeCapabilityBadge = resetCap.summaryBadge,
+            activeCapabilityNote = resetCap.orchestrationNote,
         )
     }
 
@@ -912,9 +978,38 @@ class MeetingRecorderController(
         return oldThread
     }
 
+    private fun effectiveCloudModel(mode: MeetingCaptureMode.CloudAsr): String {
+        val explicit = mode.modelIdOverride?.takeIf { it.isNotBlank() }
+        if (explicit != null) return explicit
+        val isPrimary = byokGateway.getBinding(AiScene.ONLINE_ASR) == RouteBinding.Provider(mode.providerId)
+        val override = if (isPrimary) {
+            aiGatewayRoutingStore?.getPrimaryModelOverride(AiScene.ONLINE_ASR)?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        return override ?: byokGateway.getProvider(mode.providerId)?.asrModelId.orEmpty()
+    }
+
+    private fun resolveActiveCapability(mode: MeetingCaptureMode): AsrCapabilityProfile = when (mode) {
+        MeetingCaptureMode.OfflineSenseVoice -> AsrCapabilityResolver.resolveForBinding(RouteBinding.OfflineOnly)
+        is MeetingCaptureMode.CloudAsr -> {
+            val p = byokGateway.getProvider(mode.providerId)
+            AsrCapabilityResolver.resolveForBinding(
+                binding = RouteBinding.Provider(mode.providerId),
+                provider = p,
+                modelIdOverride = effectiveCloudModel(mode),
+            )
+        }
+        MeetingCaptureMode.SystemAsr,
+        is MeetingCaptureMode.Unavailable,
+        -> AsrCapabilityResolver.resolveForBinding(RouteBinding.SystemNativeAsr)
+    }
+
     private fun shouldPrewarmOfflineWorker(mode: MeetingCaptureMode): Boolean =
         mode is MeetingCaptureMode.OfflineSenseVoice ||
             (mode is MeetingCaptureMode.CloudAsr &&
+                resolveActiveCapability(mode).needsLocalStreamingPreview &&
+                streamingAsrProvider?.isAvailable != true &&
                 isOfflineSenseVoiceReady() &&
                 prefStore?.prefs?.value?.workerEnabled == true)
 
@@ -925,14 +1020,299 @@ class MeetingRecorderController(
         previousThread: Thread? = null,
     ) {
         when (mode) {
-            is MeetingCaptureMode.OfflineSenseVoice,
-            is MeetingCaptureMode.CloudAsr,
-            -> startPcmVadCaptureLoop(mode, mySessionGen, myCaptureGen, previousThread)
+            is MeetingCaptureMode.CloudAsr -> {
+                if (AsrCapabilityResolver.isCloudStreamingWs(resolveActiveCapability(mode).protocol)) {
+                    startCloudSaucMeetingLoop(mode, mySessionGen, myCaptureGen, previousThread)
+                } else {
+                    startPcmVadCaptureLoop(mode, mySessionGen, myCaptureGen, previousThread)
+                }
+            }
+            is MeetingCaptureMode.OfflineSenseVoice ->
+                startPcmVadCaptureLoop(mode, mySessionGen, myCaptureGen, previousThread)
             MeetingCaptureMode.SystemAsr -> startSystemSpeechFallbackLoop(mySessionGen, myCaptureGen)
             is MeetingCaptureMode.Unavailable -> {
                 updateState { it.copy(errorMessage = mode.reason, statusText = mode.reason) }
             }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startCloudSaucMeetingLoop(
+        mode: MeetingCaptureMode.CloudAsr,
+        mySessionGen: Long,
+        myCaptureGen: Long,
+        previousThread: Thread? = null,
+    ) {
+        val thread = Thread({
+            if (previousThread != null && previousThread !== Thread.currentThread()) {
+                runCatching { previousThread.join(500L) }
+            }
+            if (!recordingFlag.get() ||
+                pausedFlag.get() ||
+                sessionGen.get() != mySessionGen ||
+                captureGen.get() != myCaptureGen ||
+                Thread.currentThread().isInterrupted
+            ) {
+                return@Thread
+            }
+
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE_HZ,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(SAMPLE_RATE_HZ / 2)
+            val recorder = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    SAMPLE_RATE_HZ,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2,
+                )
+            }.getOrNull()?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+                ?: runCatching {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        SAMPLE_RATE_HZ,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf * 2,
+                    )
+                }.getOrNull()?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }
+
+            if (recorder == null) {
+                if (sessionGen.get() == mySessionGen && captureGen.get() == myCaptureGen) {
+                    updateState { it.copy(errorMessage = "麦克风初始化失败，已切换系统语音") }
+                    mainHandler.post { startSystemSpeechFallbackLoop(mySessionGen, myCaptureGen) }
+                }
+                return@Thread
+            }
+
+            if (!recordingFlag.get() ||
+                pausedFlag.get() ||
+                sessionGen.get() != mySessionGen ||
+                captureGen.get() != myCaptureGen ||
+                Thread.currentThread().isInterrupted
+            ) {
+                runCatching { recorder.release() }
+                return@Thread
+            }
+
+            activeAudioRecord = recorder
+            val effectiveModel = effectiveCloudModel(mode)
+            val isXfyun = AsrCapabilityResolver.isXfyunRtasrModel(
+                effectiveModel,
+                byokGateway.getProvider(mode.providerId)?.baseUrl.orEmpty(),
+                mode.providerId,
+            )
+            val providerLabel = if (isXfyun) "讯飞流式" else "豆包流式"
+            val tracker = SaucUtteranceTracker(initialBaseOffsetMs = elapsedBeforePauseMs)
+            val stateLock = Any()
+            var wsErrorMessage: String? = null
+            var wsClosed = false
+            var wsReconnects = 0
+            var wsFlushLatch = java.util.concurrent.CountDownLatch(1)
+            var currentSauc: CloudStreamingAsrSession? = null
+
+            fun currentSpeakerContextForProvider(): String? =
+                if (persistedSpeakerContextProviderId == mode.providerId) {
+                    persistedSpeakerContextId
+                } else {
+                    null
+                }
+
+            fun captureSpeakerContext(session: CloudStreamingAsrSession?) {
+                val ctxId = session?.speakerContextId?.trim()
+                if (!ctxId.isNullOrEmpty() && sessionGen.get() == mySessionGen) {
+                    persistedSpeakerContextProviderId = mode.providerId
+                    persistedSpeakerContextId = ctxId
+                }
+            }
+
+            fun openFreshSaucSession(baseOffsetMs: Long): CloudStreamingAsrSession? {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                synchronized(stateLock) {
+                    wsFlushLatch = latch
+                    tracker.resetForNewConnection(baseOffsetMs)
+                    wsErrorMessage = null
+                    wsClosed = false
+                }
+                val session = asrTransport.openCloudStreamingMeetingSession(
+                    providerId = mode.providerId,
+                    modelIdOverride = effectiveModel,
+                    hotwords = emptyList(),
+                    speakerContextId = currentSpeakerContextForProvider(),
+                    listener = object : DoubaoSaucWebSocketClient.SaucSessionListener {
+                        override fun onResponse(event: DoubaoSaucWebSocketClient.SaucServerEvent.Response) {
+                            if (sessionGen.get() != mySessionGen || captureGen.get() != myCaptureGen) return
+                            val nowOff = elapsedBeforePauseMs + (System.currentTimeMillis() - sessionStartMs)
+                            val update = synchronized(stateLock) {
+                                // Reset retry budget once this session proves healthy with a live response.
+                                wsReconnects = 0
+                                tracker.onResponse(event, nowOffsetMs = nowOff)
+                            }
+                            update.committed.forEach { seg ->
+                                appendSegment(
+                                    speakerId = seg.speakerId,
+                                    startOffsetMs = seg.startOffsetMs,
+                                    endOffsetMs = seg.endOffsetMs,
+                                    text = seg.text,
+                                    clearPartial = false,
+                                )
+                            }
+                            val partial = update.partialText
+                            if (partial != null) {
+                                updateState { it.copy(livePartialText = partial) }
+                            }
+                            if (event.isFinalPacket) {
+                                latch.countDown()
+                            }
+                        }
+
+                        override fun onError(code: Int, message: String) {
+                            synchronized(stateLock) {
+                                wsErrorMessage = "${providerLabel}连接异常 ($code): $message"
+                                wsClosed = true
+                            }
+                            latch.countDown()
+                        }
+
+                        override fun onClosed() {
+                            synchronized(stateLock) {
+                                wsClosed = true
+                            }
+                            latch.countDown()
+                        }
+                    },
+                )
+                activeSaucSession = session
+                return session
+            }
+
+            fun finishAndCloseSauc(session: CloudStreamingAsrSession?, awaitFlush: Boolean) {
+                if (session == null) return
+                captureSpeakerContext(session)
+                val latch = synchronized(stateLock) { wsFlushLatch }
+                runCatching { session.finishAudio() }
+                if (awaitFlush) {
+                    val deadlineNs = System.nanoTime() + 2_500_000_000L
+                    while (System.nanoTime() < deadlineNs && latch.count > 0L) {
+                        if (sessionGen.get() != mySessionGen || captureGen.get() != myCaptureGen) break
+                        try {
+                            latch.await(100L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        } catch (_: InterruptedException) {
+                            // Clear interrupt briefly only if gracefully stopping/pausing current session.
+                            if (sessionGen.get() != mySessionGen || captureGen.get() != myCaptureGen) break
+                        }
+                    }
+                }
+                captureSpeakerContext(session)
+                runCatching { session.cancel() }
+                if (activeSaucSession === session) {
+                    activeSaucSession = null
+                }
+            }
+
+            val readBuf = ByteArray(3200) // 100ms at 16kHz PCM16
+            val sendBuf = ByteArray(3200)
+            try {
+                recorder.startRecording()
+                currentSauc = openFreshSaucSession(elapsedBeforePauseMs)
+                if (currentSauc == null) {
+                    updateState {
+                        it.copy(
+                            errorMessage = "${providerLabel} ASR 未配置有效凭证或模型不支持",
+                            statusText = "${providerLabel}启动失败",
+                        )
+                    }
+                    return@Thread
+                }
+
+                while (recordingFlag.get() &&
+                    sessionGen.get() == mySessionGen &&
+                    captureGen.get() == myCaptureGen &&
+                    !Thread.currentThread().isInterrupted
+                ) {
+                    if (pausedFlag.get()) {
+                        finishAndCloseSauc(currentSauc, awaitFlush = true)
+                        currentSauc = null
+                        updateState { it.copy(livePartialText = "") }
+                        Thread.sleep(30L)
+                        continue
+                    }
+
+                    if (currentSauc == null) {
+                        currentSauc = openFreshSaucSession(elapsedBeforePauseMs)
+                        if (currentSauc == null) break
+                    }
+
+                    val (errMsg, closedUnexpectedly) = synchronized(stateLock) {
+                        wsErrorMessage to wsClosed
+                    }
+                    if (errMsg != null || closedUnexpectedly) {
+                        val displayMsg = errMsg ?: "${providerLabel}连接已断开，正在尝试重连"
+                        updateState { it.copy(errorMessage = displayMsg) }
+                        finishAndCloseSauc(currentSauc, awaitFlush = false)
+                        currentSauc = null
+                        if (wsReconnects < 1 &&
+                            recordingFlag.get() &&
+                            !pausedFlag.get() &&
+                            sessionGen.get() == mySessionGen &&
+                            captureGen.get() == myCaptureGen
+                        ) {
+                            synchronized(stateLock) { wsReconnects++ }
+                            Thread.sleep(1_200L)
+                            if (recordingFlag.get() &&
+                                !pausedFlag.get() &&
+                                sessionGen.get() == mySessionGen &&
+                                captureGen.get() == myCaptureGen
+                            ) {
+                                val nextBase = elapsedBeforePauseMs + (System.currentTimeMillis() - sessionStartMs)
+                                currentSauc = openFreshSaucSession(nextBase)
+                                continue
+                            }
+                        }
+                        break
+                    }
+
+                    val read = recorder.read(readBuf, 0, readBuf.size)
+                    if (read <= 0) {
+                        Thread.sleep(20L)
+                        continue
+                    }
+
+                    val rms = PcmAudioPreProcessor.computeNormalizedRms(readBuf, read)
+                    val whisper = whisperModeProvider()
+                    val level = (rms / if (whisper) 0.055f else 0.12f).coerceIn(0f, 1f)
+                    updateState { it.copy(audioLevel = level) }
+
+                    System.arraycopy(readBuf, 0, sendBuf, 0, read)
+                    val exactChunk = if (read == sendBuf.size) sendBuf else sendBuf.copyOf(read)
+                    val normalized = PcmAudioPreProcessor.normalizePcm16Le(exactChunk, SAMPLE_RATE_HZ, whisper)
+                    currentSauc?.sendPcm(normalized, 0, normalized.size)
+                }
+            } catch (_: InterruptedException) {
+                // Expected on pause/stop/engine switch.
+            } catch (e: Throwable) {
+                if (sessionGen.get() == mySessionGen && captureGen.get() == myCaptureGen) {
+                    updateState { it.copy(errorMessage = "${providerLabel}录音异常：${e.message ?: e::class.java.simpleName}") }
+                }
+            } finally {
+                // Release AudioRecord BEFORE flushing final WS frame so resume/switch never waits for mic.
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+                if (activeAudioRecord === recorder) {
+                    activeAudioRecord = null
+                }
+                val gracefulFlush = sessionGen.get() == mySessionGen && captureGen.get() == myCaptureGen
+                finishAndCloseSauc(currentSauc, awaitFlush = gracefulFlush)
+                if (captureThread === Thread.currentThread()) {
+                    captureThread = null
+                }
+            }
+        }, "typeneo-meeting-sauc").apply { isDaemon = true }
+        captureThread = thread
+        thread.start()
     }
 
     private fun isOfflineSenseVoiceReady(): Boolean =
@@ -956,11 +1336,18 @@ class MeetingRecorderController(
         MeetingCaptureMode.OfflineSenseVoice -> "监听中 · 离线 SenseVoice（端侧实时）"
         is MeetingCaptureMode.CloudAsr -> {
             val p = byokGateway.getProvider(mode.providerId)
-            val model = mode.modelIdOverride?.takeIf { it.isNotBlank() }
-                ?: aiGatewayRoutingStore?.getPrimaryModelOverride(AiScene.ONLINE_ASR)?.takeIf { it.isNotBlank() }
-                ?: p?.asrModelId.orEmpty()
-            if (p?.id == "doubao_asr" || model.contains("bigasr")) {
-                "监听中 · 豆包 ASR"
+            val model = effectiveCloudModel(mode)
+            if (AsrCapabilityResolver.isXfyunRtasrModel(model, p?.baseUrl.orEmpty(), mode.providerId)) {
+                "监听中 · 讯飞实时大模型（原生流式+方言+声纹）"
+            } else if (p?.id == "doubao_asr" || model.contains("bigasr") || model.contains("sauc") || model.contains("seed-asr-realtime")) {
+                if (AsrCapabilityResolver.isDoubaoRealtimeModel(model, p?.baseUrl.orEmpty())) {
+                    val ver = if (model.contains("2.0", ignoreCase = true)) "2.0" else "2.5"
+                    "监听中 · 豆包实时 $ver（原生流式+声纹）"
+                } else if (AsrCapabilityResolver.isDoubaoSaucModel(model, p?.baseUrl.orEmpty())) {
+                    "监听中 · 豆包流式 ASR（原生流式+声纹）"
+                } else {
+                    "监听中 · 豆包 ASR"
+                }
             } else {
                 "监听中 · ${p?.name ?: mode.providerId}"
             }
@@ -1818,12 +2205,139 @@ class MeetingRecorderController(
         internal const val PARTIAL_INTERVAL_OFFLINE_MS = 600L
         internal const val PARTIAL_INTERVAL_CLOUD_MS = 600L
         internal const val PARTIAL_MIN_SPEECH_MS = 450L
+        internal fun newIdleReclaimingPool(
+            coreSize: Int,
+            maxSize: Int,
+            keepAliveSec: Long = 30L,
+            threadName: String,
+        ): java.util.concurrent.ThreadPoolExecutor {
+            val safeCore = coreSize.coerceAtLeast(1)
+            val safeMax = maxSize.coerceAtLeast(safeCore)
+            return java.util.concurrent.ThreadPoolExecutor(
+                safeCore,
+                safeMax,
+                keepAliveSec,
+                java.util.concurrent.TimeUnit.SECONDS,
+                java.util.concurrent.LinkedBlockingQueue(),
+            ) { r ->
+                Thread(r, threadName).apply { isDaemon = true }
+            }.apply {
+                allowCoreThreadTimeOut(true)
+            }
+        }
+
         internal const val OFFLINE_PARTIAL_MAX_SPEECH_MS = 15_000L
         internal const val OFFLINE_PARTIAL_SNAPSHOT_MAX_BYTES = 12 * SAMPLE_RATE_HZ * 2
         private const val CLOUD_ASR_CALL_TIMEOUT_MS = 9_000L
         private const val COLD_DECODE_TIMEOUT_MS = 20_000L
         private const val WARM_DECODE_TIMEOUT_MS = 6_000L
         private const val MIN_UTTERANCE_BYTES = SAMPLE_RATE_HZ * 2 / 2 // 0.5s
+
+        internal class SaucUtteranceTracker(
+            initialBaseOffsetMs: Long = 0L,
+        ) {
+            data class CommittedUtterance(
+                val speakerId: String,
+                val startOffsetMs: Long,
+                val endOffsetMs: Long,
+                val text: String,
+            )
+
+            data class TrackerUpdate(
+                val committed: List<CommittedUtterance>,
+                val partialText: String?,
+            )
+
+            private val cloudSpeakerLabelMap = mutableMapOf<String, String>()
+            private val committedEndMs = HashSet<Long>()
+            private val committedNoTimeIndices = HashSet<Int>()
+            private var hasCommittedAny = false
+            private var lastCommittedWholeText = ""
+            var wsBaseOffsetMs: Long = initialBaseOffsetMs
+                private set
+
+            fun resetForNewConnection(baseOffsetMs: Long) {
+                wsBaseOffsetMs = baseOffsetMs.coerceAtLeast(0L)
+                committedEndMs.clear()
+                committedNoTimeIndices.clear()
+                hasCommittedAny = false
+                lastCommittedWholeText = ""
+            }
+
+            fun mapSpeakerLabel(rawSpeaker: String): String {
+                val trimmed = rawSpeaker.trim()
+                if (trimmed.isEmpty()) return "发言人 A"
+                return cloudSpeakerLabelMap.getOrPut(trimmed) {
+                    val idx = cloudSpeakerLabelMap.size
+                    if (idx < 26) "发言人 ${('A' + idx)}" else "发言人 ${idx + 1}"
+                }
+            }
+
+            fun onResponse(
+                event: DoubaoSaucWebSocketClient.SaucServerEvent.Response,
+                nowOffsetMs: Long,
+            ): TrackerUpdate {
+                val committed = mutableListOf<CommittedUtterance>()
+                if (event.utterances.isNotEmpty()) {
+                    event.utterances.forEachIndexed { idx, utt ->
+                        val isDef = utt.definite || event.isFinalPacket
+                        val text = utt.text.trim()
+                        if (isDef && text.isNotEmpty()) {
+                            val fresh = if (utt.endMs > 0L) {
+                                committedEndMs.add(utt.endMs)
+                            } else {
+                                committedNoTimeIndices.add(idx)
+                            }
+                            if (fresh) {
+                                hasCommittedAny = true
+                                val startOff = (wsBaseOffsetMs + utt.startMs).coerceAtLeast(0L)
+                                val endOff = (wsBaseOffsetMs + maxOf(utt.endMs, utt.startMs)).coerceAtLeast(startOff)
+                                committed.add(
+                                    CommittedUtterance(
+                                        speakerId = mapSpeakerLabel(utt.speaker),
+                                        startOffsetMs = startOff,
+                                        endOffsetMs = endOff,
+                                        text = text,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    val partial = if (event.isFinalPacket) {
+                        ""
+                    } else {
+                        event.utterances
+                            .filter { !it.definite }
+                            .joinToString("") { it.text }
+                            .trim()
+                    }
+                    return TrackerUpdate(committed = committed, partialText = partial)
+                }
+
+                val cleanText = event.text.trim()
+                return if (event.isFinalPacket) {
+                    if (!hasCommittedAny && cleanText.isNotEmpty() && cleanText != lastCommittedWholeText) {
+                        hasCommittedAny = true
+                        lastCommittedWholeText = cleanText
+                        val startOff = wsBaseOffsetMs.coerceAtLeast(0L)
+                        committed.add(
+                            CommittedUtterance(
+                                speakerId = "发言人 A",
+                                startOffsetMs = startOff,
+                                endOffsetMs = nowOffsetMs.coerceAtLeast(startOff),
+                                text = cleanText,
+                            ),
+                        )
+                    }
+                    TrackerUpdate(committed = committed, partialText = "")
+                } else {
+                    TrackerUpdate(
+                        committed = committed,
+                        partialText = if (cleanText.isNotEmpty()) cleanText else null,
+                    )
+                }
+            }
+        }
 
         internal fun capPartialPreviewPcm(
             pcmBytes: ByteArray,

@@ -742,17 +742,27 @@ class AskPromptCanvasView(
             if (field != value) {
                 field = value
                 if (value) caretOn = true
+                syncBlinkSchedule()
                 invalidate()
             }
         }
     private var caretOn: Boolean = true
     private val blinkRunnable = object : Runnable {
         override fun run() {
-            if (isActiveInput) {
-                caretOn = !caretOn
-                invalidate()
-            }
+            if (!shouldBlink()) return
+            caretOn = !caretOn
+            invalidate()
             postDelayed(this, 530L)
+        }
+    }
+
+    private fun shouldBlink(): Boolean =
+        isActiveInput && isAttachedToWindow && windowVisibility == View.VISIBLE && isShown
+
+    private fun syncBlinkSchedule() {
+        removeCallbacks(blinkRunnable)
+        if (shouldBlink()) {
+            postDelayed(blinkRunnable, 530L)
         }
     }
 
@@ -773,12 +783,22 @@ class AskPromptCanvasView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        postDelayed(blinkRunnable, 530L)
+        syncBlinkSchedule()
     }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(blinkRunnable)
         super.onDetachedFromWindow()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        syncBlinkSchedule()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        syncBlinkSchedule()
     }
 
     override fun onDraw(canvas: Canvas) {

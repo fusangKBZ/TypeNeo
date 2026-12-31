@@ -1158,6 +1158,7 @@ class TypeNeoImeServiceDelegate(
         )
         currentPolicy = policy
         val appGraphForStart = TypeNeoAppGraph.get(service)
+        appGraphForStart.onImeVisibilityChanged(true)
         activeSceneProfile = AppSceneProfileResolver.resolve(
             editorInfo = info,
             autoEnabled = extraPrefsStore.perAppSceneAutoOn.value,
@@ -1189,7 +1190,6 @@ class TypeNeoImeServiceDelegate(
         }
 
         val now = SystemClock.elapsedRealtime()
-        runCatching { TypeNeoAppGraph.get(service).ensureNeuralRerankLoadedIfEnabled() }
         if (extraPrefsStore.dailyHotwordsEnabled.value &&
             !policy.isPasswordOrPin &&
             !policy.isIncognito &&
@@ -1318,6 +1318,7 @@ class TypeNeoImeServiceDelegate(
         appGraph.releaseIdleAsrAndSpeakerIfMemoryTight(
             isVoiceActive = voiceController.currentTxn?.isTerminated == false,
         )
+        appGraph.onImeVisibilityChanged(false)
         returnToAskOnClose = false
         // Keep the standalone meeting floating icon visible across apps after closing the keyboard.
         appGraph.syncMeetingFloatCapsule(suppressForSensitiveInput = false)
@@ -1410,6 +1411,31 @@ class TypeNeoImeServiceDelegate(
 
             else -> false
         }
+    }
+
+    @Suppress("DEPRECATION")
+    fun onTrimMemory(level: Int) {
+        if (!service.isInputViewShown && level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            clearTransientSkinBitmaps()
+        }
+    }
+
+    fun onLowMemory() {
+        if (!service.isInputViewShown) {
+            clearTransientSkinBitmaps()
+        }
+    }
+
+    private fun clearTransientSkinBitmaps() {
+        skinBitmapLoadJob?.cancel()
+        skinBitmapLoadJob = null
+        cachedCharBitmap = null
+        cachedCharResName = null
+        cachedCustomBgBitmap = null
+        cachedCustomBgKey = null
+        cachedTopBarAvatarBitmap = null
+        cachedTopBarAvatarResName = null
+        backdropDrawable.clearBitmaps()
     }
 
     fun onDestroy() {
@@ -3426,7 +3452,16 @@ class TypeNeoImeServiceDelegate(
                 val loadedChar = if (needCharRes != null) {
                     withContext(Dispatchers.IO) {
                         val resId = KeyboardSkinCatalog.resolveDrawableResId(needCharRes)
-                        if (resId != 0) BitmapFactory.decodeResource(service.resources, resId) else null
+                        if (resId != 0) {
+                            com.typeneo.ime.skin.SkinBitmapCache.decodeDrawable(
+                                service.resources,
+                                resId,
+                                reqWidthPx = targetW,
+                                reqHeightPx = targetH,
+                            )
+                        } else {
+                            null
+                        }
                     }
                 } else {
                     null
@@ -3467,7 +3502,12 @@ class TypeNeoImeServiceDelegate(
             }
             val density = service.resources.displayMetrics.density
             val sz = dp(26, density).coerceAtLeast(24)
-            val raw = runCatching { BitmapFactory.decodeResource(service.resources, resId) }.getOrNull()
+            val raw = com.typeneo.ime.skin.SkinBitmapCache.decodeDrawable(
+                service.resources,
+                resId,
+                reqWidthPx = sz,
+                reqHeightPx = sz,
+            )
             if (raw == null) {
                 iv.visibility = View.GONE
                 return

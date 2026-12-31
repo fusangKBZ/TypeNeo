@@ -3,7 +3,6 @@
 //! lock-free `CharLmOnnxBackend` neural context reranking, stop-particle anti-spam,
 //! and strict confidence quality gating.
 
-use crate::binary_format::TNGM1_EMPTY_SENTINEL;
 use crate::decoder::ScoringWeights;
 use crate::engine::{
     CandidateItem, KeyRange, SessionConfig, SlotRange, Utf16Range, WordSeg, FLOW_ALL,
@@ -138,13 +137,39 @@ pub fn richer_neural_context(
     }
 }
 
-/// Lazily constructed in-memory inverted bigram & prefix-continuation index (0 MB APK overhead).
+/// Compact prefix continuation bucket referencing contiguous slices of `prefix_edges` & `prefix_pool`.
+#[derive(Debug, Clone, Copy)]
+struct PrefixBucket {
+    pool_off: u32,
+    pool_len: u16,
+    edge_start: u32,
+    edge_count: u16,
+}
+
+/// Zero-copy prefix continuation edge pointing directly into `CoreDict`'s entry text at `suffix_byte_off`.
+#[derive(Debug, Clone, Copy)]
+pub struct PrefixExtEdge {
+    pub full_word_id: u32,
+    pub suffix_byte_off: u16,
+    pub full_unigram_ln: f32,
+}
+
+/// Compact, permanently-resident CSR inverted bigram & flat prefix-continuation index.
+/// Eliminates nested `HashMap<String, Vec<String>>` overhead and never unloads on memory pressure.
 #[derive(Debug, Default)]
 pub struct AssociationIndex {
-    /// `w1_id -> Top-16 (w2_id, bigram_prob_ln)` sorted descending by `prob_ln`.
-    bigram_next: HashMap<u32, Vec<(u32, f32)>>,
-    /// 2-char or 3-char Hanzi prefix -> Top-8 `(suffix, full_word_id, full_unigram_ln)`.
-    prefix_ext: HashMap<String, Vec<(String, u32, f32)>>,
+    /// Sorted `w1_id` keys for CSR bigram lookup.
+    bigram_keys: Box<[u32]>,
+    /// Length `bigram_keys.len() + 1` offsets into `bigram_edges`.
+    bigram_offsets: Box<[u32]>,
+    /// Contiguous Top-16 `(w2_id, bigram_prob_ln)` sorted descending by `prob_ln`.
+    bigram_edges: Box<[(u32, f32)]>,
+    /// Single contiguous UTF-8 pool holding all unique 2/3-char Hanzi prefixes.
+    prefix_pool: Box<str>,
+    /// Sorted lexicographically by `&prefix_pool[b.pool_off..b.pool_off+b.pool_len]`.
+    prefix_entries: Box<[PrefixBucket]>,
+    /// Contiguous Top-8 prefix extension edges per prefix.
+    prefix_edges: Box<[PrefixExtEdge]>,
 }
 
 impl AssociationIndex {
@@ -153,45 +178,49 @@ impl AssociationIndex {
         let bos_id = lm.bos_word_id();
         let eos_id = lm.eos_word_id();
 
-        let mut bigram_next: HashMap<u32, Vec<(u32, f32)>> = HashMap::new();
-        if let Some(bigrams) = lm.file().higher_orders.first() {
-            for rec in bigrams {
-                if rec.key == TNGM1_EMPTY_SENTINEL {
-                    continue;
-                }
-                let w1 = (rec.key & 0xFFFF_FFFF) as u32;
-                let w2 = (rec.key >> 32) as u32;
-                if w1 == unk_id
-                    || w1 == bos_id
-                    || w1 == eos_id
-                    || w2 == unk_id
-                    || w2 == bos_id
-                    || w2 == eos_id
-                {
-                    continue;
-                }
-                let Some(entry) = overlay.core_word_entry(w2) else {
-                    continue;
-                };
-                if entry.syllable_count == 0 || !is_valid_hanzi_candidate(&entry.text) {
-                    continue;
-                }
-                bigram_next.entry(w1).or_default().push((w2, rec.prob_ln));
+        let mut bigram_map: HashMap<u32, Vec<(u32, f32)>> = HashMap::new();
+        lm.for_each_bigram(|rec| {
+            let w1 = (rec.key & 0xFFFF_FFFF) as u32;
+            let w2 = (rec.key >> 32) as u32;
+            if w1 == unk_id
+                || w1 == bos_id
+                || w1 == eos_id
+                || w2 == unk_id
+                || w2 == bos_id
+                || w2 == eos_id
+            {
+                return;
             }
-            for list in bigram_next.values_mut() {
-                list.sort_by(|a, b| b.1.total_cmp(&a.1));
-                list.truncate(MAX_BIGRAM_ADJ_PER_WORD);
+            let Some(entry) = overlay.core_word_entry(w2) else {
+                return;
+            };
+            if entry.syllable_count == 0 || !is_valid_hanzi_candidate(entry.text) {
+                return;
             }
+            bigram_map.entry(w1).or_default().push((w2, rec.prob_ln));
+        });
+        let mut sorted_bigrams: Vec<(u32, Vec<(u32, f32)>)> = bigram_map.into_iter().collect();
+        sorted_bigrams.sort_unstable_by_key(|(w1, _)| *w1);
+        let mut bigram_keys = Vec::with_capacity(sorted_bigrams.len());
+        let mut bigram_offsets = Vec::with_capacity(sorted_bigrams.len() + 1);
+        let mut bigram_edges = Vec::new();
+        bigram_offsets.push(0u32);
+        for (w1, mut list) in sorted_bigrams {
+            list.sort_by(|a, b| b.1.total_cmp(&a.1));
+            list.truncate(MAX_BIGRAM_ADJ_PER_WORD);
+            bigram_keys.push(w1);
+            bigram_edges.extend(list);
+            bigram_offsets.push(bigram_edges.len() as u32);
         }
 
-        let mut prefix_ext: HashMap<String, Vec<(String, u32, f32)>> = HashMap::new();
-        for entry in overlay.core_word_entries() {
+        let mut prefix_map: HashMap<String, Vec<PrefixExtEdge>> = HashMap::new();
+        overlay.for_each_core_word_entry(|entry| {
             if entry.syllable_count < 3 || entry.source_flags & SOURCE_CORE == 0 {
-                continue;
+                return;
             }
             let char_count = entry.text.chars().count();
-            if !(3..=4).contains(&char_count) || !is_valid_hanzi_candidate(&entry.text) {
-                continue;
+            if !(3..=4).contains(&char_count) || !is_valid_hanzi_candidate(entry.text) {
+                return;
             }
             let full_unigram_ln = lm.unigram_ln(entry.word_id) as f32;
             let char_indices: Vec<usize> = entry.text.char_indices().map(|(i, _)| i).collect();
@@ -200,41 +229,101 @@ impl AssociationIndex {
                     continue;
                 }
                 let split_byte = char_indices[prefix_len];
+                if split_byte == 0 || split_byte >= entry.text.len() || split_byte > u16::MAX as usize {
+                    continue;
+                }
                 let prefix = &entry.text[..split_byte];
-                let suffix = &entry.text[split_byte..];
-                if !prefix.is_empty() && !suffix.is_empty() {
-                    prefix_ext.entry(prefix.to_string()).or_default().push((
-                        suffix.to_string(),
-                        entry.word_id,
-                        full_unigram_ln,
-                    ));
+                prefix_map.entry(prefix.to_string()).or_default().push(PrefixExtEdge {
+                    full_word_id: entry.word_id,
+                    suffix_byte_off: split_byte as u16,
+                    full_unigram_ln,
+                });
+            }
+        });
+        let mut sorted_prefixes: Vec<(String, Vec<PrefixExtEdge>)> = prefix_map.into_iter().collect();
+        sorted_prefixes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let mut prefix_pool = String::new();
+        let mut prefix_entries = Vec::with_capacity(sorted_prefixes.len());
+        let mut prefix_edges = Vec::new();
+        for (prefix, mut list) in sorted_prefixes {
+            list.sort_by(|a, b| b.full_unigram_ln.total_cmp(&a.full_unigram_ln));
+            let mut deduped: Vec<PrefixExtEdge> = Vec::with_capacity(MAX_PREFIX_EXT_PER_PREFIX);
+            for edge in list {
+                let Some(entry) = overlay.core_word_entry(edge.full_word_id) else {
+                    continue;
+                };
+                let suffix = &entry.text[edge.suffix_byte_off as usize..];
+                if deduped.iter().any(|prev| {
+                    overlay
+                        .core_word_entry(prev.full_word_id)
+                        .map(|pe| &pe.text[prev.suffix_byte_off as usize..] == suffix)
+                        .unwrap_or(false)
+                }) {
+                    continue;
+                }
+                deduped.push(edge);
+                if deduped.len() >= MAX_PREFIX_EXT_PER_PREFIX {
+                    break;
                 }
             }
-        }
-        for list in prefix_ext.values_mut() {
-            list.sort_by(|a, b| b.2.total_cmp(&a.2));
-            list.dedup_by(|a, b| a.0 == b.0);
-            list.truncate(MAX_PREFIX_EXT_PER_PREFIX);
+            if deduped.is_empty() {
+                continue;
+            }
+            let Ok(pool_off) = u32::try_from(prefix_pool.len()) else {
+                continue;
+            };
+            let Ok(pool_len) = u16::try_from(prefix.len()) else {
+                continue;
+            };
+            let Ok(edge_start) = u32::try_from(prefix_edges.len()) else {
+                continue;
+            };
+            let Ok(edge_count) = u16::try_from(deduped.len()) else {
+                continue;
+            };
+            prefix_pool.push_str(&prefix);
+            prefix_edges.extend(deduped);
+            prefix_entries.push(PrefixBucket {
+                pool_off,
+                pool_len,
+                edge_start,
+                edge_count,
+            });
         }
 
         Self {
-            bigram_next,
-            prefix_ext,
+            bigram_keys: bigram_keys.into_boxed_slice(),
+            bigram_offsets: bigram_offsets.into_boxed_slice(),
+            bigram_edges: bigram_edges.into_boxed_slice(),
+            prefix_pool: prefix_pool.into_boxed_str(),
+            prefix_entries: prefix_entries.into_boxed_slice(),
+            prefix_edges: prefix_edges.into_boxed_slice(),
         }
     }
 
     pub fn bigram_successors(&self, w1_id: u32) -> &[(u32, f32)] {
-        self.bigram_next
-            .get(&w1_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        let Ok(pos) = self.bigram_keys.binary_search(&w1_id) else {
+            return &[];
+        };
+        let start = self.bigram_offsets[pos] as usize;
+        let end = self.bigram_offsets[pos + 1] as usize;
+        &self.bigram_edges[start..end]
     }
 
-    pub fn prefix_continuations(&self, prefix: &str) -> &[(String, u32, f32)] {
-        self.prefix_ext
-            .get(prefix)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+    pub fn prefix_continuations(&self, prefix: &str) -> &[PrefixExtEdge] {
+        let pool = &*self.prefix_pool;
+        let Ok(pos) = self.prefix_entries.binary_search_by(|b| {
+            let s = b.pool_off as usize;
+            let e = s + b.pool_len as usize;
+            pool[s..e].cmp(prefix)
+        }) else {
+            return &[];
+        };
+        let b = self.prefix_entries[pos];
+        let start = b.edge_start as usize;
+        let end = start + b.edge_count as usize;
+        &self.prefix_edges[start..end]
     }
 }
 
@@ -416,7 +505,7 @@ pub fn recall_association_pool(
                 };
                 if let Some(c) = upsert_candidate(
                     &mut map,
-                    entry.text.clone(),
+                    entry.text.to_string(),
                     entry.source_flags,
                     entry.allowed_flows,
                     &w_prev1,
@@ -442,7 +531,7 @@ pub fn recall_association_pool(
                         };
                         if let Some(c) = upsert_candidate(
                             &mut map,
-                            entry.text.clone(),
+                            entry.text.to_string(),
                             entry.source_flags,
                             entry.allowed_flows,
                             &w_prev1,
@@ -469,16 +558,22 @@ pub fn recall_association_pool(
         let prefix = &ctx_tail[start_byte..];
 
         if (mask & SOURCE_CORE) != 0 {
-            for (suffix, full_word_id, full_uni_ln) in index.prefix_continuations(prefix) {
-                let (sf, af) = overlay
-                    .core_word_entry(*full_word_id)
-                    .map(|e| (e.source_flags, e.allowed_flows))
-                    .unwrap_or((SOURCE_CORE, FLOW_ALL));
-                if let Some(c) = upsert_candidate(&mut map, suffix.clone(), sf, af, &w_prev1, mask)
-                {
+            for edge in index.prefix_continuations(prefix) {
+                let Some(entry) = overlay.core_word_entry(edge.full_word_id) else {
+                    continue;
+                };
+                let suffix = &entry.text[edge.suffix_byte_off as usize..];
+                if let Some(c) = upsert_candidate(
+                    &mut map,
+                    suffix.to_string(),
+                    entry.source_flags,
+                    entry.allowed_flows,
+                    &w_prev1,
+                    mask,
+                ) {
                     c.is_prefix_ext = true;
                     c.has_direct_source = true;
-                    let ln = *full_uni_ln as f64;
+                    let ln = edge.full_unigram_ln as f64;
                     if ln > c.full_word_unigram_ln {
                         c.full_word_unigram_ln = ln;
                     }
@@ -975,13 +1070,13 @@ mod tests {
         let ext_rg: Vec<&str> = idx
             .prefix_continuations("人工")
             .iter()
-            .map(|(s, _, _)| s.as_str())
+            .filter_map(|e| overlay.core_word_entry(e.full_word_id).map(|ce| &ce.text[e.suffix_byte_off as usize..]))
             .collect();
         assert_eq!(ext_rg, vec!["智能"]);
         let ext_xf: Vec<&str> = idx
             .prefix_continuations("悬浮")
             .iter()
-            .map(|(s, _, _)| s.as_str())
+            .filter_map(|e| overlay.core_word_entry(e.full_word_id).map(|ce| &ce.text[e.suffix_byte_off as usize..]))
             .collect();
         assert_eq!(ext_xf, vec!["窗"]);
     }

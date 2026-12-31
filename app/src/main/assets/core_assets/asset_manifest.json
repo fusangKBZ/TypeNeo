@@ -3,7 +3,7 @@
   "binary_spec_version": 1,
   "xiaohe_syllable_count": 410,
   "endianness": "little",
-  "asset_release_id": "prod_v2_lm20m",
+  "asset_release_id": "prod_v3_colloquial",
   "xiaohe_syllable_table_sha256": "75eb3d4dda3edaa495283649a7c82bb8965219483f50cabfa4a9176172f20592",
   "core_dict": {
     "magic": "TNDAT1",
@@ -19,9 +19,9 @@
     "format_version": 1,
     "order": 3,
     "file": "lm.tngm1",
-    "sha256": "2a99c9ac451d1c9adb0c957e37ff27eae4b1b35b363d4cd31914ad1d3a5871d5",
+    "sha256": "f27c244165411dd6c6b4fdbaad8f696875d32e962b63b24c4ca09d015ac22cae",
     "quantization": "q16_ln",
-    "size_bytes_trend_only": 20200280
+    "size_bytes_trend_only": 20133880
   },
   "neural_rerank": null,
   "scoring_reference": {
@@ -30,8 +30,8 @@
     "alpha_touch": 0.45,
     "beta_ngram": 1.0,
     "gamma_neural": 0.0,
-    "user_unigram_scale_a": 1.6,
-    "user_unigram_per_syl_cap_u_max": 1.8,
+    "user_unigram_scale_a": 0.85,
+    "user_unigram_per_syl_cap_u_max": 1.15,
     "user_long_word_bonus_ge3": 0.35,
     "user_long_word_bonus_requires_learned": true,
     "user_bigram_scale_b": 0.45,

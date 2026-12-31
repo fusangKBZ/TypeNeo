@@ -21,6 +21,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -33,7 +36,9 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -524,6 +529,81 @@ class ByokGateway(
         providers[providerId]
     }
 
+    /**
+     * Reads the decrypted secret for [providerId]'s current `credRef` solely for explicit
+     * password-encrypted `.tnaicfg` portability export. Never write the return value to logs
+     * or plaintext files.
+     */
+    fun exportSecretFor(providerId: String): String? = synchronized(lock) {
+        val ref = providers[providerId]?.credRef?.takeIf { it.isNotBlank() } ?: return null
+        vault.getSecret(ref)?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Restores a provider from an explicitly decrypted `.tnaicfg` bundle into this device's
+     * [CredentialVault]. Preserves `authorizedBaseUrl` ONLY when it matches the normalized
+     * `baseUrl` in the bundle; otherwise keeps endpoint re-authorization required.
+     */
+    fun restoreProviderForImport(
+        config: ProviderConfig,
+        rawApiKey: String?,
+        overwriteMissingKey: Boolean,
+    ) {
+        synchronized(lock) {
+            val existing = providers[config.id]
+            val normBase = normalizeBaseUrl(config.baseUrl)
+            val normAuth = config.authorizedBaseUrl?.let(::normalizeBaseUrl)
+            val resolvedAuth = if (normAuth != null && normAuth == normBase) normBase else null
+
+            val resolvedCredRef: String? = when {
+                !rawApiKey.isNullOrBlank() -> {
+                    val ref = existing?.credRef?.takeIf { it.isNotBlank() } ?: newCredRef(config.id)
+                    vault.putSecret(ref, rawApiKey)
+                    ref
+                }
+                overwriteMissingKey -> {
+                    existing?.credRef?.takeIf { it.isNotBlank() }?.let { vault.deleteSecret(it) }
+                    null
+                }
+                else -> existing?.credRef?.takeIf { it.isNotBlank() }
+            }
+
+            providers[config.id] = config.copy(
+                baseUrl = normBase,
+                authorizedBaseUrl = resolvedAuth,
+                credRef = resolvedCredRef,
+            )
+            persistStateLocked()
+        }
+    }
+
+    /**
+     * Prepares gateway state for `OVERWRITE` import of a `.tnaicfg` bundle:
+     * removes non-builtin providers (destroying their vault secrets), resets builtin providers
+     * back to defaults (destroying any existing secrets for builtins not overwritten next),
+     * and clears all scene bindings to [RouteBinding.Unconfigured].
+     */
+    fun resetForOverwriteImport(keepProviderIds: Set<String> = emptySet()) {
+        synchronized(lock) {
+            val builtinById = BUILTIN_PRESETS.associateBy { it.id }
+            val iterator = providers.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                val id = entry.key
+                if (id in keepProviderIds) continue
+                entry.value.credRef?.takeIf { it.isNotBlank() }?.let { vault.deleteSecret(it) }
+                val builtinDefault = builtinById[id]
+                if (builtinDefault != null) {
+                    entry.setValue(builtinDefault)
+                } else {
+                    iterator.remove()
+                }
+            }
+            bindings.clear()
+            persistStateLocked()
+        }
+    }
+
     override fun getBinding(scene: AiScene): RouteBinding = synchronized(lock) {
         bindings[scene] ?: RouteBinding.Unconfigured
     }
@@ -813,6 +893,16 @@ class ByokGateway(
         }
         val (provider, apiKey) = auth as CredentialAuthResult.Authorized
         val asrCapable = !provider.asrModelId.isNullOrBlank()
+        val asrModel = provider.asrModelId.orEmpty()
+        if (AsrCapabilityResolver.isXfyunRtasrModel(asrModel, provider.baseUrl, provider.id)) {
+            return@withContext probeXfyunRtasrWebSocket(provider, apiKey, asrModel)
+        }
+        if (AsrCapabilityResolver.isDoubaoRealtimeModel(asrModel, provider.baseUrl)) {
+            return@withContext probeDoubaoRealtimeWebSocket(provider, apiKey, asrModel)
+        }
+        if (AsrCapabilityResolver.isDoubaoSaucModel(asrModel, provider.baseUrl)) {
+            return@withContext probeDoubaoSaucWebSocket(provider, apiKey, asrModel)
+        }
         val endpoint = "${normalizeBaseUrl(provider.baseUrl)}/chat/completions"
 
         val bodyJson = JSONObject().apply {
@@ -986,6 +1076,518 @@ class ByokGateway(
         }
     }
 
+    private fun probeXfyunRtasrWebSocket(
+        provider: ProviderConfig,
+        apiKey: String,
+        asrModel: String,
+    ): ProbeReport {
+        val credentials = XfyunRtasrWebSocketClient.parseCredentials(apiKey)
+            ?: return ProbeReport(
+                chatOk = false,
+                streamTtftMs = null,
+                tokPerSec = null,
+                asrCapable = true,
+                errorKind = ProbeErrorKind.AUTH_FAILED,
+                detail = "讯飞凭据格式无效：请按 APPID:APIKey:APISecret 三段式填写",
+            )
+        val effectiveModel = asrModel.ifBlank { XfyunRtasrWebSocketClient.DEFAULT_MODEL_ID }
+        val startNs = System.nanoTime()
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<ProbeReport?>()
+        val config = XfyunRtasrWebSocketClient.RtasrSessionConfig(
+            wsUrl = XfyunRtasrWebSocketClient.resolveRtasrWsUrl(provider.baseUrl),
+            apiKey = apiKey,
+            modelId = effectiveModel,
+            requestSpeakerInfo = false,
+        )
+        val wsClient = httpClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+        val handshakeRequest = runCatching {
+            XfyunRtasrWebSocketClient.buildHandshakeRequest(config, credentials)
+        }.getOrElse { err ->
+            return ProbeReport(
+                chatOk = false,
+                streamTtftMs = null,
+                tokPerSec = null,
+                asrCapable = true,
+                errorKind = ProbeErrorKind.UNKNOWN,
+                detail = "讯飞 RTASR URL 无效：${err.message ?: err::class.java.simpleName}",
+            )
+        }
+        val ws = wsClient.newWebSocket(
+            handshakeRequest,
+            object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    when (val ev = XfyunRtasrWebSocketClient.parseServerMessage(text)) {
+                        is XfyunRtasrWebSocketClient.RtasrServerEvent.Started -> {
+                            val ttftMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                            resultRef.compareAndSet(
+                                null,
+                                ProbeReport(
+                                    chatOk = true,
+                                    streamTtftMs = ttftMs,
+                                    tokPerSec = null,
+                                    asrCapable = true,
+                                    errorKind = ProbeErrorKind.NONE,
+                                    detail = "讯飞实时大模型建会话成功 ($effectiveModel, ${ttftMs}ms)",
+                                ),
+                            )
+                            runCatching {
+                                webSocket.send(XfyunRtasrWebSocketClient.buildEndFrame(ev.sessionId))
+                            }
+                            runCatching { webSocket.close(1000, "probe") }
+                            latch.countDown()
+                        }
+
+                        is XfyunRtasrWebSocketClient.RtasrServerEvent.Error -> {
+                            val detail = if (ev.rawCode.isNotBlank() && !ev.message.contains(ev.rawCode)) {
+                                "[${ev.rawCode}] ${ev.message}"
+                            } else {
+                                ev.message
+                            }
+                            resultRef.compareAndSet(
+                                null,
+                                ProbeReport(
+                                    chatOk = false,
+                                    streamTtftMs = null,
+                                    tokPerSec = null,
+                                    asrCapable = true,
+                                    errorKind = mapXfyunErrorKind(ev.code, ev.rawCode, ev.message),
+                                    detail = "讯飞 RTASR 错误 $detail",
+                                ),
+                            )
+                            runCatching { webSocket.close(1000, "probe_error") }
+                            latch.countDown()
+                        }
+
+                        else -> Unit
+                    }
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    val errorKind = when (code) {
+                        1008, 4401, 4403 -> ProbeErrorKind.AUTH_FAILED
+                        else -> ProbeErrorKind.UNKNOWN
+                    }
+                    val detail = buildString {
+                        append("讯飞 RTASR WS 连接已关闭 (code=").append(code)
+                        if (reason.isNotBlank()) append(", ").append(reason)
+                        append(')')
+                    }
+                    resultRef.compareAndSet(
+                        null,
+                        ProbeReport(
+                            chatOk = false,
+                            streamTtftMs = null,
+                            tokPerSec = null,
+                            asrCapable = true,
+                            errorKind = errorKind,
+                            detail = detail,
+                        ),
+                    )
+                    latch.countDown()
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val errorKind = when {
+                        response != null -> mapHttpStatusToErrorKind(response.code)
+                        t is SocketTimeoutException -> ProbeErrorKind.TIMEOUT
+                        t is UnknownHostException || t is ConnectException || t is IOException ->
+                            ProbeErrorKind.NETWORK_UNREACHABLE
+                        else -> ProbeErrorKind.UNKNOWN
+                    }
+                    val detail = if (response != null) {
+                        "HTTP ${response.code}: ${response.message}"
+                    } else {
+                        t.message ?: t::class.java.simpleName
+                    }
+                    resultRef.compareAndSet(
+                        null,
+                        ProbeReport(
+                            chatOk = false,
+                            streamTtftMs = null,
+                            tokPerSec = null,
+                            asrCapable = true,
+                            errorKind = errorKind,
+                            detail = detail,
+                        ),
+                    )
+                    latch.countDown()
+                }
+            },
+        )
+        val completed = latch.await(12, TimeUnit.SECONDS)
+        if (!completed) {
+            runCatching { ws.cancel() }
+            return ProbeReport(
+                chatOk = false,
+                streamTtftMs = null,
+                tokPerSec = null,
+                asrCapable = true,
+                errorKind = ProbeErrorKind.TIMEOUT,
+                detail = "讯飞 RTASR WebSocket 建会话超时",
+            )
+        }
+        return resultRef.get() ?: ProbeReport(
+            chatOk = false,
+            streamTtftMs = null,
+            tokPerSec = null,
+            asrCapable = true,
+            errorKind = ProbeErrorKind.UNKNOWN,
+            detail = "讯飞 RTASR WebSocket 探测无结果",
+        )
+    }
+
+    private fun mapXfyunErrorKind(code: Int, rawCode: String, message: String): ProbeErrorKind {
+        val combined = "$rawCode $message".lowercase()
+        return when {
+            code == 401 || code == 403 || code == 10105 || code == 10106 ||
+                code == 10107 || code == 10110 || code == 10313 || code == 10317 ||
+                combined.contains("auth") ||
+                combined.contains("unauthorized") ||
+                combined.contains("forbidden") ||
+                combined.contains("illegal access") ||
+                combined.contains("signature") ||
+                combined.contains("invalid appid") ||
+                combined.contains("accesskey") ||
+                combined.contains("permission") -> ProbeErrorKind.AUTH_FAILED
+
+            code == 408 || combined.contains("timeout") -> ProbeErrorKind.TIMEOUT
+
+            code == 404 || code == 10114 ||
+                combined.contains("not found") ||
+                combined.contains("not supported") -> ProbeErrorKind.UNSUPPORTED_ASR
+
+            code == 11200 || code == 11201 || code == 11202 || code == 11203 ||
+                combined.contains("quota") ||
+                combined.contains("limit") ||
+                combined.contains("insufficient") ||
+                combined.contains("余额") ||
+                combined.contains("配额") -> ProbeErrorKind.UNKNOWN
+
+            else -> ProbeErrorKind.UNKNOWN
+        }
+    }
+
+    private fun probeDoubaoRealtimeWebSocket(
+        provider: ProviderConfig,
+        apiKey: String,
+        asrModel: String,
+    ): ProbeReport {
+        val effectiveModel = asrModel.ifBlank { DoubaoRealtimeWebSocketClient.DEFAULT_REALTIME_MODEL_ID }
+        val startNs = System.nanoTime()
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<ProbeReport?>()
+        val config = DoubaoRealtimeWebSocketClient.RealtimeSessionConfig(
+            wsUrl = DoubaoRealtimeWebSocketClient.resolveRealtimeWsUrl(provider.baseUrl),
+            apiKey = apiKey,
+            modelId = effectiveModel,
+            scenario = "ime",
+            useServerVad = false,
+            delay = "medium",
+            noiseSuppression = 1,
+            requestSpeakerInfo = false,
+        )
+        val wsClient = httpClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+        val ws = wsClient.newWebSocket(
+            DoubaoRealtimeWebSocketClient.buildHandshakeRequest(config),
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val createPayload = DoubaoRealtimeWebSocketClient
+                        .buildSessionCreatePayload(config)
+                        .toString()
+                    webSocket.send(createPayload)
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    when (val ev = DoubaoRealtimeWebSocketClient.parseServerEvent(text)) {
+                        is DoubaoRealtimeWebSocketClient.RealtimeServerEvent.SessionCreated -> {
+                            val ttftMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                            resultRef.compareAndSet(
+                                null,
+                                ProbeReport(
+                                    chatOk = true,
+                                    streamTtftMs = ttftMs,
+                                    tokPerSec = null,
+                                    asrCapable = true,
+                                    errorKind = ProbeErrorKind.NONE,
+                                    detail = "Realtime WS 建会话成功 ($effectiveModel, ${ttftMs}ms)",
+                                ),
+                            )
+                            runCatching {
+                                webSocket.send(DoubaoRealtimeWebSocketClient.buildSessionCloseEvent().toString())
+                            }
+                            runCatching { webSocket.close(1000, "probe") }
+                            latch.countDown()
+                        }
+
+                        is DoubaoRealtimeWebSocketClient.RealtimeServerEvent.Error -> {
+                            val detail = DoubaoRealtimeWebSocketClient.formatErrorDetail(ev.rawCode, ev.message)
+                            resultRef.compareAndSet(
+                                null,
+                                ProbeReport(
+                                    chatOk = false,
+                                    streamTtftMs = null,
+                                    tokPerSec = null,
+                                    asrCapable = true,
+                                    errorKind = mapRealtimeErrorKind(ev.code, ev.rawCode, ev.message),
+                                    detail = "Realtime WS 错误 $detail",
+                                ),
+                            )
+                            runCatching { webSocket.close(1000, "probe_error") }
+                            latch.countDown()
+                        }
+
+                        is DoubaoRealtimeWebSocketClient.RealtimeServerEvent.SessionFailed -> {
+                            val detail = DoubaoRealtimeWebSocketClient.formatErrorDetail(ev.rawCode, ev.message)
+                            resultRef.compareAndSet(
+                                null,
+                                ProbeReport(
+                                    chatOk = false,
+                                    streamTtftMs = null,
+                                    tokPerSec = null,
+                                    asrCapable = true,
+                                    errorKind = mapRealtimeErrorKind(ev.code, ev.rawCode, ev.message),
+                                    detail = "Realtime WS 建会话失败 $detail",
+                                ),
+                            )
+                            runCatching { webSocket.close(1000, "probe_failed") }
+                            latch.countDown()
+                        }
+
+                        else -> Unit
+                    }
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    val errorKind = when (code) {
+                        1008, 4401, 4403 -> ProbeErrorKind.AUTH_FAILED
+                        else -> ProbeErrorKind.UNKNOWN
+                    }
+                    val detail = buildString {
+                        append("Realtime WS 连接已关闭 (code=").append(code)
+                        if (reason.isNotBlank()) append(", ").append(reason)
+                        append(')')
+                    }
+                    resultRef.compareAndSet(
+                        null,
+                        ProbeReport(
+                            chatOk = false,
+                            streamTtftMs = null,
+                            tokPerSec = null,
+                            asrCapable = true,
+                            errorKind = errorKind,
+                            detail = detail,
+                        ),
+                    )
+                    latch.countDown()
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val errorKind = when {
+                        response != null -> mapHttpStatusToErrorKind(response.code)
+                        t is SocketTimeoutException -> ProbeErrorKind.TIMEOUT
+                        t is UnknownHostException || t is ConnectException || t is IOException ->
+                            ProbeErrorKind.NETWORK_UNREACHABLE
+                        else -> ProbeErrorKind.UNKNOWN
+                    }
+                    val detail = if (response != null) {
+                        "HTTP ${response.code}: ${response.message}"
+                    } else {
+                        t.message ?: t::class.java.simpleName
+                    }
+                    resultRef.compareAndSet(
+                        null,
+                        ProbeReport(
+                            chatOk = false,
+                            streamTtftMs = null,
+                            tokPerSec = null,
+                            asrCapable = true,
+                            errorKind = errorKind,
+                            detail = detail,
+                        ),
+                    )
+                    latch.countDown()
+                }
+            },
+        )
+        val completed = latch.await(12, TimeUnit.SECONDS)
+        if (!completed) {
+            runCatching { ws.cancel() }
+            return ProbeReport(
+                chatOk = false,
+                streamTtftMs = null,
+                tokPerSec = null,
+                asrCapable = true,
+                errorKind = ProbeErrorKind.TIMEOUT,
+                detail = "Realtime WebSocket 建会话超时",
+            )
+        }
+        return resultRef.get() ?: ProbeReport(
+            chatOk = false,
+            streamTtftMs = null,
+            tokPerSec = null,
+            asrCapable = true,
+            errorKind = ProbeErrorKind.UNKNOWN,
+            detail = "Realtime WebSocket 探测无结果",
+        )
+    }
+
+    private fun mapRealtimeErrorKind(code: Int, rawCode: String, message: String): ProbeErrorKind {
+        val combined = "$rawCode $message".lowercase()
+        return when {
+            code == 401 || code == 403 || code == 45000010 ||
+                combined.contains("auth") ||
+                combined.contains("unauthorized") ||
+                combined.contains("forbidden") ||
+                combined.contains("api_key") ||
+                combined.contains("invalid key") ||
+                combined.contains("permission") -> ProbeErrorKind.AUTH_FAILED
+
+            code == 404 || code == 45000001 ||
+                combined.contains("model_not_found") ||
+                combined.contains("model not found") ||
+                combined.contains("not_found") ||
+                combined.contains("not activated") ||
+                (combined.contains("resource") && combined.contains("not")) -> ProbeErrorKind.UNSUPPORTED_ASR
+
+            code == 408 || combined.contains("timeout") -> ProbeErrorKind.TIMEOUT
+            else -> ProbeErrorKind.UNKNOWN
+        }
+    }
+
+    private fun probeDoubaoSaucWebSocket(
+        provider: ProviderConfig,
+        apiKey: String,
+        asrModel: String,
+    ): ProbeReport {
+        val startNs = System.nanoTime()
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<ProbeReport?>()
+        val config = DoubaoSaucWebSocketClient.SaucSessionConfig(
+            wsUrl = DoubaoSaucWebSocketClient.resolveSaucWsUrl(provider.baseUrl),
+            apiKey = apiKey,
+            resourceId = asrModel.ifBlank { DoubaoSaucWebSocketClient.DEFAULT_SAUC_RESOURCE_ID },
+            requestSpeakerInfo = false,
+        )
+        val wsClient = httpClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+        val ws = wsClient.newWebSocket(
+            DoubaoSaucWebSocketClient.buildHandshakeRequest(config),
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val ttftMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                    resultRef.compareAndSet(
+                        null,
+                        ProbeReport(
+                            chatOk = true,
+                            streamTtftMs = ttftMs,
+                            tokPerSec = null,
+                            asrCapable = true,
+                            errorKind = ProbeErrorKind.NONE,
+                            detail = "SAUC WebSocket 握手成功 (HTTP ${response.code})",
+                        ),
+                    )
+                    webSocket.close(1000, "probe")
+                    latch.countDown()
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(code, reason)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    val errorKind = when (code) {
+                        1008, 4401, 4403 -> ProbeErrorKind.AUTH_FAILED
+                        else -> ProbeErrorKind.UNKNOWN
+                    }
+                    val detail = buildString {
+                        append("SAUC WS 连接已关闭 (code=").append(code)
+                        if (reason.isNotBlank()) append(", ").append(reason)
+                        append(')')
+                    }
+                    resultRef.compareAndSet(
+                        null,
+                        ProbeReport(
+                            chatOk = false,
+                            streamTtftMs = null,
+                            tokPerSec = null,
+                            asrCapable = true,
+                            errorKind = errorKind,
+                            detail = detail,
+                        ),
+                    )
+                    latch.countDown()
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val errorKind = when {
+                        response != null -> mapHttpStatusToErrorKind(response.code)
+                        t is SocketTimeoutException -> ProbeErrorKind.TIMEOUT
+                        t is UnknownHostException || t is ConnectException || t is IOException ->
+                            ProbeErrorKind.NETWORK_UNREACHABLE
+                        else -> ProbeErrorKind.UNKNOWN
+                    }
+                    val detail = if (response != null) {
+                        "HTTP ${response.code}: ${response.message}"
+                    } else {
+                        t.message ?: t::class.java.simpleName
+                    }
+                    resultRef.compareAndSet(
+                        null,
+                        ProbeReport(
+                            chatOk = false,
+                            streamTtftMs = null,
+                            tokPerSec = null,
+                            asrCapable = true,
+                            errorKind = errorKind,
+                            detail = detail,
+                        ),
+                    )
+                    latch.countDown()
+                }
+            },
+        )
+        val completed = latch.await(12, TimeUnit.SECONDS)
+        if (!completed) {
+            runCatching { ws.cancel() }
+            return ProbeReport(
+                chatOk = false,
+                streamTtftMs = null,
+                tokPerSec = null,
+                asrCapable = true,
+                errorKind = ProbeErrorKind.TIMEOUT,
+                detail = "SAUC WebSocket 握手超时",
+            )
+        }
+        return resultRef.get() ?: ProbeReport(
+            chatOk = false,
+            streamTtftMs = null,
+            tokPerSec = null,
+            asrCapable = true,
+            errorKind = ProbeErrorKind.UNKNOWN,
+            detail = "SAUC WebSocket 探测无结果",
+        )
+    }
+
     /**
      * Fetches the live `/models` list for [providerId] behind [resolveAuthorizedCredential],
      * merging remote entries after local presets without duplicates.
@@ -1148,13 +1750,24 @@ class ByokGateway(
             ),
             ProviderConfig(
                 id = "doubao_asr",
-                name = "火山豆包极速 ASR",
+                name = "火山豆包语音 ASR",
                 isBuiltinPreset = true,
                 baseUrl = "https://openspeech.bytedance.com/api/v3/auc/bigmodel",
                 authorizedBaseUrl = "https://openspeech.bytedance.com/api/v3/auc/bigmodel",
                 credRef = null,
                 chatModelId = "",
-                asrModelId = "volc.bigasr.auc_turbo",
+                asrModelId = DoubaoRealtimeWebSocketClient.DEFAULT_REALTIME_MODEL_ID,
+                presetModels = emptyList(),
+            ),
+            ProviderConfig(
+                id = "xfyun_asr",
+                name = "讯飞实时转写大模型",
+                isBuiltinPreset = true,
+                baseUrl = "https://office-api-ast-dx.iflyaisol.com/ast/communicate/v1",
+                authorizedBaseUrl = "https://office-api-ast-dx.iflyaisol.com/ast/communicate/v1",
+                credRef = null,
+                chatModelId = "",
+                asrModelId = XfyunRtasrWebSocketClient.DEFAULT_MODEL_ID,
                 presetModels = emptyList(),
             ),
         )
@@ -1176,6 +1789,43 @@ class ByokGateway(
 
         internal fun refreshBuiltinPresetModelsIfNeeded(config: ProviderConfig): ProviderConfig {
             if (!config.isBuiltinPreset) return config
+            if (config.id == "doubao_asr") {
+                val updatedName = if (config.name == "火山豆包极速 ASR") "火山豆包语音 ASR" else config.name
+                val trimmedChat = config.chatModelId.trim()
+                val isRealtimeInChat = trimmedChat.startsWith("seed-asr-realtime", ignoreCase = true)
+                val updatedChatModel = if (isRealtimeInChat) "" else config.chatModelId
+                val updatedAsrModel = when {
+                    isRealtimeInChat -> trimmedChat
+                    config.asrModelId.isNullOrBlank() -> DoubaoRealtimeWebSocketClient.DEFAULT_REALTIME_MODEL_ID
+                    else -> config.asrModelId
+                }
+                if (updatedName == config.name &&
+                    updatedChatModel == config.chatModelId &&
+                    updatedAsrModel == config.asrModelId
+                ) {
+                    return config
+                }
+                return config.copy(
+                    name = updatedName,
+                    chatModelId = updatedChatModel,
+                    asrModelId = updatedAsrModel,
+                )
+            }
+            if (config.id == "xfyun_asr") {
+                val updatedAsrModel = if (config.asrModelId.isNullOrBlank()) {
+                    XfyunRtasrWebSocketClient.DEFAULT_MODEL_ID
+                } else {
+                    config.asrModelId
+                }
+                val updatedChatModel = ""
+                if (updatedAsrModel == config.asrModelId && updatedChatModel == config.chatModelId) {
+                    return config
+                }
+                return config.copy(
+                    chatModelId = updatedChatModel,
+                    asrModelId = updatedAsrModel,
+                )
+            }
             val catalogChatIds = AiGatewayCatalog.chatPresetIdsFor(config.id)
             if (catalogChatIds.isEmpty()) return config
             val mergedPresets = (catalogChatIds + config.presetModels).distinct()

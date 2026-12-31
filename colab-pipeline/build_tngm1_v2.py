@@ -371,6 +371,9 @@ def build_interpolated_kn_trigram(
         bkey = (w1 << bits) | w2
         cnt = bi_counts.get(bkey, 0)
         base_lp = base_bi_map.get((w1, w2))
+        # Stage-2 poison guard: drop inherited base_lp that falls >1.0 ln below the new backoff.
+        if base_lp is not None and base_lp < (unigrams[w1][1] + unigrams[w2][0] - 1.0):
+            base_lp = None
         if cnt > 0:
             c1 = bi_ctx_sum.get(w1, cnt)
             p_new = (cnt + a_bi * uni_prob[w2]) / (c1 + a_bi)
@@ -378,8 +381,11 @@ def build_interpolated_kn_trigram(
                 p_bi = 0.55 * math.exp(max(-30.0, min(0.0, base_lp))) + 0.45 * p_new
             else:
                 p_bi = p_new
+        elif base_lp is not None:
+            p_bi = math.exp(max(-30.0, min(0.0, base_lp)))
         else:
-            p_bi = math.exp(max(-30.0, min(0.0, base_lp))) if base_lp is not None else uni_prob[w2]
+            # Skip poisoned cnt==0 inherited entries so decoding falls back cleanly to backoff.
+            continue
         p_bi = max(1e-10, min(1.0 - 1e-7, p_bi))
         bi_prob_cache[bkey] = p_bi
         p_ln = max(-22.0, min(-1e-6, math.log(p_bi)))
@@ -426,6 +432,25 @@ def build_interpolated_kn_trigram(
     return unigrams, higher_orders, stats
 
 
+# Synthetic test bigrams from legacy GOLDEN_CORPUS_SENTENCES that pollute L1 if imported verbatim
+POISON_GOLDEN_BIGRAMS: frozenset[tuple[str, str]] = frozenset({
+    ("人", "工"), ("工", "知"), ("知", "能"),
+    ("去", "见"), ("陈", "明"), ("陈明", "轩"), ("轩", "讨论"),
+    ("小", "天气"), ("小河", "天气"), ("天气", "好"),
+    ("你在", "懂"), ("懂", "什么"),
+    ("你在打什么", "<eos>"), ("你在发什么", "<eos>"), ("发个", "<eos>"), ("能", "<eos>"),
+    ("你好", "我们"), ("我们", "今天"), ("朋友", "再见"), ("晚上", "去见"),
+    ("工作", "保存"), ("词库", "设置"), ("小鹤", "双拼"), ("喜欢", "小鹤"),
+    ("双拼", "输入法"), ("打", "什么"), ("发", "什么"), ("上午", "完成"),
+    ("陈明轩", "讨论"),
+})
+
+# Legitimate bigrams whose legacy synthetic probability is artificially near 0 (ln p ~ 0)
+CLAMP_GOLDEN_BIGRAMS: dict[tuple[str, str], float] = {
+    ("人工", "智能"): -2.2,
+}
+
+
 def build_tngm1_v2(
     *,
     base_dir: Path,
@@ -439,6 +464,8 @@ def build_tngm1_v2(
     discount: float = 0.75,
     personal_weight: int = 2,
     builtin_weight: int = 3,
+    corpus_uni_blend: float = 0.25,
+    scrub_poison_bigrams: bool = True,
     asset_release_id: str = "prod_v2_lm20m",
     copy_frozen_assets: bool = False,
     max_lines: int | None = None,
@@ -551,6 +578,22 @@ def build_tngm1_v2(
         order = 3
         base_unigrams: Sequence[tuple[float, float]] | None = None
         base_bigrams: dict[tuple[int, int], float] = {}
+        scrubbed_poison_count = 0
+        clamped_poison_count = 0
+        poison_id_pairs: set[tuple[int, int]] = set()
+        clamp_id_map: dict[tuple[int, int], float] = {}
+        if scrub_poison_bigrams:
+            for a, b in POISON_GOLDEN_BIGRAMS:
+                wa = word_to_id.get(a)
+                wb = word_to_id.get(b)
+                if wa is not None and wb is not None:
+                    poison_id_pairs.add((wa, wb))
+            for (a, b), cap_ln in CLAMP_GOLDEN_BIGRAMS.items():
+                wa = word_to_id.get(a)
+                wb = word_to_id.get(b)
+                if wa is not None and wb is not None:
+                    clamp_id_map[(wa, wb)] = cap_ln
+
         base_lm_path = base_dir / "lm.tngm1"
         if base_lm_path.is_file():
             base_lm = parse_tngm1(base_lm_path.read_bytes())
@@ -562,7 +605,19 @@ def build_tngm1_v2(
                         continue
                     w1, w2 = unpack_bigram_key(int(k))
                     if 0 <= w1 < vocab_size and 0 <= w2 < vocab_size:
-                        base_bigrams[(w1, w2)] = float(p_val)
+                        pf = float(p_val)
+                        if scrub_poison_bigrams and base_unigrams is not None:
+                            b_back = float(base_unigrams[w1][1]) + float(base_unigrams[w2][0])
+                            if pf < b_back - 1.0:
+                                scrubbed_poison_count += 1
+                                continue
+                        if scrub_poison_bigrams and (w1, w2) in poison_id_pairs and pf > -0.15:
+                            scrubbed_poison_count += 1
+                            continue
+                        if scrub_poison_bigrams and (w1, w2) in clamp_id_map and pf > clamp_id_map[(w1, w2)]:
+                            pf = clamp_id_map[(w1, w2)]
+                            clamped_poison_count += 1
+                        base_bigrams[(w1, w2)] = pf
         unigrams, higher_orders, build_stats = build_interpolated_kn_trigram(
             corpus_txt,
             word_to_id,
@@ -577,8 +632,13 @@ def build_tngm1_v2(
             discount=discount,
             personal_weight=personal_weight,
             builtin_weight=builtin_weight,
+            corpus_uni_blend=corpus_uni_blend,
             max_lines=max_lines,
         )
+        build_stats["scrub_poison_bigrams"] = int(scrub_poison_bigrams)
+        build_stats["scrubbed_poison_count"] = scrubbed_poison_count
+        build_stats["clamped_poison_count"] = clamped_poison_count
+        build_stats["corpus_uni_blend"] = float(corpus_uni_blend)
 
     # Compile sorted-array q16_ln TNGM1 (16 B/record, no hash table)
     lm_bytes, quant_report = compile_tngm1(
@@ -625,6 +685,19 @@ def build_tngm1_v2(
         "quantization": "q16_ln",
         "size_bytes_trend_only": len(lm_bytes),
     }
+    if asset_release_id.startswith("prod_v3"):
+        sr = updated_manifest.setdefault("scoring_reference", {})
+        sr["alpha_touch"] = 0.45
+        sr["beta_ngram"] = 1.0
+        sr["user_unigram_scale_a"] = 0.85
+        sr["user_unigram_per_syl_cap_u_max"] = 1.15
+        sr["user_long_word_bonus_ge3"] = 0.35
+        sr["user_long_word_bonus_requires_learned"] = True
+        sr["user_bigram_scale_b"] = 0.45
+        sr["user_bigram_sentence_cap_b_max"] = 2.5
+        sr["penalty_scale_c"] = 0.6
+        sr["penalty_cap_p_max"] = 3.0
+        sr["ext_bonus_sentence_cap"] = 2.0
     validate_manifest(updated_manifest, schema_path)
 
     manifest_out_path = out_dir / "asset_manifest.json"
@@ -666,6 +739,9 @@ def main() -> int:
     parser.add_argument("--discount", type=float, default=0.75)
     parser.add_argument("--personal-weight", type=int, default=2)
     parser.add_argument("--builtin-weight", type=int, default=3)
+    parser.add_argument("--corpus-uni-blend", type=float, default=0.25)
+    parser.add_argument("--scrub-poison-bigrams", dest="scrub_poison_bigrams", action="store_true", default=True)
+    parser.add_argument("--no-scrub-poison-bigrams", dest="scrub_poison_bigrams", action="store_false")
     parser.add_argument("--asset-release-id", default="prod_v2_lm20m")
     parser.add_argument("--copy-frozen-assets", action="store_true", help="Copy core.tndat1 / en_whitelist.tnenw1 untouched")
     parser.add_argument("--max-lines", type=int, default=None, help="Optional cap on corpus lines")
@@ -686,6 +762,8 @@ def main() -> int:
         discount=args.discount,
         personal_weight=args.personal_weight,
         builtin_weight=args.builtin_weight,
+        corpus_uni_blend=args.corpus_uni_blend,
+        scrub_poison_bigrams=args.scrub_poison_bigrams,
         asset_release_id=args.asset_release_id,
         copy_frozen_assets=args.copy_frozen_assets,
         max_lines=args.max_lines,

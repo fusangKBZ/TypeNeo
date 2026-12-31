@@ -725,6 +725,21 @@ class AiWorkerService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = binder
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && ::engine.isInitialized) {
+            engine.reclaimIfIdle()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (::engine.isInitialized) {
+            engine.reclaimIfIdle()
+        }
+    }
+
     override fun onDestroy() {
         if (::engine.isInitialized) {
             engine.shutdownNow()

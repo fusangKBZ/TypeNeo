@@ -34,12 +34,14 @@ import java.nio.ByteOrder
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Speaker-attributed utterance segment parsed from diarization-capable ASR APIs.
@@ -339,6 +341,7 @@ class AndroidAsrSessionTransport(
         @Volatile var inputStream: InputStream? = null,
         @Volatile var readPipeFd: ParcelFileDescriptor? = null,
         @Volatile var httpCall: Call? = null,
+        @Volatile var saucSession: CloudStreamingAsrSession? = null,
         @Volatile var ioFuture: Future<*>? = null,
     )
 
@@ -346,6 +349,29 @@ class AndroidAsrSessionTransport(
     private val offlineSessions = ConcurrentHashMap<String, OfflineSession>()
     private val cloudSessions = ConcurrentHashMap<String, CloudSession>()
     private val bufferedPcmBySession = ConcurrentHashMap<String, ByteArray>()
+    private val bufferedPcmOrder = ArrayDeque<String>()
+
+    private fun putBufferedPcm(key: String, bytes: ByteArray) {
+        synchronized(bufferedPcmOrder) {
+            bufferedPcmOrder.remove(key)
+            bufferedPcmOrder.addLast(key)
+            bufferedPcmBySession[key] = bytes
+            while (bufferedPcmOrder.size > MAX_BUFFERED_PCM_SESSIONS) {
+                val oldest = bufferedPcmOrder.removeFirst()
+                bufferedPcmBySession.remove(oldest)
+            }
+        }
+    }
+
+    fun clearBufferedPcm(voiceTxnId: Long, captureId: Long) {
+        val key = sessionKey(voiceTxnId, captureId)
+        synchronized(bufferedPcmOrder) {
+            bufferedPcmOrder.remove(key)
+            bufferedPcmBySession.remove(key)
+        }
+    }
+
+    internal fun bufferedPcmCount(): Int = bufferedPcmBySession.size
 
     fun getBufferedPcm(voiceTxnId: Long, captureId: Long): ByteArray? =
         bufferedPcmBySession[sessionKey(voiceTxnId, captureId)]
@@ -555,7 +581,10 @@ class AndroidAsrSessionTransport(
             return
         }
         val initialProvider = (initialAuth as CredentialAuthResult.Authorized).provider
-        if (initialProvider.asrModelId.isNullOrBlank()) {
+        val initialApiKey = initialAuth.apiKey
+        val initialAsrModel = asrModelOverrideProvider(providerId)?.takeIf { it.isNotBlank() }
+            ?: initialProvider.asrModelId
+        if (initialAsrModel.isNullOrBlank()) {
             pipeCloser(readPipeFd)
             listener.onIncompleteOrFailed(
                 voiceTxnId,
@@ -566,6 +595,7 @@ class AndroidAsrSessionTransport(
             return
         }
 
+        val capability = AsrCapabilityResolver.resolveCloudProfile(initialProvider, initialAsrModel)
         val key = sessionKey(voiceTxnId, captureId)
         val session = CloudSession(
             voiceTxnId = voiceTxnId,
@@ -573,6 +603,24 @@ class AndroidAsrSessionTransport(
             readPipeFd = readPipeFd,
         )
         cloudSessions[key] = session
+
+        if (AsrCapabilityResolver.isCloudStreamingWs(capability.protocol)) {
+            val future = cloudExecutor.submit {
+                runCloudStreamingDictationSession(
+                    session = session,
+                    key = key,
+                    protocol = capability.protocol,
+                    provider = initialProvider,
+                    apiKey = initialApiKey,
+                    asrModel = initialAsrModel,
+                    readPipeFd = readPipeFd,
+                    hotwords = hotwords,
+                    listener = listener,
+                )
+            }
+            session.ioFuture = future
+            return
+        }
 
         val future = cloudExecutor.submit {
             val pcmBuffer = ByteArrayOutputStream()
@@ -645,7 +693,7 @@ class AndroidAsrSessionTransport(
                 }
 
                 if (pcmBytes.size <= MAX_FALLBACK_PCM_BYTES) {
-                    bufferedPcmBySession[key] = pcmBytes
+                    putBufferedPcm(key, pcmBytes)
                 }
 
                 executeCloudUpload(
@@ -771,6 +819,8 @@ class AndroidAsrSessionTransport(
                 val session = cloudSessions.remove(key) ?: return
                 if (!session.terminated.compareAndSet(false, true)) return
                 session.httpCall?.cancel()
+                session.saucSession?.cancel()
+                session.saucSession = null
                 try {
                     session.inputStream?.close()
                 } catch (_: Throwable) {
@@ -803,6 +853,10 @@ class AndroidAsrSessionTransport(
                     ?: asrModelOverrideProvider(providerId)?.takeIf { it.isNotBlank() }
                     ?: auth.provider.asrModelId
                 if (fbModel.isNullOrBlank()) return false
+                if (AsrCapabilityResolver.isXfyunRtasrModel(fbModel, auth.provider.baseUrl, providerId) ||
+                    AsrCapabilityResolver.isDoubaoRealtimeModel(fbModel, auth.provider.baseUrl) ||
+                    AsrCapabilityResolver.isDoubaoSaucModel(fbModel, auth.provider.baseUrl)
+                ) return false
 
                 val key = sessionKey(voiceTxnId, captureId)
                 val session = CloudSession(voiceTxnId = voiceTxnId, captureId = captureId)
@@ -826,6 +880,7 @@ class AndroidAsrSessionTransport(
                 val pipePair = pipeFactory() ?: return false
                 val (readFd, writeFd) = pipePair
                 openOfflineSession(voiceTxnId, captureId, readFd, hotwords, listener)
+                clearBufferedPcm(voiceTxnId, captureId)
                 cloudExecutor.submit {
                     try {
                         ParcelFileDescriptor.AutoCloseOutputStream(writeFd).use { out ->
@@ -858,6 +913,8 @@ class AndroidAsrSessionTransport(
             cloudSessions.remove(key)?.let { session ->
                 if (session.terminated.compareAndSet(false, true)) {
                     session.httpCall?.cancel()
+                    session.saucSession?.cancel()
+                    session.saucSession = null
                     try {
                         session.inputStream?.close()
                     } catch (_: Throwable) {
@@ -867,9 +924,351 @@ class AndroidAsrSessionTransport(
                 }
             }
         }
-        bufferedPcmBySession.clear()
+        synchronized(bufferedPcmOrder) {
+            bufferedPcmOrder.clear()
+            bufferedPcmBySession.clear()
+        }
         workerIpcExecutor.shutdownNow()
         cloudExecutor.shutdownNow()
+    }
+
+    /**
+     * Opens a live Doubao Realtime 2.x or SAUC v3 WebSocket session with speaker diarization enabled
+     * for [com.typeneo.ime.meeting.MeetingRecorderController], reusing this transport's
+     * OkHttpClient, credential authorization, and endpoint resolution.
+     */
+    fun openCloudStreamingMeetingSession(
+        providerId: String,
+        modelIdOverride: String? = null,
+        hotwords: List<String> = emptyList(),
+        speakerContextId: String? = null,
+        listener: DoubaoSaucWebSocketClient.SaucSessionListener,
+    ): CloudStreamingAsrSession? {
+        val auth = gateway.resolveAuthorizedCredential(providerId)
+        if (auth !is CredentialAuthResult.Authorized) return null
+        val effectiveModel = modelIdOverride?.takeIf { it.isNotBlank() }
+            ?: asrModelOverrideProvider(providerId)?.takeIf { it.isNotBlank() }
+            ?: auth.provider.asrModelId.orEmpty()
+        return when {
+            AsrCapabilityResolver.isXfyunRtasrModel(effectiveModel, auth.provider.baseUrl, providerId) -> {
+                val config = XfyunRtasrWebSocketClient.RtasrSessionConfig(
+                    wsUrl = XfyunRtasrWebSocketClient.resolveRtasrWsUrl(auth.provider.baseUrl),
+                    apiKey = auth.apiKey,
+                    modelId = effectiveModel.ifBlank { XfyunRtasrWebSocketClient.DEFAULT_MODEL_ID },
+                    requestSpeakerInfo = true,
+                )
+                runCatching {
+                    android.util.Log.i("TypeNeo", "MeetingXfyunRtasrASR open model=${config.modelId}")
+                }
+                XfyunRtasrWebSocketClient.openSession(httpClient, config, listener)
+            }
+
+            AsrCapabilityResolver.isDoubaoRealtimeModel(effectiveModel, auth.provider.baseUrl) -> {
+                val config = DoubaoRealtimeWebSocketClient.RealtimeSessionConfig(
+                    wsUrl = DoubaoRealtimeWebSocketClient.resolveRealtimeWsUrl(auth.provider.baseUrl),
+                    apiKey = auth.apiKey,
+                    modelId = effectiveModel.ifBlank { DoubaoRealtimeWebSocketClient.DEFAULT_REALTIME_MODEL_ID },
+                    scenario = "meeting",
+                    useServerVad = true,
+                    silenceDurationMs = 800,
+                    delay = "high",
+                    noiseSuppression = 0,
+                    requestSpeakerInfo = true,
+                    enableSpeakerContext = speakerContextId.isNullOrBlank(),
+                    speakerContextId = speakerContextId,
+                    hotwords = hotwords,
+                )
+                runCatching {
+                    android.util.Log.i(
+                        "TypeNeo",
+                        "MeetingRealtimeASR open model=${config.modelId} hasSpeakerCtx=${!speakerContextId.isNullOrBlank()}",
+                    )
+                }
+                DoubaoRealtimeWebSocketClient.openSession(httpClient, config, listener)
+            }
+
+            AsrCapabilityResolver.isDoubaoSaucModel(effectiveModel, auth.provider.baseUrl) -> {
+                val config = DoubaoSaucWebSocketClient.SaucSessionConfig(
+                    wsUrl = DoubaoSaucWebSocketClient.resolveSaucWsUrl(auth.provider.baseUrl),
+                    apiKey = auth.apiKey,
+                    resourceId = effectiveModel.ifBlank { DoubaoSaucWebSocketClient.DEFAULT_SAUC_RESOURCE_ID },
+                    requestSpeakerInfo = true,
+                    hotwords = hotwords,
+                )
+                runCatching {
+                    android.util.Log.i("TypeNeo", "MeetingSaucASR open model=${config.resourceId}")
+                }
+                DoubaoSaucWebSocketClient.openSession(httpClient, config, listener)
+            }
+
+            else -> null
+        }
+    }
+
+    fun openCloudSaucMeetingSession(
+        providerId: String,
+        modelIdOverride: String? = null,
+        hotwords: List<String> = emptyList(),
+        listener: DoubaoSaucWebSocketClient.SaucSessionListener,
+    ): CloudStreamingAsrSession? = openCloudStreamingMeetingSession(
+        providerId = providerId,
+        modelIdOverride = modelIdOverride,
+        hotwords = hotwords,
+        speakerContextId = null,
+        listener = listener,
+    )
+
+    private fun runCloudStreamingDictationSession(
+        session: CloudSession,
+        key: String,
+        protocol: AsrTransportProtocol,
+        provider: ProviderConfig,
+        apiKey: String,
+        asrModel: String,
+        readPipeFd: ParcelFileDescriptor,
+        hotwords: List<String>,
+        listener: AsrStreamListener,
+    ) {
+        val voiceTxnId = session.voiceTxnId
+        val captureId = session.captureId
+        val sessionOpenMs = monotonicClockMs()
+        val errorPrefix = when (protocol) {
+            AsrTransportProtocol.DOUBAO_REALTIME_WS -> "DOUBAO_REALTIME_ERROR"
+            AsrTransportProtocol.XFYUN_RTASR_WS -> "XFYUN_RTASR_ERROR"
+            else -> "DOUBAO_SAUC_ERROR"
+        }
+        val pcmBuffer = ByteArrayOutputStream()
+        val chunk = ByteArray(PIPE_READ_BUFFER_SIZE)
+        var totalBytesRead = 0L
+        var stream: InputStream? = null
+
+        val completionLatch = CountDownLatch(1)
+        val latestText = AtomicReference("")
+        val finalText = AtomicReference<String?>(null)
+        val lastPartialEmitted = AtomicReference("")
+        val errorRef = AtomicReference<Pair<Int, String>?>(null)
+
+        val streamListener = object : DoubaoSaucWebSocketClient.SaucSessionListener {
+            override fun onResponse(event: DoubaoSaucWebSocketClient.SaucServerEvent.Response) {
+                if (session.terminated.get()) return
+                val trimmed = event.text.trim()
+                if (trimmed.isNotEmpty()) {
+                    latestText.set(trimmed)
+                    val prev = lastPartialEmitted.getAndSet(trimmed)
+                    if (trimmed != prev) {
+                        listener.onPartial(voiceTxnId, captureId, trimmed)
+                    }
+                }
+                if (event.isFinalPacket) {
+                    finalText.set(trimmed.ifEmpty { latestText.get() })
+                    completionLatch.countDown()
+                }
+            }
+
+            override fun onError(code: Int, message: String) {
+                errorRef.compareAndSet(null, code to message)
+                completionLatch.countDown()
+            }
+
+            override fun onClosed() {
+                completionLatch.countDown()
+            }
+        }
+
+        var streamingSession: CloudStreamingAsrSession? = null
+        try {
+            runCatching {
+                android.util.Log.i(
+                    "TypeNeo",
+                    "CloudStreamingASR open protocol=$protocol model=$asrModel txn=$voiceTxnId",
+                )
+            }
+            streamingSession = when (protocol) {
+                AsrTransportProtocol.DOUBAO_REALTIME_WS -> {
+                    val rtConfig = DoubaoRealtimeWebSocketClient.RealtimeSessionConfig(
+                        wsUrl = DoubaoRealtimeWebSocketClient.resolveRealtimeWsUrl(provider.baseUrl),
+                        apiKey = apiKey,
+                        modelId = asrModel.ifBlank { DoubaoRealtimeWebSocketClient.DEFAULT_REALTIME_MODEL_ID },
+                        scenario = "ime",
+                        useServerVad = false,
+                        delay = "medium",
+                        noiseSuppression = 1,
+                        requestSpeakerInfo = false,
+                        hotwords = hotwords,
+                    )
+                    DoubaoRealtimeWebSocketClient.openSession(
+                        baseClient = httpClient,
+                        config = rtConfig,
+                        listener = streamListener,
+                    )
+                }
+
+                AsrTransportProtocol.XFYUN_RTASR_WS -> {
+                    val xfyunConfig = XfyunRtasrWebSocketClient.RtasrSessionConfig(
+                        wsUrl = XfyunRtasrWebSocketClient.resolveRtasrWsUrl(provider.baseUrl),
+                        apiKey = apiKey,
+                        modelId = asrModel.ifBlank { XfyunRtasrWebSocketClient.DEFAULT_MODEL_ID },
+                        requestSpeakerInfo = false,
+                    )
+                    XfyunRtasrWebSocketClient.openSession(
+                        baseClient = httpClient,
+                        config = xfyunConfig,
+                        listener = streamListener,
+                    )
+                }
+
+                else -> {
+                    val saucConfig = DoubaoSaucWebSocketClient.SaucSessionConfig(
+                        wsUrl = DoubaoSaucWebSocketClient.resolveSaucWsUrl(provider.baseUrl),
+                        apiKey = apiKey,
+                        resourceId = asrModel.ifBlank { DoubaoSaucWebSocketClient.DEFAULT_SAUC_RESOURCE_ID },
+                        requestSpeakerInfo = false,
+                        hotwords = hotwords,
+                    )
+                    DoubaoSaucWebSocketClient.openSession(
+                        baseClient = httpClient,
+                        config = saucConfig,
+                        listener = streamListener,
+                    )
+                }
+            }
+            session.saucSession = streamingSession
+            if (session.terminated.get()) {
+                streamingSession.cancel()
+                return
+            }
+
+            stream = pipeStreamOpener(readPipeFd)
+            session.inputStream = stream
+            while (!session.terminated.get()) {
+                val read = stream.read(chunk)
+                if (read == -1) break
+                if (read > 0) {
+                    totalBytesRead += read
+                    val room = MAX_FALLBACK_PCM_BYTES - pcmBuffer.size()
+                    if (room > 0) {
+                        pcmBuffer.write(chunk, 0, read.coerceAtMost(room))
+                    }
+                    if (errorRef.get() == null) {
+                        streamingSession.sendPcm(chunk, 0, read)
+                    }
+                }
+            }
+            if (session.terminated.get()) return
+
+            val pcmBytes = pcmBuffer.toByteArray()
+            if (totalBytesRead == 0L || pcmBytes.isEmpty()) {
+                if (session.terminated.compareAndSet(false, true)) {
+                    cloudSessions.remove(key, session)
+                    bufferedPcmBySession.remove(key)
+                    listener.onIncompleteOrFailed(voiceTxnId, captureId, null, "EMPTY_AUDIO")
+                }
+                return
+            }
+
+            // Preserve bounded PCM buffer for post-release fallback until cloud final succeeds.
+            if (pcmBytes.size <= MAX_FALLBACK_PCM_BYTES) {
+                putBufferedPcm(key, pcmBytes)
+            }
+
+            // Silence gate ONLY if cloud hasn't already returned partial text.
+            if (!whisperModeProvider() &&
+                latestText.get().isBlank() &&
+                pcmBytes.size >= MIN_SILENCE_GATE_PCM_BYTES
+            ) {
+                val rms = PcmAudioPreProcessor.computeNormalizedRms(pcmBytes)
+                val hasAudibleLift = rms >= MIN_AUDIBLE_RMS_THRESHOLD && SpeechLift.hasSpeechLift(pcmBytes)
+                if (rms < SILENCE_GATE_RMS_THRESHOLD && !hasAudibleLift) {
+                    if (session.terminated.compareAndSet(false, true)) {
+                        cloudSessions.remove(key, session)
+                        bufferedPcmBySession.remove(key)
+                        listener.onIncompleteOrFailed(voiceTxnId, captureId, null, "EMPTY_AUDIO")
+                    }
+                    return
+                }
+            }
+
+            if (errorRef.get() == null) {
+                streamingSession.finishAudio()
+                completionLatch.await(12_000L, TimeUnit.MILLISECONDS)
+            }
+            if (session.terminated.get()) return
+
+            val err = errorRef.get()
+            val resolvedText = (finalText.get() ?: latestText.get()).trim()
+            if (err != null && finalText.get().isNullOrBlank()) {
+                runCatching {
+                    android.util.Log.w(
+                        "TypeNeo",
+                        "CloudStreamingASR error protocol=$protocol model=$asrModel code=${err.first} msg=${err.second} latencyMs=${monotonicClockMs() - sessionOpenMs}",
+                    )
+                }
+                if (session.terminated.compareAndSet(false, true)) {
+                    cloudSessions.remove(key, session)
+                    listener.onIncompleteOrFailed(
+                        voiceTxnId,
+                        captureId,
+                        resolvedText.takeIf { it.isNotEmpty() },
+                        "${errorPrefix}_${err.first}: ${err.second}",
+                    )
+                }
+                return
+            }
+            if (resolvedText.isNotEmpty()) {
+                val readyMs = monotonicClockMs()
+                runCatching {
+                    android.util.Log.i(
+                        "TypeNeo",
+                        "CloudStreamingASR final protocol=$protocol model=$asrModel latencyMs=${readyMs - sessionOpenMs} chars=${resolvedText.length}",
+                    )
+                }
+                if (session.terminated.compareAndSet(false, true)) {
+                    cloudSessions.remove(key, session)
+                    bufferedPcmBySession.remove(key)
+                    listener.onFinal(voiceTxnId, captureId, resolvedText, readyMs)
+                }
+            } else {
+                if (session.terminated.compareAndSet(false, true)) {
+                    cloudSessions.remove(key, session)
+                    listener.onIncompleteOrFailed(
+                        voiceTxnId,
+                        captureId,
+                        null,
+                        if (err != null) "${errorPrefix}_${err.first}: ${err.second}" else "EMPTY_AUDIO",
+                    )
+                }
+            }
+        } catch (e: IOException) {
+            if (session.terminated.compareAndSet(false, true)) {
+                cloudSessions.remove(key, session)
+                listener.onIncompleteOrFailed(
+                    voiceTxnId,
+                    captureId,
+                    latestText.get().takeIf { it.isNotBlank() },
+                    "CLOUD_PIPE_IO_ERROR: ${e.message ?: e::class.java.simpleName}",
+                )
+            }
+        } catch (e: Throwable) {
+            if (session.terminated.compareAndSet(false, true)) {
+                cloudSessions.remove(key, session)
+                listener.onIncompleteOrFailed(
+                    voiceTxnId,
+                    captureId,
+                    latestText.get().takeIf { it.isNotBlank() },
+                    "$errorPrefix: ${e.message ?: e::class.java.simpleName}",
+                )
+            }
+        } finally {
+            streamingSession?.cancel()
+            session.saucSession = null
+            try {
+                stream?.close()
+            } catch (_: Throwable) {
+            }
+            session.inputStream = null
+            session.readPipeFd = null
+            pipeCloser(readPipeFd)
+        }
     }
 
     private fun executeCloudUpload(
@@ -1117,6 +1516,14 @@ class AndroidAsrSessionTransport(
         }
 
         val kind = resolveCloudAsrKind(provider, asrModel)
+        if (kind == CloudAsrProviderKind.DOUBAO_REALTIME_WS ||
+            kind == CloudAsrProviderKind.DOUBAO_SAUC_WS ||
+            kind == CloudAsrProviderKind.XFYUN_RTASR_WS
+        ) {
+            return Result.failure(
+                IllegalStateException("$kind uses WebSocket streaming, not HTTP upload"),
+            )
+        }
         val extractedPcm = extractPcm16FromWavOrNull(wavBytes)
         val effectivePcm = if (extractedPcm != null) {
             if (!alreadyNormalized && normalizeQuietPcm) {
@@ -1238,6 +1645,7 @@ class AndroidAsrSessionTransport(
         const val WAV_HEADER_SIZE_BYTES = 44
         const val DEEPSEEK_MAX_AUDIO_BYTES = 8 * 1024 * 1024
         const val MAX_FALLBACK_PCM_BYTES = 16 * 1024 * 1024
+        const val MAX_BUFFERED_PCM_SESSIONS = 2
         internal const val MIN_SILENCE_GATE_PCM_BYTES = SAMPLE_RATE_HZ * 2 * 3 / 10 // 0.3s
         internal const val SILENCE_GATE_RMS_THRESHOLD = 0.002f
         internal const val MIN_AUDIBLE_RMS_THRESHOLD = 0.0003f
@@ -1253,6 +1661,9 @@ class AndroidAsrSessionTransport(
             -> true
             CloudAsrProviderKind.DEEPSEEK_ASR,
             CloudAsrProviderKind.DOUBAO_FLASH,
+            CloudAsrProviderKind.DOUBAO_REALTIME_WS,
+            CloudAsrProviderKind.DOUBAO_SAUC_WS,
+            CloudAsrProviderKind.XFYUN_RTASR_WS,
             CloudAsrProviderKind.DASHSCOPE_QWEN3,
             -> false
         }
@@ -1331,6 +1742,9 @@ class AndroidAsrSessionTransport(
             SILICONFLOW,
             DASHSCOPE_QWEN3,
             DOUBAO_FLASH,
+            DOUBAO_REALTIME_WS,
+            DOUBAO_SAUC_WS,
+            XFYUN_RTASR_WS,
             MINIMAX,
             DEEPSEEK_ASR,
             OPENAI_COMPAT,
@@ -1343,6 +1757,15 @@ class AndroidAsrSessionTransport(
             val normalized = ByokGateway.normalizeBaseUrl(provider.baseUrl)
             val host = runCatching { java.net.URI(normalized).host.orEmpty() }.getOrDefault("")
             return when {
+                AsrCapabilityResolver.isXfyunRtasrModel(asrModel, provider.baseUrl, provider.id) ->
+                    CloudAsrProviderKind.XFYUN_RTASR_WS
+
+                AsrCapabilityResolver.isDoubaoRealtimeModel(asrModel, provider.baseUrl) ->
+                    CloudAsrProviderKind.DOUBAO_REALTIME_WS
+
+                AsrCapabilityResolver.isDoubaoSaucModel(asrModel, provider.baseUrl) ->
+                    CloudAsrProviderKind.DOUBAO_SAUC_WS
+
                 provider.id.equals("doubao_asr", ignoreCase = true) ||
                     host.contains("openspeech.bytedance.com", ignoreCase = true) ||
                     asrModel.contains("bigasr", ignoreCase = true) -> CloudAsrProviderKind.DOUBAO_FLASH
@@ -1415,6 +1838,12 @@ class AndroidAsrSessionTransport(
                         .addHeader("Authorization", "Bearer $apiKey")
                         .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
                         .build()
+                }
+
+                CloudAsrProviderKind.DOUBAO_REALTIME_WS,
+                CloudAsrProviderKind.DOUBAO_SAUC_WS,
+                CloudAsrProviderKind.XFYUN_RTASR_WS -> {
+                    throw IllegalStateException("$kind uses WebSocket streaming, not HTTP upload")
                 }
 
                 CloudAsrProviderKind.DOUBAO_FLASH -> {

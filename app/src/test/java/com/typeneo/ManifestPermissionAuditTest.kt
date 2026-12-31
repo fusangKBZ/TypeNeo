@@ -41,6 +41,7 @@ class ManifestPermissionAuditTest {
                 "android.permission.POST_NOTIFICATIONS",
                 "android.permission.RECEIVE_SMS",
                 "android.permission.READ_SMS",
+                "android.permission.REQUEST_INSTALL_PACKAGES",
             ),
             permissions,
         )

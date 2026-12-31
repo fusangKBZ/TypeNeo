@@ -95,7 +95,7 @@ class MeetingOverlayPanel(
     private var lastSegments: List<MeetingSegment>? = null
     private var lastSpeakerNames: Map<String, String>? = null
     private var lastSpeakerGenders: Map<String, SpeakerGender>? = null
-    private var lastNeuralReady: Boolean? = null
+    private var lastSpeakerBadgeMode: MeetingSpeakerBadgeMode? = null
     private var lastWhisperOn: Boolean? = null
     private var lastPartialText: String? = null
     private var lastEngines: List<MeetingEngineOption>? = null
@@ -254,13 +254,18 @@ class MeetingOverlayPanel(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { marginEnd = dp(6, d) }
             setOnClickListener {
-                if (!controller.state.value.neuralSpeakerIdReady) {
-                    Toast.makeText(
-                        appCtx,
-                        "前往「设置 → 离线模型包」下载声纹包可显著提升多人分辨准确度",
-                        Toast.LENGTH_LONG,
-                    ).show()
+                val cur = controller.state.value
+                val msg = when (cur.resolveSpeakerBadgeMode()) {
+                    MeetingSpeakerBadgeMode.CLOUD_DIARIZATION ->
+                        cur.activeCapabilityNote.ifBlank { "已由云端整场声纹接管，本地 CAM++ 已自动旁路" }
+                    MeetingSpeakerBadgeMode.LOCAL_CAMPPLUS ->
+                        "当前使用本地 3D-Speaker CAM++ 声纹模型进行跨段说话人聚类"
+                    MeetingSpeakerBadgeMode.LOCAL_LIGHTWEIGHT ->
+                        "前往「设置 → 离线模型包」下载声纹包可显著提升多人分辨准确度"
+                    MeetingSpeakerBadgeMode.UNSUPPORTED ->
+                        "系统语音暂不支持多人声纹分离，可切换至豆包实时 2.5 或离线模式"
                 }
+                Toast.makeText(appCtx, msg, Toast.LENGTH_LONG).show()
             }
         }.also { subRow.addView(it) }
 
@@ -447,7 +452,12 @@ class MeetingOverlayPanel(
         }
         val wmResId = KeyboardSkinCatalog.resolveDrawableResId(p.watermarkResName)
         if (wmResId != 0) {
-            val wmBmp = runCatching { BitmapFactory.decodeResource(appCtx.resources, wmResId) }.getOrNull()
+            val wmBmp = com.typeneo.ime.skin.SkinBitmapCache.decodeDrawable(
+                appCtx.resources,
+                wmResId,
+                reqWidthPx = dp(116, d),
+                reqHeightPx = dp(146, d),
+            )
             if (wmBmp != null) {
                 bodyFrame.addView(ImageView(appCtx).apply {
                     setImageBitmap(wmBmp)
@@ -685,7 +695,7 @@ class MeetingOverlayPanel(
         lastSegments = null
         lastSpeakerNames = null
         lastSpeakerGenders = null
-        lastNeuralReady = null
+        lastSpeakerBadgeMode = null
         lastWhisperOn = null
         lastPartialText = null
         lastEngines = null
@@ -743,25 +753,47 @@ class MeetingOverlayPanel(
             }
         }
 
-        if (st.neuralSpeakerIdReady != lastNeuralReady) {
-            lastNeuralReady = st.neuralSpeakerIdReady
+        val badgeMode = st.resolveSpeakerBadgeMode()
+        if (badgeMode != lastSpeakerBadgeMode) {
+            lastSpeakerBadgeMode = badgeMode
             val p = activePalette
             speakerIdBadge?.apply {
-                if (st.neuralSpeakerIdReady) {
-                    text = "CAM++ 声纹"
-                    setTextColor(if (p.isDark) 0xFF86EFAC.toInt() else 0xFF15803D.toInt())
-                    background = GradientDrawable().apply {
-                        setColor(if (p.isDark) 0xFF153827.toInt() else 0xFFDCFCE7.toInt())
-                        cornerRadius = 999f * d
-                        setStroke(dp(1, d).coerceAtLeast(1), if (p.isDark) 0xFF22C55E.toInt() else 0xFF86EFAC.toInt())
+                when (badgeMode) {
+                    MeetingSpeakerBadgeMode.CLOUD_DIARIZATION -> {
+                        text = "云端声纹"
+                        setTextColor(if (p.isDark) 0xFF7DD3FC.toInt() else 0xFF0369A1.toInt())
+                        background = GradientDrawable().apply {
+                            setColor(if (p.isDark) 0xFF0C2D48.toInt() else 0xFFE0F2FE.toInt())
+                            cornerRadius = 999f * d
+                            setStroke(dp(1, d).coerceAtLeast(1), if (p.isDark) 0xFF38BDF8.toInt() else 0xFF7DD3FC.toInt())
+                        }
                     }
-                } else {
-                    text = "轻量声纹"
-                    setTextColor(p.pillText)
-                    background = GradientDrawable().apply {
-                        setColor(p.pillBg)
-                        cornerRadius = 999f * d
-                        setStroke(dp(1, d).coerceAtLeast(1), p.pillBorder)
+                    MeetingSpeakerBadgeMode.LOCAL_CAMPPLUS -> {
+                        text = "CAM++ 声纹"
+                        setTextColor(if (p.isDark) 0xFF86EFAC.toInt() else 0xFF15803D.toInt())
+                        background = GradientDrawable().apply {
+                            setColor(if (p.isDark) 0xFF153827.toInt() else 0xFFDCFCE7.toInt())
+                            cornerRadius = 999f * d
+                            setStroke(dp(1, d).coerceAtLeast(1), if (p.isDark) 0xFF22C55E.toInt() else 0xFF86EFAC.toInt())
+                        }
+                    }
+                    MeetingSpeakerBadgeMode.LOCAL_LIGHTWEIGHT -> {
+                        text = "轻量声纹"
+                        setTextColor(p.pillText)
+                        background = GradientDrawable().apply {
+                            setColor(p.pillBg)
+                            cornerRadius = 999f * d
+                            setStroke(dp(1, d).coerceAtLeast(1), p.pillBorder)
+                        }
+                    }
+                    MeetingSpeakerBadgeMode.UNSUPPORTED -> {
+                        text = "无声纹"
+                        setTextColor(p.subColor)
+                        background = GradientDrawable().apply {
+                            setColor(p.pillBg)
+                            cornerRadius = 999f * d
+                            setStroke(dp(1, d).coerceAtLeast(1), p.pillBorder)
+                        }
                     }
                 }
             }
@@ -1099,7 +1131,12 @@ class MeetingOverlayPanel(
     }
 
     private fun makeCircularAvatar(resId: Int, sizePx: Int, rimColor: Int, d: Float): Bitmap? {
-        val raw = runCatching { BitmapFactory.decodeResource(appCtx.resources, resId) }.getOrNull() ?: return null
+        val raw = com.typeneo.ime.skin.SkinBitmapCache.decodeDrawable(
+            appCtx.resources,
+            resId,
+            reqWidthPx = sizePx,
+            reqHeightPx = sizePx,
+        ) ?: return null
         val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
         val cx = sizePx * 0.5f

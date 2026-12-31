@@ -1,6 +1,9 @@
 package com.typeneo.settings
 
+import com.typeneo.ai.AsrCapabilityProfile
+import com.typeneo.ai.AsrCapabilityResolver
 import com.typeneo.ai.ByokGateway
+import com.typeneo.ai.XfyunRtasrWebSocketClient
 import com.typeneo.ai.gateway.AiGatewayCatalog
 import com.typeneo.ai.gateway.AiGatewayRoutingStore
 import com.typeneo.ai.gateway.ModelCapability
@@ -125,6 +128,7 @@ data class OfflinePackItem(
     val roleSummary: String = "",
     val pros: String = "",
     val cons: String = "",
+    val bypassedByActiveCloud: Boolean = false,
 )
 
 data class OverviewUiState(
@@ -143,6 +147,7 @@ data class OverviewUiState(
     val offlineRouteConflictNotice: String? = null,
     val autoFallbackOn: Boolean = false,
     val activeVoiceSolution: VoiceSolutionPreset = VoiceSolutionPreset.SYSTEM_BUILTIN,
+    val activeAsrCapability: AsrCapabilityProfile = AsrCapabilityResolver.resolveForBinding(RouteBinding.Unconfigured),
 ) {
     companion object {
         fun defaultOfflinePacks(): List<OfflinePackItem> = listOf(
@@ -201,6 +206,7 @@ class OverviewSettingsController(
     private val packSpecResolver: ((packId: String) -> ModelPackSpec?)? = null,
     private val onSpeakerPackRemoved: () -> Unit = {},
     private val onStreamingAsrPackRemoved: () -> Unit = {},
+    private val aiGatewayRoutingStore: AiGatewayRoutingStore? = null,
 ) {
     private class DownloadSession(
         val specPackId: String,
@@ -299,12 +305,30 @@ class OverviewSettingsController(
         }
 
         val mem = memoryReader().copy(workerRunning = prefs.workerEnabled)
+        val boundProvider = (asrSelected as? RouteBinding.Provider)?.let { route ->
+            byokGateway.listProviders().firstOrNull { it.id == route.providerId }
+        }
+        val asrModelOverride = aiGatewayRoutingStore?.getPrimaryModelOverride(AiScene.ONLINE_ASR)
+        val activeCapability = AsrCapabilityResolver.resolveForBinding(
+            binding = asrSelected,
+            provider = boundProvider,
+            modelIdOverride = asrModelOverride,
+        )
+        val packsWithBypass = packs.map { pack ->
+            pack.copy(
+                bypassedByActiveCloud = isPackBypassedByCapability(
+                    packId = pack.id,
+                    cap = activeCapability,
+                    asrBinding = asrSelected,
+                ),
+            )
+        }
         return OverviewUiState(
             referenceConfig = ReferenceConfigCard(),
             memorySummary = mem,
             zeroSilentDownloadPolicy = true,
             prefs = prefs,
-            offlinePacks = packs,
+            offlinePacks = packsWithBypass,
             thinkRouteLabel = thinkRoute.actualLabel,
             asrActualLabel = asrRoute.actualLabel,
             totalDictWords = dictRepository.totalActiveWords(),
@@ -319,7 +343,9 @@ class OverviewSettingsController(
                 streamingReady = packs.firstOrNull { it.id == "streaming_asr" }?.downloaded == true,
                 senseVoiceReady = packs.firstOrNull { it.id == "asr" }?.downloaded == true,
                 workerEnabled = prefs.workerEnabled,
+                activeCapability = activeCapability,
             ),
+            activeAsrCapability = activeCapability,
         )
     }
 
@@ -390,8 +416,20 @@ class OverviewSettingsController(
         fun missingPackIdsFor(
             preset: VoiceSolutionPreset,
             packs: List<OfflinePackItem>,
-        ): List<String> = preset.requiredPackIds.filter { reqId ->
-            packs.firstOrNull { it.id == reqId }?.downloaded != true
+            activeCapability: AsrCapabilityProfile? = null,
+        ): List<String> {
+            val required = if (activeCapability != null &&
+                activeCapability.protocol != com.typeneo.ai.AsrTransportProtocol.OFFLINE_SENSEVOICE &&
+                activeCapability.protocol != com.typeneo.ai.AsrTransportProtocol.SYSTEM_NATIVE &&
+                (preset == VoiceSolutionPreset.HYBRID_FLAGSHIP || preset == VoiceSolutionPreset.CLOUD_LIGHTWEIGHT)
+            ) {
+                AsrCapabilityResolver.requiredLocalPackIds(activeCapability, forOfflineOnly = false)
+            } else {
+                preset.requiredPackIds
+            }
+            return required.filter { reqId ->
+                packs.firstOrNull { it.id == reqId }?.downloaded != true
+            }
         }
 
         fun approxPackSizeMb(packId: String): Int = when (packId) {
@@ -402,15 +440,31 @@ class OverviewSettingsController(
             else -> 0
         }
 
+        fun isPackBypassedByCapability(
+            packId: String,
+            cap: AsrCapabilityProfile,
+            asrBinding: RouteBinding,
+        ): Boolean {
+            if (asrBinding !is RouteBinding.Provider) return false
+            return when (packId) {
+                "streaming_asr" -> !cap.needsLocalStreamingPreview
+                "speaker" -> !cap.needsLocalSpeakerDiarization
+                else -> false
+            }
+        }
+
         fun detectActiveVoiceSolution(
             asrBinding: RouteBinding,
             streamingReady: Boolean,
             senseVoiceReady: Boolean,
             workerEnabled: Boolean,
+            activeCapability: AsrCapabilityProfile? = null,
         ): VoiceSolutionPreset = when (asrBinding) {
             is RouteBinding.OfflineOnly -> VoiceSolutionPreset.LOCAL_ALL_IN_ONE
             is RouteBinding.SystemNativeAsr -> VoiceSolutionPreset.SYSTEM_BUILTIN
-            is RouteBinding.Provider -> if (streamingReady && workerEnabled) {
+            is RouteBinding.Provider -> if (activeCapability?.supportsNativeStreaming == true ||
+                (streamingReady && workerEnabled)
+            ) {
                 VoiceSolutionPreset.HYBRID_FLAGSHIP
             } else {
                 VoiceSolutionPreset.CLOUD_LIGHTWEIGHT
@@ -1068,6 +1122,14 @@ data class ProviderEditorUiState(
     val hasCredentialOrDraft: Boolean
         get() = apiKeyDraft.isNotBlank() || (!existingCredRef.isNullOrBlank() && !clearStoredKeyRequested)
 
+    val isPureAsrProvider: Boolean
+        get() = providerId == "doubao_asr" ||
+            providerId == "xfyun_asr" || (
+                isBuiltinPreset &&
+                    AiGatewayCatalog.chatPresetIdsFor(providerId).isEmpty() &&
+                    AiGatewayCatalog.asrPresetIdsFor(providerId).isNotEmpty()
+                )
+
     /**
      * Security invariant: modifying `baseUrl` on an existing credentialed provider ALWAYS
      * requires explicit user re-authorization before both probe AND save.
@@ -1205,6 +1267,15 @@ class ProviderEditorController(
         )
     }
 
+    private fun validateCredentialDraft(cur: ProviderEditorUiState): String? {
+        if (cur.providerId == "xfyun_asr" && !cur.clearStoredKeyRequested && cur.apiKeyDraft.isNotBlank()) {
+            if (XfyunRtasrWebSocketClient.parseCredentials(cur.apiKeyDraft) == null) {
+                return "讯飞实时转写需完整填写 APPID、APIKey (accessKeyId)、APISecret (accessKeySecret) 三项（或全部留空以保留已保存凭据）"
+            }
+        }
+        return null
+    }
+
     suspend fun requestProbe(): ProbeActionOutcome {
         val cur = _state.value
         val normUrl = ProviderEditorUiState.normalizeBaseUrl(cur.baseUrl)
@@ -1219,6 +1290,20 @@ class ProviderEditorController(
                     errorKind = ProbeErrorKind.UNKNOWN,
                     detail = msg,
                 ),
+            )
+            return ProbeActionOutcome.ValidationError(msg)
+        }
+        validateCredentialDraft(cur)?.let { msg ->
+            _state.value = cur.copy(
+                probeReport = ProbeReportCardState(
+                    chatOk = false,
+                    streamTtftMs = null,
+                    tokPerSec = null,
+                    asrCapable = cur.asrModelId.isNotBlank(),
+                    errorKind = ProbeErrorKind.AUTH_FAILED,
+                    detail = msg,
+                ),
+                statusMessage = msg,
             )
             return ProbeActionOutcome.ValidationError(msg)
         }
@@ -1250,8 +1335,12 @@ class ProviderEditorController(
             _state.value = cur.copy(statusMessage = msg)
             return SaveActionOutcome.ValidationError(msg)
         }
-        if (cur.chatModelId.isBlank()) {
-            val msg = "请填写对话模型 ID"
+        if (cur.chatModelId.isBlank() && cur.asrModelId.isBlank()) {
+            val msg = if (cur.isPureAsrProvider) "请填写 ASR 语音识别模型 ID" else "请填写对话模型 ID 或 ASR 模型 ID"
+            _state.value = cur.copy(statusMessage = msg)
+            return SaveActionOutcome.ValidationError(msg)
+        }
+        validateCredentialDraft(cur)?.let { msg ->
             _state.value = cur.copy(statusMessage = msg)
             return SaveActionOutcome.ValidationError(msg)
         }
@@ -1286,7 +1375,7 @@ class ProviderEditorController(
             baseUrl = normNewUrl,
             authorizedBaseUrl = null,
             credRef = cur.existingCredRef,
-            chatModelId = cur.chatModelId.trim(),
+            chatModelId = if (cur.isPureAsrProvider) "" else cur.chatModelId.trim(),
             asrModelId = cur.asrModelId.trim().ifEmpty { null },
             presetModels = cur.presetModels,
         )
@@ -1350,7 +1439,7 @@ class ProviderEditorController(
             baseUrl = normUrl,
             authorizedBaseUrl = effectiveAuthUrl,
             credRef = cur.existingCredRef,
-            chatModelId = cur.chatModelId.trim().ifEmpty { "default" },
+            chatModelId = if (cur.isPureAsrProvider) "" else cur.chatModelId.trim().ifEmpty { "default" },
             asrModelId = cur.asrModelId.trim().ifEmpty { null },
             presetModels = cur.presetModels,
         )
@@ -1412,7 +1501,7 @@ class ProviderEditorController(
             baseUrl = normUrl,
             authorizedBaseUrl = effectiveAuthUrl,
             credRef = cur.existingCredRef,
-            chatModelId = cur.chatModelId.trim().ifEmpty { "default" },
+            chatModelId = if (cur.isPureAsrProvider) "" else cur.chatModelId.trim().ifEmpty { "default" },
             asrModelId = cur.asrModelId.trim().ifEmpty { null },
             presetModels = cur.presetModels,
         )
@@ -1453,7 +1542,7 @@ class ProviderEditorController(
             baseUrl = normUrl,
             authorizedBaseUrl = authorizedUrl,
             credRef = cur.existingCredRef,
-            chatModelId = cur.chatModelId.trim(),
+            chatModelId = if (cur.isPureAsrProvider) "" else cur.chatModelId.trim(),
             asrModelId = cur.asrModelId.trim().ifEmpty { null },
             presetModels = cur.presetModels,
         )

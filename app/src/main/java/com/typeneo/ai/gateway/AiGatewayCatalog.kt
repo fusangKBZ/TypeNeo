@@ -327,7 +327,7 @@ object AiGatewayCatalog {
         ),
         "doubao_asr" to ProviderCatalogMeta(
             providerId = "doubao_asr",
-            displayName = "火山豆包极速 ASR",
+            displayName = "火山豆包语音 ASR",
             defaultBaseUrl = "https://openspeech.bytedance.com/api/v3/auc/bigmodel",
             modelsPath = null,
             asrPath = "/recognize/flash",
@@ -335,9 +335,64 @@ object AiGatewayCatalog {
             priorityOrder = 7,
             presetModels = listOf(
                 ModelOption(
-                    id = "volc.bigasr.auc_turbo",
-                    displayName = "volc.bigasr.auc_turbo（极速 ASR · 支持说话人分离）",
+                    id = "seed-asr-realtime-2.5-261225",
+                    displayName = "豆包实时语音 2.5（默认推荐 · JSON 流式 + 声纹 + 主讲降噪）",
                     providerId = "doubao_asr",
+                    capability = ModelCapability.ASR,
+                    tag = "默认推荐",
+                ),
+                ModelOption(
+                    id = "seed-asr-realtime-2.0",
+                    displayName = "豆包实时语音 2.0（标准 JSON 流式 + 声纹）",
+                    providerId = "doubao_asr",
+                    capability = ModelCapability.ASR,
+                ),
+                ModelOption(
+                    id = "volc.seedasr.sauc.duration",
+                    displayName = "豆包流式 SAUC 2.0（按时长 · 二进制流式 + 声纹）",
+                    providerId = "doubao_asr",
+                    capability = ModelCapability.ASR,
+                ),
+                ModelOption(
+                    id = "volc.seedasr.sauc.concurrent",
+                    displayName = "豆包流式 SAUC 2.0（按并发 · 二进制流式 + 声纹）",
+                    providerId = "doubao_asr",
+                    capability = ModelCapability.ASR,
+                ),
+                ModelOption(
+                    id = "volc.bigasr.sauc.duration",
+                    displayName = "豆包流式 SAUC 1.0（按时长 · 兼容旧版）",
+                    providerId = "doubao_asr",
+                    capability = ModelCapability.ASR,
+                ),
+                ModelOption(
+                    id = "volc.bigasr.auc_turbo",
+                    displayName = "豆包极速版 Flash（HTTP 整段提交）",
+                    providerId = "doubao_asr",
+                    capability = ModelCapability.ASR,
+                ),
+            ),
+        ),
+        "xfyun_asr" to ProviderCatalogMeta(
+            providerId = "xfyun_asr",
+            displayName = "讯飞实时转写大模型",
+            defaultBaseUrl = "https://office-api-ast-dx.iflyaisol.com/ast/communicate/v1",
+            modelsPath = null,
+            asrPath = null,
+            asrSendsModelField = false,
+            priorityOrder = 8,
+            presetModels = listOf(
+                ModelOption(
+                    id = "rtasr-llm-autodialect",
+                    displayName = "rtasr-llm-autodialect（默认推荐 · 中英 + 202 种方言免切 + 角色分离）",
+                    providerId = "xfyun_asr",
+                    capability = ModelCapability.ASR,
+                    tag = "默认推荐",
+                ),
+                ModelOption(
+                    id = "rtasr-llm-autominor",
+                    displayName = "rtasr-llm-autominor（多语种免切 + 角色分离）",
+                    providerId = "xfyun_asr",
                     capability = ModelCapability.ASR,
                 ),
             ),
@@ -349,7 +404,7 @@ object AiGatewayCatalog {
             modelsPath = "/models",
             asrPath = "/audio/transcriptions",
             asrSendsModelField = true,
-            priorityOrder = 8,
+            priorityOrder = 9,
             presetModels = listOf(
                 ModelOption(
                     id = "glm-asr",

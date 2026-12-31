@@ -1,8 +1,17 @@
 import java.io.ByteArrayOutputStream
+import java.io.FileInputStream
+import java.util.Properties
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.isFile) {
+        FileInputStream(keystorePropertiesFile).use { load(it) }
+    }
 }
 
 android {
@@ -15,12 +24,35 @@ android {
         applicationId = "com.typeneo.ime"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-wave0"
+        versionCode = 10000
+        versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        val storeFilePath = keystoreProperties.getProperty("storeFile")?.trim().orEmpty()
+        val storePwd = keystoreProperties.getProperty("storePassword").orEmpty()
+        val alias = keystoreProperties.getProperty("keyAlias")?.trim().orEmpty()
+        val keyPwd = keystoreProperties.getProperty("keyPassword").orEmpty()
+        if (keystorePropertiesFile.isFile &&
+            storeFilePath.isNotEmpty() &&
+            storePwd.isNotEmpty() &&
+            alias.isNotEmpty() &&
+            keyPwd.isNotEmpty()
+        ) {
+            val resolvedStoreFile = rootProject.file(storeFilePath)
+            if (resolvedStoreFile.isFile) {
+                create("release") {
+                    storeFile = resolvedStoreFile
+                    storePassword = storePwd
+                    keyAlias = alias
+                    keyPassword = keyPwd
+                }
+            }
         }
     }
 
@@ -36,6 +68,7 @@ android {
             )
         }
         release {
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -47,6 +80,7 @@ android {
 
     buildFeatures {
         aidl = true
+        buildConfig = true
     }
 
     packaging {
@@ -69,14 +103,27 @@ android {
     }
 }
 
-val debugRerankAssetsOutDir = layout.buildDirectory.dir("generated/debugRerankAssets")
-val syncDebugRerankAssets by tasks.registering(Sync::class) {
-    into(debugRerankAssetsOutDir)
+val rerankAssetsOutDir = layout.buildDirectory.dir("generated/rerankAssets")
+val syncRerankAssets by tasks.registering(Sync::class) {
+    into(rerankAssetsOutDir)
+    val v6FullFp16 = rootProject.file("assets-prebuilt/rerank_v6_ctx24/rerank_fp16.onnx")
+    val v6FullManifest = rootProject.file("assets-prebuilt/rerank_v6_ctx24/rerank_manifest.json")
     val v5FullFp16 = rootProject.file("assets-prebuilt/rerank_v5_ctx24/rerank_fp16.onnx")
     val v5FullManifest = rootProject.file("assets-prebuilt/rerank_v5_ctx24/rerank_manifest.json")
     val v2Fp16 = rootProject.file("assets-prebuilt/rerank_v2_500k/rerank_fp16.onnx")
     val v2FusionManifest = rootProject.file("assets-prebuilt/rerank_v2_fusion/rerank_manifest.json")
-    if (v5FullFp16.isFile && v5FullManifest.isFile) {
+    if (v6FullFp16.isFile && v6FullManifest.isFile) {
+        from(rootProject.file("assets-prebuilt/rerank_v6_ctx24")) {
+            include(
+                "rerank_fp16.onnx",
+                "char_vocab.json",
+                "rerank_manifest.json",
+                "fusion_head_unified_pmi_mlp.onnx",
+                "fusion_head_unified_pmi_linear.json",
+            )
+            into("models/rerank_v6_ctx24")
+        }
+    } else if (v5FullFp16.isFile && v5FullManifest.isFile) {
         from(rootProject.file("assets-prebuilt/rerank_v5_ctx24")) {
             include(
                 "rerank_fp16.onnx",
@@ -104,7 +151,7 @@ val syncDebugRerankAssets by tasks.registering(Sync::class) {
     doLast {
         // Normalize CRLF -> LF on staged JSON copies only (never touching assets-prebuilt/)
         // so Rust SHA-256 verification matches the LF-hashed manifest entries.
-        val outDir = debugRerankAssetsOutDir.get().asFile
+        val outDir = rerankAssetsOutDir.get().asFile
         outDir.walkTopDown()
             .filter { it.isFile && it.extension.equals("json", ignoreCase = true) }
             .forEach { file ->
@@ -134,10 +181,21 @@ val syncDebugRerankAssets by tasks.registering(Sync::class) {
     }
 }
 
-android.sourceSets.getByName("debug").assets.srcDir(debugRerankAssetsOutDir)
+android.sourceSets.getByName("main").assets.srcDir(rerankAssetsOutDir)
 
-tasks.matching { it.name == "mergeDebugAssets" || it.name == "generateDebugAssets" }.configureEach {
-    dependsOn(syncDebugRerankAssets)
+tasks.matching {
+    it.name == "mergeDebugAssets" ||
+        it.name == "generateDebugAssets" ||
+        it.name == "mergeReleaseAssets" ||
+        it.name == "generateReleaseAssets" ||
+        it.name == "generateReleaseLintVitalReportModel" ||
+        it.name == "lintVitalAnalyzeRelease" ||
+        it.name == "generateReleaseLintReportModel" ||
+        it.name == "lintAnalyzeRelease" ||
+        it.name == "generateDebugLintReportModel" ||
+        it.name == "lintAnalyzeDebug"
+}.configureEach {
+    dependsOn(syncRerankAssets)
 }
 
 dependencies {

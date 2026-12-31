@@ -1408,6 +1408,10 @@ class KeyboardCanvasView @JvmOverloads constructor(
         }
     }
 
+    private val iconPath = Path()
+    private val iconRectF = RectF()
+    private val iconArcRectF = RectF()
+
     private fun drawReturnIcon(canvas: Canvas, cx: Float, cy: Float, size: Float, color: Int) {
         val s = size / 24f
         val prevWidth = iconStrokePaint.strokeWidth
@@ -1420,16 +1424,15 @@ class KeyboardCanvasView @JvmOverloads constructor(
         canvas.save()
         canvas.translate(cx - size * 0.5f, cy - size * 0.5f)
         canvas.scale(s, s)
-        val path = Path().apply {
-            moveTo(20f, 6f)
-            lineTo(20f, 13f)
-            quadTo(20f, 15f, 18f, 15f)
-            lineTo(5f, 15f)
-            moveTo(10f, 10f)
-            lineTo(4.5f, 15f)
-            lineTo(10f, 20f)
-        }
-        canvas.drawPath(path, iconStrokePaint)
+        iconPath.reset()
+        iconPath.moveTo(20f, 6f)
+        iconPath.lineTo(20f, 13f)
+        iconPath.quadTo(20f, 15f, 18f, 15f)
+        iconPath.lineTo(5f, 15f)
+        iconPath.moveTo(10f, 10f)
+        iconPath.lineTo(4.5f, 15f)
+        iconPath.lineTo(10f, 20f)
+        canvas.drawPath(iconPath, iconStrokePaint)
         canvas.restore()
         iconStrokePaint.strokeWidth = prevWidth
         iconStrokePaint.strokeCap = prevCap
@@ -1443,18 +1446,17 @@ class KeyboardCanvasView @JvmOverloads constructor(
         canvas.save()
         canvas.translate(cx - size * 0.5f, cy - size * 0.5f)
         canvas.scale(s, s)
-        val outline = Path().apply {
-            moveTo(21f, 5f)
-            lineTo(9f, 5f)
-            lineTo(2f, 12f)
-            lineTo(9f, 19f)
-            lineTo(21f, 19f)
-            cubicTo(21.55f, 19f, 22f, 18.55f, 22f, 18f)
-            lineTo(22f, 6f)
-            cubicTo(22f, 5.45f, 21.55f, 5f, 21f, 5f)
-            close()
-        }
-        canvas.drawPath(outline, iconStrokePaint)
+        iconPath.reset()
+        iconPath.moveTo(21f, 5f)
+        iconPath.lineTo(9f, 5f)
+        iconPath.lineTo(2f, 12f)
+        iconPath.lineTo(9f, 19f)
+        iconPath.lineTo(21f, 19f)
+        iconPath.cubicTo(21.55f, 19f, 22f, 18.55f, 22f, 18f)
+        iconPath.lineTo(22f, 6f)
+        iconPath.cubicTo(22f, 5.45f, 21.55f, 5f, 21f, 5f)
+        iconPath.close()
+        canvas.drawPath(iconPath, iconStrokePaint)
         canvas.drawLine(17f, 9f, 11f, 15f, iconStrokePaint)
         canvas.drawLine(11f, 9f, 17f, 15f, iconStrokePaint)
         canvas.restore()
@@ -1465,23 +1467,22 @@ class KeyboardCanvasView @JvmOverloads constructor(
         canvas.save()
         canvas.translate(cx - size * 0.5f, cy - size * 0.5f)
         canvas.scale(s, s)
-        val arrow = Path().apply {
-            moveTo(12f, 4f)
-            lineTo(4f, 13f)
-            lineTo(8.5f, 13f)
-            lineTo(8.5f, 19f)
-            lineTo(15.5f, 19f)
-            lineTo(15.5f, 13f)
-            lineTo(20f, 13f)
-            close()
-        }
+        iconPath.reset()
+        iconPath.moveTo(12f, 4f)
+        iconPath.lineTo(4f, 13f)
+        iconPath.lineTo(8.5f, 13f)
+        iconPath.lineTo(8.5f, 19f)
+        iconPath.lineTo(15.5f, 19f)
+        iconPath.lineTo(15.5f, 13f)
+        iconPath.lineTo(20f, 13f)
+        iconPath.close()
         if (filled) {
             iconFillPaint.color = color
-            canvas.drawPath(arrow, iconFillPaint)
+            canvas.drawPath(iconPath, iconFillPaint)
         }
         iconStrokePaint.color = color
         iconStrokePaint.strokeWidth = 2f
-        canvas.drawPath(arrow, iconStrokePaint)
+        canvas.drawPath(iconPath, iconStrokePaint)
         canvas.restore()
     }
 
@@ -1492,11 +1493,12 @@ class KeyboardCanvasView @JvmOverloads constructor(
         canvas.save()
         canvas.translate(cx - size * 0.5f, cy - size * 0.5f)
         canvas.scale(s, s)
-        canvas.drawRoundRect(RectF(9f, 2f, 15f, 14f), 3f, 3f, iconStrokePaint)
-        val stand = Path().apply {
-            arcTo(RectF(5f, 3f, 19f, 17f), 0f, 180f, true)
-        }
-        canvas.drawPath(stand, iconStrokePaint)
+        iconRectF.set(9f, 2f, 15f, 14f)
+        canvas.drawRoundRect(iconRectF, 3f, 3f, iconStrokePaint)
+        iconPath.reset()
+        iconArcRectF.set(5f, 3f, 19f, 17f)
+        iconPath.arcTo(iconArcRectF, 0f, 180f, true)
+        canvas.drawPath(iconPath, iconStrokePaint)
         canvas.drawLine(12f, 17f, 12f, 22f, iconStrokePaint)
         canvas.restore()
     }

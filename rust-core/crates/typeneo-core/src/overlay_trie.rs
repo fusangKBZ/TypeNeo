@@ -8,14 +8,14 @@
 //! and guaranteeing that any entry inheriting `SOURCE_CONTACTS` stays `FLOW_LOCAL_DECODE` only.
 
 use crate::binary_format::{
-    BinaryFormatError, CommonHeader, TndatFile, TndatPostingIndex, TndatSyllable, TndatWordEntry,
-    TnenwEntry, TnenwFile, TnshdEntry, TnshdFile, FORMAT_VERSION_V1, MAGIC_TNDAT1,
-    TNDAT1_HEADER_SIZE,
+    BinaryFormatError, CommonHeader, MmapTndat, TndatFile, TndatPostingIndex, TndatSyllable,
+    TndatWordEntry, TndatWordEntryRef, TnenwEntry, TnenwFile, TnshdEntry, TnshdFile,
+    FORMAT_VERSION_V1, MAGIC_TNDAT1, TNDAT1_HEADER_SIZE,
 };
 use crate::engine::{FLOW_LOCAL_DECODE, SOURCE_APPS, SOURCE_CONTACTS, SOURCE_CORE, SOURCE_USER};
 use crate::xiaohe_table::{xiaohe_table_sha256, LayoutId, XiaoheTable};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 /// Merges two `(source_flags, allowed_flows)` pairs according to P0 contract:
 /// - `source_flags`: bitwise OR (union)
@@ -52,50 +52,261 @@ pub struct MergedLexEntry {
     pub allowed_flows: u32,
 }
 
-/// Byte/file-backed `TNDAT1` core dictionary with Double-Array Trie transitions.
+const TNDAT1_TEXT_HASH_SEED: u64 = 0x544E_4441_5431_5458_u64;
+const EMPTY_SLOT: u32 = u32::MAX;
+
+#[derive(Debug, Clone)]
+enum CoreDictStorage {
+    Owned(TndatFile),
+    Mapped(MmapTndat),
+}
+
+impl CoreDictStorage {
+    #[inline]
+    fn vocab_size(&self) -> u32 {
+        match self {
+            Self::Owned(f) => f.vocab_size,
+            Self::Mapped(m) => m.vocab_size,
+        }
+    }
+
+    #[inline]
+    fn unk_word_id(&self) -> u32 {
+        match self {
+            Self::Owned(f) => f.unk_word_id,
+            Self::Mapped(m) => m.unk_word_id,
+        }
+    }
+
+    #[inline]
+    fn is_empty_dat(&self) -> bool {
+        match self {
+            Self::Owned(f) => f.dat_base.is_empty(),
+            Self::Mapped(m) => m.is_empty_dat(),
+        }
+    }
+
+    #[inline]
+    fn dat_len(&self) -> usize {
+        match self {
+            Self::Owned(f) => f.dat_base.len(),
+            Self::Mapped(m) => m.dat_len(),
+        }
+    }
+
+    #[inline]
+    fn dat_base(&self, idx: usize) -> Option<i32> {
+        match self {
+            Self::Owned(f) => f.dat_base.get(idx).copied(),
+            Self::Mapped(m) => m.dat_base(idx),
+        }
+    }
+
+    #[inline]
+    fn dat_check(&self, idx: usize) -> Option<i32> {
+        match self {
+            Self::Owned(f) => f.dat_check.get(idx).copied(),
+            Self::Mapped(m) => m.dat_check(idx),
+        }
+    }
+
+    #[inline]
+    fn posting_index(&self, idx: usize) -> Option<TndatPostingIndex> {
+        match self {
+            Self::Owned(f) => f.posting_index.get(idx).cloned(),
+            Self::Mapped(m) => m.posting_index(idx),
+        }
+    }
+
+    #[inline]
+    fn posting_word_id(&self, idx: usize) -> Option<u32> {
+        match self {
+            Self::Owned(f) => f.posting_word_ids.get(idx).copied(),
+            Self::Mapped(m) => m.posting_word_id(idx),
+        }
+    }
+
+    #[inline]
+    fn word_entry_count(&self) -> usize {
+        match self {
+            Self::Owned(f) => f.word_entries.len(),
+            Self::Mapped(m) => m.word_entry_count(),
+        }
+    }
+
+    #[inline]
+    fn word_entry_ref(&self, idx: usize) -> Option<TndatWordEntryRef<'_>> {
+        match self {
+            Self::Owned(f) => f.word_entries.get(idx).map(TndatWordEntryRef::from),
+            Self::Mapped(m) => m.word_entry_ref(idx),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum WordIdMap {
+    /// Zero-byte identity mapping when `entry[i].word_id == i as u32` for every entry.
+    Identity(usize),
+    Sparse(HashMap<u32, usize>),
+}
+
+impl WordIdMap {
+    #[inline]
+    fn get(&self, word_id: u32) -> Option<usize> {
+        match self {
+            Self::Identity(len) => {
+                let idx = word_id as usize;
+                if idx < *len {
+                    Some(idx)
+                } else {
+                    None
+                }
+            }
+            Self::Sparse(map) => map.get(&word_id).copied(),
+        }
+    }
+}
+
+/// Compact 4-byte-slot open-addressing index pointing directly into `CoreDictStorage` entries.
+/// Stores zero duplicate `String`s on the heap.
+#[derive(Debug, Clone)]
+struct CompactTextIndex {
+    slots: Box<[u32]>,
+    mask: usize,
+}
+
+impl CompactTextIndex {
+    fn build(storage: &CoreDictStorage) -> Self {
+        let count = storage.word_entry_count();
+        let cap = ((count.saturating_mul(10) / 7).saturating_add(8)).next_power_of_two();
+        let mask = cap - 1;
+        let mut slots = vec![EMPTY_SLOT; cap].into_boxed_slice();
+        for idx in 0..count {
+            let Some(entry) = storage.word_entry_ref(idx) else {
+                continue;
+            };
+            if entry.syllable_count == 0 {
+                continue;
+            }
+            let hash = xxh3_64_with_seed(entry.text.as_bytes(), TNDAT1_TEXT_HASH_SEED) as usize;
+            let mut slot = hash & mask;
+            loop {
+                let cur = slots[slot];
+                if cur == EMPTY_SLOT {
+                    slots[slot] = idx as u32;
+                    break;
+                }
+                if let Some(existing) = storage.word_entry_ref(cur as usize) {
+                    if existing.text == entry.text {
+                        // Preserve first-win semantics identical to HashMap::entry().or_insert()
+                        break;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        Self { slots, mask }
+    }
+
+    #[inline]
+    fn get_word_id(&self, storage: &CoreDictStorage, text: &str) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let hash = xxh3_64_with_seed(text.as_bytes(), TNDAT1_TEXT_HASH_SEED) as usize;
+        let mut slot = hash & self.mask;
+        for _ in 0..self.slots.len() {
+            let entry_idx = self.slots[slot];
+            if entry_idx == EMPTY_SLOT {
+                return None;
+            }
+            if let Some(entry) = storage.word_entry_ref(entry_idx as usize) {
+                if entry.text == text {
+                    return Some(entry.word_id);
+                }
+            }
+            slot = (slot + 1) & self.mask;
+        }
+        None
+    }
+}
+
+/// Byte/file/mmap-backed `TNDAT1` core dictionary with Double-Array Trie transitions.
 #[derive(Debug, Clone)]
 pub struct CoreDict {
-    file: TndatFile,
-    /// Fast `word_id -> index into file.word_entries` lookup (when non-dense IDs appear).
-    word_id_to_idx: HashMap<u32, usize>,
-    /// Text -> best core `word_id` for context/LM mapping (e.g. `prev_word`).
-    text_to_word_id: HashMap<String, u32>,
+    storage: CoreDictStorage,
+    /// Zero-byte identity lookup for dense `0..N` IDs, or sparse `HashMap` fallback.
+    word_id_map: WordIdMap,
+    /// Compact 4B-slot zero-copy text -> `word_id` lookup.
+    text_index: CompactTextIndex,
     /// Root node index in `dat_base` / `dat_check` (0 by spec).
     root_node: usize,
     use_indirect: bool,
 }
 
 impl CoreDict {
+    pub fn advise_dontneed(&self) {
+        if let CoreDictStorage::Mapped(mapped) = &self.storage {
+            mapped.advise_dontneed();
+        }
+    }
+
     pub fn from_bytes(buf: &[u8]) -> Result<Self, BinaryFormatError> {
         let file = TndatFile::decode(buf)?;
         Ok(Self::from_file(file))
     }
 
     pub fn from_file(file: TndatFile) -> Self {
-        let mut word_id_to_idx = HashMap::with_capacity(file.word_entries.len());
-        let mut text_to_word_id = HashMap::with_capacity(file.word_entries.len());
-        for (idx, w) in file.word_entries.iter().enumerate() {
-            word_id_to_idx.insert(w.word_id, idx);
-            if w.syllable_count > 0 {
-                text_to_word_id.entry(w.text.clone()).or_insert(w.word_id);
+        let use_indirect = file.common.flags & 0x01 != 0;
+        let storage = CoreDictStorage::Owned(file);
+        Self::from_storage(storage, use_indirect)
+    }
+
+    pub fn from_mmap(mapped: MmapTndat) -> Self {
+        let use_indirect = mapped.use_indirect();
+        let storage = CoreDictStorage::Mapped(mapped);
+        Self::from_storage(storage, use_indirect)
+    }
+
+    fn from_storage(storage: CoreDictStorage, use_indirect: bool) -> Self {
+        let count = storage.word_entry_count();
+        let mut is_identity = true;
+        for idx in 0..count {
+            match storage.word_entry_ref(idx) {
+                Some(e) if e.word_id == idx as u32 => {}
+                _ => {
+                    is_identity = false;
+                    break;
+                }
             }
         }
-        let use_indirect = file.common.flags & 0x01 != 0;
+        let word_id_map = if is_identity {
+            WordIdMap::Identity(count)
+        } else {
+            let mut map = HashMap::with_capacity(count);
+            for idx in 0..count {
+                if let Some(e) = storage.word_entry_ref(idx) {
+                    map.insert(e.word_id, idx);
+                }
+            }
+            WordIdMap::Sparse(map)
+        };
+        let text_index = CompactTextIndex::build(&storage);
         Self {
-            file,
-            word_id_to_idx,
-            text_to_word_id,
+            storage,
+            word_id_map,
+            text_index,
             root_node: 0,
             use_indirect,
         }
     }
 
     pub fn vocab_size(&self) -> u32 {
-        self.file.vocab_size
+        self.storage.vocab_size()
     }
 
     pub fn unk_word_id(&self) -> u32 {
-        self.file.unk_word_id
+        self.storage.unk_word_id()
     }
 
     pub fn root(&self) -> usize {
@@ -103,30 +314,44 @@ impl CoreDict {
     }
 
     pub fn word_id_for_text(&self, text: &str) -> Option<u32> {
-        self.text_to_word_id.get(text).copied()
+        self.text_index.get_word_id(&self.storage, text)
     }
 
-    pub fn word_entry(&self, word_id: u32) -> Option<&TndatWordEntry> {
-        let idx = *self.word_id_to_idx.get(&word_id)?;
-        self.file.word_entries.get(idx)
+    pub fn word_entry(&self, word_id: u32) -> Option<TndatWordEntryRef<'_>> {
+        let idx = self.word_id_map.get(word_id)?;
+        self.storage.word_entry_ref(idx)
     }
 
-    pub fn word_entries(&self) -> &[TndatWordEntry] {
-        &self.file.word_entries
+    pub fn for_each_word_entry(&self, mut f: impl FnMut(TndatWordEntryRef<'_>)) {
+        for idx in 0..self.storage.word_entry_count() {
+            if let Some(entry) = self.storage.word_entry_ref(idx) {
+                f(entry);
+            }
+        }
+    }
+
+    pub fn active_word_count(&self) -> u32 {
+        let mut count = 0u32;
+        self.for_each_word_entry(|e| {
+            if e.syllable_count > 0 {
+                count = count.saturating_add(1);
+            }
+        });
+        count
     }
 
     #[inline]
     pub fn step(&self, curr: usize, byte_val: u8) -> Option<usize> {
-        let base = *self.file.dat_base.get(curr)?;
+        let base = self.storage.dat_base(curr)?;
         if base < 0 {
             return None;
         }
         let next = (base as i64).checked_add(byte_val as i64)?;
-        if next < 0 || next as usize >= self.file.dat_base.len() {
+        if next < 0 || next as usize >= self.storage.dat_len() {
             return None;
         }
         let next_idx = next as usize;
-        if *self.file.dat_check.get(next_idx)? == curr as i32 {
+        if self.storage.dat_check(next_idx)? == curr as i32 {
             Some(next_idx)
         } else {
             None
@@ -137,9 +362,9 @@ impl CoreDict {
     /// Supports both spec conventions:
     /// 1. Direct leaf negative `base[node] = -(posting_idx + 1)`
     /// 2. Terminal edge `term_byte = 0x00` leading to negative `base[term_node]`.
-    pub fn terminal_entries(&self, node: usize) -> Vec<&TndatWordEntry> {
-        let base = match self.file.dat_base.get(node) {
-            Some(&b) => b,
+    pub fn terminal_entries(&self, node: usize) -> Vec<TndatWordEntryRef<'_>> {
+        let base = match self.storage.dat_base(node) {
+            Some(b) => b,
             None => return Vec::new(),
         };
         let posting_idx = if base < 0 {
@@ -149,8 +374,8 @@ impl CoreDict {
                 _ => return Vec::new(),
             }
         } else if let Some(term_node) = self.step(node, 0x00) {
-            match self.file.dat_base.get(term_node) {
-                Some(&tb) if tb < 0 => match (-tb).checked_sub(1) {
+            match self.storage.dat_base(term_node) {
+                Some(tb) if tb < 0 => match (-tb).checked_sub(1) {
                     Some(v) if v >= 0 => v as usize,
                     _ => return Vec::new(),
                 },
@@ -160,7 +385,7 @@ impl CoreDict {
             return Vec::new();
         };
 
-        let Some(p) = self.file.posting_index.get(posting_idx) else {
+        let Some(p) = self.storage.posting_index(posting_idx) else {
             return Vec::new();
         };
         let Ok(start) = usize::try_from(p.offset) else {
@@ -170,27 +395,31 @@ impl CoreDict {
             return Vec::new();
         };
 
+        let mut out = Vec::with_capacity(p.count as usize);
         if self.use_indirect {
-            let Some(ids) = self.file.posting_word_ids.get(start..end) else {
-                return Vec::new();
-            };
-            ids.iter()
-                .filter_map(|&wid| {
-                    let idx = *self.word_id_to_idx.get(&wid)?;
-                    self.file.word_entries.get(idx)
-                })
-                .collect()
+            for pos in start..end {
+                let Some(wid) = self.storage.posting_word_id(pos) else {
+                    return Vec::new();
+                };
+                if let Some(idx) = self.word_id_map.get(wid) {
+                    if let Some(entry) = self.storage.word_entry_ref(idx) {
+                        out.push(entry);
+                    }
+                }
+            }
         } else {
-            self.file
-                .word_entries
-                .get(start..end)
-                .map(|slice| slice.iter().collect())
-                .unwrap_or_default()
+            for idx in start..end {
+                let Some(entry) = self.storage.word_entry_ref(idx) else {
+                    return Vec::new();
+                };
+                out.push(entry);
+            }
         }
+        out
     }
 
-    pub fn lookup_exact(&self, code: &str) -> Vec<&TndatWordEntry> {
-        if self.file.dat_base.is_empty() {
+    pub fn lookup_exact(&self, code: &str) -> Vec<TndatWordEntryRef<'_>> {
+        if self.storage.is_empty_dat() {
             return Vec::new();
         }
         let mut node = self.root_node;
@@ -363,6 +592,7 @@ pub struct OverlayShard {
     pub display_name: String,
     pub default_source_flags: u32,
     pub default_allowed_flows: u32,
+    pub union_source_flags: u32,
     pub enabled: bool,
     entries: Vec<TnshdEntry>, // sorted by code ASCII bytes
 }
@@ -381,6 +611,7 @@ impl OverlayShard {
             default_source_flags,
             override_allowed_flows.unwrap_or(file.default_allowed_flows),
         );
+        let mut union_source_flags = 0u32;
         let mut entries = file.entries;
         for e in &mut entries {
             if let Some(sf) = override_source_flags {
@@ -390,6 +621,7 @@ impl OverlayShard {
                 e.allowed_flows &= af;
             }
             e.allowed_flows = sanitize_entry_flows(e.source_flags, e.allowed_flows);
+            union_source_flags |= e.source_flags;
         }
         entries.sort_by(|a, b| a.code.as_bytes().cmp(b.code.as_bytes()));
         Ok(Self {
@@ -397,6 +629,7 @@ impl OverlayShard {
             display_name,
             default_source_flags,
             default_allowed_flows,
+            union_source_flags,
             enabled: true,
             entries,
         })
@@ -407,9 +640,11 @@ impl OverlayShard {
         display_name: String,
         file: TnshdFile,
     ) -> Self {
+        let mut union_source_flags = 0u32;
         let mut entries = file.entries;
         for e in &mut entries {
             e.allowed_flows = sanitize_entry_flows(e.source_flags, e.allowed_flows);
+            union_source_flags |= e.source_flags;
         }
         entries.sort_by(|a, b| a.code.as_bytes().cmp(b.code.as_bytes()));
         Self {
@@ -420,9 +655,14 @@ impl OverlayShard {
                 file.default_source_flags,
                 file.default_allowed_flows,
             ),
+            union_source_flags,
             enabled: true,
             entries,
         }
+    }
+
+    pub fn entries(&self) -> &[TnshdEntry] {
+        &self.entries
     }
 
     pub fn word_count(&self) -> u32 {
@@ -449,27 +689,45 @@ impl OverlayShard {
             .map(|e| e.code.as_bytes().starts_with(p))
             .unwrap_or(false)
     }
+
+    pub fn has_prefix_with_mask(&self, prefix: &str, readable_source_mask: u32) -> bool {
+        if (self.union_source_flags & readable_source_mask) == 0 {
+            return false;
+        }
+        let p = prefix.as_bytes();
+        let mut pos = self.entries.partition_point(|e| e.code.as_bytes() < p);
+        while let Some(e) = self.entries.get(pos) {
+            if !e.code.as_bytes().starts_with(p) {
+                break;
+            }
+            if (e.source_flags & readable_source_mask) != 0 {
+                return true;
+            }
+            pos += 1;
+        }
+        false
+    }
 }
 
-#[derive(Debug, Clone)]
-struct IndexedShardEntry {
-    word_id: u32,
-    word: Arc<str>,
-    freq_score_ln: f32,
-    normalized_ext_bonus: f32,
-    source_flags: u32,
-    allowed_flows: u32,
+#[inline]
+fn normalized_ext_bonus_for(source_flags: u32, freq_score_ln: f32) -> f32 {
+    if (source_flags & (SOURCE_CONTACTS | SOURCE_APPS)) != 0 {
+        freq_score_ln.clamp(2.8, 3.5)
+    } else {
+        freq_score_ln.clamp(0.8, 3.2)
+    }
 }
 
 /// Unified overlay lookup layer combining `TNDAT1` core dict + `TNSHD1` shards + `TNENW1` English whitelist.
+///
+/// Memory-compact design: queries sorted `OverlayShard.entries` directly via binary search
+/// (`partition_point`) with ZERO duplicated prefix `HashMap<Box<str>, u32>` or duplicated word strings.
 #[derive(Debug, Clone)]
 pub struct OverlayTrie {
     core: CoreDict,
     shards: Vec<OverlayShard>,
     en_whitelist: Option<TnenwFile>,
     enabled_shard_source_mask: u32,
-    enabled_shard_prefix_masks: HashMap<Box<str>, u32>,
-    enabled_shard_exact: HashMap<Box<str>, Vec<IndexedShardEntry>>,
 }
 
 impl OverlayTrie {
@@ -479,62 +737,51 @@ impl OverlayTrie {
             shards: Vec::new(),
             en_whitelist,
             enabled_shard_source_mask: 0,
-            enabled_shard_prefix_masks: HashMap::new(),
-            enabled_shard_exact: HashMap::new(),
         }
     }
 
+    pub fn advise_dontneed(&self) {
+        self.core.advise_dontneed();
+    }
+
     fn rebuild_enabled_shard_index(&mut self) {
-        self.enabled_shard_source_mask = 0;
-        self.enabled_shard_prefix_masks.clear();
-        self.enabled_shard_exact.clear();
+        let mut mask = 0u32;
         for shard in &self.shards {
-            if !shard.enabled {
-                continue;
-            }
-            for e in &shard.entries {
-                self.enabled_shard_source_mask |= e.source_flags;
-                let core_wid = self.core.word_id_for_text(&e.word).unwrap_or(0);
-                let is_eco_contact_or_app =
-                    (e.source_flags & (SOURCE_CONTACTS | SOURCE_APPS)) != 0;
-                let normalized_ext_bonus = if is_eco_contact_or_app {
-                    e.freq_score_ln.clamp(2.8, 3.5)
-                } else {
-                    e.freq_score_ln.clamp(0.8, 3.2)
-                };
-                let indexed = IndexedShardEntry {
-                    word_id: core_wid,
-                    word: Arc::from(e.word.as_str()),
-                    freq_score_ln: e.freq_score_ln,
-                    normalized_ext_bonus,
-                    source_flags: e.source_flags,
-                    allowed_flows: e.allowed_flows,
-                };
-                if let Some(bucket) = self.enabled_shard_exact.get_mut(e.code.as_str()) {
-                    bucket.push(indexed);
-                } else {
-                    self.enabled_shard_exact
-                        .insert(e.code.as_str().into(), vec![indexed]);
-                }
-                for (byte_idx, _) in e.code.char_indices().skip(1) {
-                    let prefix = &e.code[..byte_idx];
-                    if let Some(mask) = self.enabled_shard_prefix_masks.get_mut(prefix) {
-                        *mask |= e.source_flags;
-                    } else {
-                        self.enabled_shard_prefix_masks
-                            .insert(prefix.into(), e.source_flags);
-                    }
-                }
-                if !e.code.is_empty() {
-                    if let Some(mask) = self.enabled_shard_prefix_masks.get_mut(e.code.as_str()) {
-                        *mask |= e.source_flags;
-                    } else {
-                        self.enabled_shard_prefix_masks
-                            .insert(e.code.as_str().into(), e.source_flags);
-                    }
-                }
+            if shard.enabled {
+                mask |= shard.union_source_flags;
             }
         }
+        self.enabled_shard_source_mask = mask;
+    }
+
+    pub fn mount_shard_deferred(&mut self, shard: OverlayShard) {
+        self.shards.retain(|s| s.shard_id != shard.shard_id);
+        self.shards.push(shard);
+    }
+
+    pub fn set_shard_enabled_deferred(&mut self, shard_id: &str, enabled: bool) -> bool {
+        if let Some(s) = self.shards.iter_mut().find(|s| s.shard_id == shard_id) {
+            s.enabled = enabled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn finish_batch_shard_changes(&mut self) {
+        self.rebuild_enabled_shard_index();
+    }
+
+    fn has_shard_prefix(&self, prefix: &str, readable_source_mask: u32) -> bool {
+        if (self.enabled_shard_source_mask & readable_source_mask) == 0 {
+            return false;
+        }
+        for shard in &self.shards {
+            if shard.enabled && shard.has_prefix_with_mask(prefix, readable_source_mask) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn core(&self) -> &CoreDict {
@@ -545,12 +792,12 @@ impl OverlayTrie {
         self.core.word_id_for_text(text)
     }
 
-    pub fn core_word_entry(&self, word_id: u32) -> Option<&TndatWordEntry> {
+    pub fn core_word_entry(&self, word_id: u32) -> Option<TndatWordEntryRef<'_>> {
         self.core.word_entry(word_id)
     }
 
-    pub fn core_word_entries(&self) -> &[TndatWordEntry] {
-        self.core.word_entries()
+    pub fn for_each_core_word_entry(&self, f: impl FnMut(TndatWordEntryRef<'_>)) {
+        self.core.for_each_word_entry(f);
     }
 
     /// Scans enabled non-core overlay shards for 3..=4 char words starting with `prefix`,
@@ -661,10 +908,8 @@ impl OverlayTrie {
             if prefix.is_empty() {
                 return true;
             }
-            if let Some(&mask) = self.enabled_shard_prefix_masks.get(prefix) {
-                if (mask & readable_source_mask) != 0 {
-                    return true;
-                }
+            if self.has_shard_prefix(prefix, readable_source_mask) {
+                return true;
             }
         }
         false
@@ -679,15 +924,19 @@ impl OverlayTrie {
         readable_source_mask: u32,
         user_words: &[(String, f32, u32, u32)], // (text, ext_bonus_ln, source_flags, allowed_flows)
     ) -> Vec<MergedLexEntry> {
-        let shard_hits: &[IndexedShardEntry] =
-            if (self.enabled_shard_source_mask & readable_source_mask) != 0 {
-                self.enabled_shard_exact
-                    .get(code)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[])
-            } else {
-                &[]
-            };
+        let mut shard_hits: Vec<&TnshdEntry> = Vec::new();
+        if (self.enabled_shard_source_mask & readable_source_mask) != 0 {
+            for shard in &self.shards {
+                if !shard.enabled || (shard.union_source_flags & readable_source_mask) == 0 {
+                    continue;
+                }
+                for e in shard.lookup_exact(code) {
+                    if (e.source_flags & readable_source_mask) != 0 {
+                        shard_hits.push(e);
+                    }
+                }
+            }
+        }
         // Fast path: when no enabled shards match this code and no user words exist,
         // avoid HashMap/BTreeMap and double String cloning even with 10+ shards mounted!
         if shard_hits.is_empty() && user_words.is_empty() {
@@ -702,7 +951,7 @@ impl OverlayTrie {
                 }
                 out.push(MergedLexEntry {
                     word_id: w.word_id,
-                    text: w.text.clone(),
+                    text: w.text.to_string(),
                     code: code.to_string(),
                     syllable_count: w.syllable_count,
                     base_log_prob_ln: w.base_log_prob_ln,
@@ -729,7 +978,7 @@ impl OverlayTrie {
             if w.source_flags & readable_source_mask == 0 {
                 continue;
             }
-            let key = w.text.as_str();
+            let key = w.text;
             if let Some(&idx) = idx_by_text.get(key) {
                 let existing = &mut out[idx];
                 let (sf, af) = merge_entry_masks(
@@ -751,7 +1000,7 @@ impl OverlayTrie {
                 idx_by_text.insert(key, idx);
                 out.push(MergedLexEntry {
                     word_id: w.word_id,
-                    text: w.text.clone(),
+                    text: w.text.to_string(),
                     code: code.to_string(),
                     syllable_count: w.syllable_count,
                     base_log_prob_ln: w.base_log_prob_ln,
@@ -762,12 +1011,11 @@ impl OverlayTrie {
             }
         }
 
-        // 2. Indexed enabled TNSHD1 shards matching this code
+        // 2. Enabled TNSHD1 shards matching this code (binary search on sorted shard entries)
         for e in shard_hits {
-            if e.source_flags & readable_source_mask == 0 {
-                continue;
-            }
-            let key = e.word.as_ref();
+            let core_wid = self.core.word_id_for_text(&e.word).unwrap_or(0);
+            let ext_bonus = normalized_ext_bonus_for(e.source_flags, e.freq_score_ln);
+            let key = e.word.as_str();
             if let Some(&idx) = idx_by_text.get(key) {
                 let existing = &mut out[idx];
                 let (sf, af) = merge_entry_masks(
@@ -778,25 +1026,25 @@ impl OverlayTrie {
                 );
                 existing.source_flags = sf;
                 existing.allowed_flows = af;
-                if existing.word_id == 0 && e.word_id != 0 {
-                    existing.word_id = e.word_id;
+                if existing.word_id == 0 && core_wid != 0 {
+                    existing.word_id = core_wid;
                     existing.base_log_prob_ln = e.freq_score_ln;
-                } else if e.word_id != 0 && e.freq_score_ln > existing.base_log_prob_ln {
+                } else if core_wid != 0 && e.freq_score_ln > existing.base_log_prob_ln {
                     existing.base_log_prob_ln = e.freq_score_ln;
                 }
-                if e.normalized_ext_bonus > existing.ext_bonus_ln {
-                    existing.ext_bonus_ln = e.normalized_ext_bonus;
+                if ext_bonus > existing.ext_bonus_ln {
+                    existing.ext_bonus_ln = ext_bonus;
                 }
             } else {
                 let idx = out.len();
                 idx_by_text.insert(key, idx);
                 out.push(MergedLexEntry {
-                    word_id: e.word_id,
-                    text: e.word.as_ref().to_string(),
+                    word_id: core_wid,
+                    text: e.word.clone(),
                     code: code.to_string(),
                     syllable_count: syl_count,
                     base_log_prob_ln: e.freq_score_ln,
-                    ext_bonus_ln: e.normalized_ext_bonus,
+                    ext_bonus_ln: ext_bonus,
                     source_flags: e.source_flags,
                     allowed_flows: sanitize_entry_flows(e.source_flags, e.allowed_flows),
                 });
@@ -862,7 +1110,7 @@ impl OverlayTrie {
         if init_syls.is_empty() {
             return;
         }
-        let mut init_node = if (readable_source_mask & SOURCE_CORE) != 0 && !self.core.file.dat_base.is_empty() {
+        let mut init_node = if (readable_source_mask & SOURCE_CORE) != 0 && !self.core.storage.is_empty_dat() {
             let mut node = Some(self.core.root());
             for &b in prefix_code.as_bytes() {
                 node = node.and_then(|n| self.core.step(n, b));
@@ -878,12 +1126,7 @@ impl OverlayTrie {
         prefix_plus_init.push_str(prefix_code);
         prefix_plus_init.push(lower_init);
 
-        let shard_has_prefix = (self.enabled_shard_source_mask & readable_source_mask) != 0
-            && self
-                .enabled_shard_prefix_masks
-                .get(prefix_plus_init.as_str())
-                .map(|&m| (m & readable_source_mask) != 0)
-                .unwrap_or(false);
+        let shard_has_prefix = self.has_shard_prefix(&prefix_plus_init, readable_source_mask);
         let user_has_prefix = (readable_source_mask & SOURCE_USER) != 0
             && personal.has_user_prefix(&prefix_plus_init);
 
@@ -906,7 +1149,7 @@ impl OverlayTrie {
                         if (w.source_flags & readable_source_mask) == 0 {
                             continue;
                         }
-                        if let Some(&idx) = idx_by_text.get(w.text.as_str()) {
+                        if let Some(&idx) = idx_by_text.get(w.text) {
                             let existing = &mut out[idx];
                             let (sf, af) = merge_entry_masks(
                                 existing.source_flags,
@@ -924,10 +1167,10 @@ impl OverlayTrie {
                             }
                         } else {
                             let idx = out.len();
-                            idx_by_text.insert(w.text.clone(), idx);
+                            idx_by_text.insert(w.text.to_string(), idx);
                             out.push(MergedLexEntry {
                                 word_id: w.word_id,
-                                text: w.text.clone(),
+                                text: w.text.to_string(),
                                 code: full_code.clone(),
                                 syllable_count: w.syllable_count,
                                 base_log_prob_ln: w.base_log_prob_ln,
@@ -941,12 +1184,17 @@ impl OverlayTrie {
             }
 
             if shard_has_prefix {
-                if let Some(shard_hits) = self.enabled_shard_exact.get(full_code.as_str()) {
-                    for e in shard_hits {
+                for shard in &self.shards {
+                    if !shard.enabled || (shard.union_source_flags & readable_source_mask) == 0 {
+                        continue;
+                    }
+                    for e in shard.lookup_exact(full_code.as_str()) {
                         if (e.source_flags & readable_source_mask) == 0 {
                             continue;
                         }
-                        if let Some(&idx) = idx_by_text.get(e.word.as_ref()) {
+                        let core_wid = self.core.word_id_for_text(&e.word).unwrap_or(0);
+                        let ext_bonus = normalized_ext_bonus_for(e.source_flags, e.freq_score_ln);
+                        if let Some(&idx) = idx_by_text.get(e.word.as_str()) {
                             let existing = &mut out[idx];
                             let (sf, af) = merge_entry_masks(
                                 existing.source_flags,
@@ -956,25 +1204,25 @@ impl OverlayTrie {
                             );
                             existing.source_flags = sf;
                             existing.allowed_flows = af;
-                            if existing.word_id == 0 && e.word_id != 0 {
-                                existing.word_id = e.word_id;
+                            if existing.word_id == 0 && core_wid != 0 {
+                                existing.word_id = core_wid;
                                 existing.base_log_prob_ln = e.freq_score_ln;
-                            } else if e.word_id != 0 && e.freq_score_ln > existing.base_log_prob_ln {
+                            } else if core_wid != 0 && e.freq_score_ln > existing.base_log_prob_ln {
                                 existing.base_log_prob_ln = e.freq_score_ln;
                             }
-                            if e.normalized_ext_bonus > existing.ext_bonus_ln {
-                                existing.ext_bonus_ln = e.normalized_ext_bonus;
+                            if ext_bonus > existing.ext_bonus_ln {
+                                existing.ext_bonus_ln = ext_bonus;
                             }
                         } else {
                             let idx = out.len();
-                            idx_by_text.insert(e.word.as_ref().to_string(), idx);
+                            idx_by_text.insert(e.word.clone(), idx);
                             out.push(MergedLexEntry {
-                                word_id: e.word_id,
-                                text: e.word.as_ref().to_string(),
+                                word_id: core_wid,
+                                text: e.word.clone(),
                                 code: full_code.clone(),
                                 syllable_count: syl_count,
                                 base_log_prob_ln: e.freq_score_ln,
-                                ext_bonus_ln: e.normalized_ext_bonus,
+                                ext_bonus_ln: ext_bonus,
                                 source_flags: e.source_flags,
                                 allowed_flows: sanitize_entry_flows(e.source_flags, e.allowed_flows),
                             });

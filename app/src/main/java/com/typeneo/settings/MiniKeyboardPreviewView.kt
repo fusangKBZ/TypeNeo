@@ -110,11 +110,18 @@ class MiniKeyboardPreviewView(context: Context) : View(context) {
     }
 
     private fun loadPresetBitmaps() {
+        val previewW = (width.takeIf { it > 0 } ?: (180f * density).toInt()).coerceAtLeast(160)
+        val previewH = (height.takeIf { it > 0 } ?: (178f * density).toInt()).coerceAtLeast(160)
         val charResId = KeyboardSkinCatalog.resolveDrawableResId(skin.kbdCharResName)
         if (charResId != cachedCharResId) {
             cachedCharResId = charResId
             cachedCharBmp = if (charResId != 0) {
-                runCatching { BitmapFactory.decodeResource(resources, charResId) }.getOrNull()
+                com.typeneo.ime.skin.SkinBitmapCache.decodeDrawable(
+                    resources,
+                    charResId,
+                    reqWidthPx = previewW,
+                    reqHeightPx = previewH,
+                )
             } else {
                 null
             }
@@ -124,8 +131,14 @@ class MiniKeyboardPreviewView(context: Context) : View(context) {
         val avResId = KeyboardSkinCatalog.resolveDrawableResId(skin.floatIcon.idleAvatarResName)
         if (avResId != cachedAvatarResId) {
             cachedAvatarResId = avResId
+            val avPx = (48f * density).toInt().coerceAtLeast(96)
             cachedAvatarBmp = if (avResId != 0) {
-                runCatching { BitmapFactory.decodeResource(resources, avResId) }.getOrNull()
+                com.typeneo.ime.skin.SkinBitmapCache.decodeDrawable(
+                    resources,
+                    avResId,
+                    reqWidthPx = avPx,
+                    reqHeightPx = avPx,
+                )
             } else {
                 null
             }

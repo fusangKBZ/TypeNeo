@@ -804,7 +804,7 @@
 海盐水	hdyjuv	561
 洗鼻	xibi	560
 洗鼻器	xibiqi	560
-鼻塞	bise	559
+鼻塞	bisd	559
 流鼻涕	lqbiti	558
 鼻炎	biyj	557
 过敏性鼻炎	gombxkbiyj	556

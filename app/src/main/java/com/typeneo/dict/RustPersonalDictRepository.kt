@@ -45,6 +45,7 @@ class RustPersonalDictRepository(
     private val importSeq = AtomicLong(1L)
     private val activeImportId = AtomicReference<String?>(null)
     private val builtinRefreshStarted = AtomicBoolean(false)
+    private val builtinLock = Any()
 
     private fun assetSha256Hex(context: android.content.Context, assetPath: String): String? = runCatching {
         val md = MessageDigest.getInstance("SHA-256")
@@ -61,6 +62,16 @@ class RustPersonalDictRepository(
 
     private fun builtinStampFile(pack: BuiltinDictPack): File = File(shardsDir, "builtin_${pack.id}.sha256")
 
+    private fun builtinAutoMountSentinel(pack: BuiltinDictPack): File =
+        File(shardsDir, "builtin_${pack.id}.automounted")
+
+    private fun markBuiltinAutoMountHandled(pack: BuiltinDictPack) {
+        runCatching {
+            shardsDir.mkdirs()
+            builtinAutoMountSentinel(pack).writeText("1", Charsets.UTF_8)
+        }
+    }
+
     private fun reimportBuiltinPack(
         context: android.content.Context,
         pack: BuiltinDictPack,
@@ -70,8 +81,9 @@ class RustPersonalDictRepository(
     ): DictImportExecutionResult {
         shardsDir.mkdirs()
         val dstShard = File(shardsDir, pack.shardFileName)
-        val tmpTxt = File(context.cacheDir, "builtin_${pack.id}_${System.currentTimeMillis()}.txt")
-        val importId = "builtin_${pack.id}_${System.currentTimeMillis()}_${importSeq.getAndIncrement()}"
+        val seq = importSeq.getAndIncrement()
+        val importId = "builtin_${pack.id}_${System.currentTimeMillis()}_${seq}"
+        val tmpTxt = File(context.cacheDir, "${importId}.txt")
         activeImportId.set(importId)
         return try {
             context.assets.open(pack.assetPath).use { input ->
@@ -111,27 +123,39 @@ class RustPersonalDictRepository(
     }
 
     /**
-     * Checks all already-mounted built-in shards against the SHA-256 of the current APK assets.
-     * Any stale shard (e.g. after fixing a typo in `builtin_gov_admin.txt`) is atomically
-     * re-imported while preserving its enabled/disabled state.
+     * Checks all built-in packs on startup:
+     * 1. Any already-mounted shard whose asset SHA-256 changed (e.g. typo fix) is atomically
+     *    re-imported while preserving its enabled/disabled state.
+     * 2. Any unmounted pack with `defaultEnabled = true` is compiled and mounted once, guarded
+     *    by a `.automounted` sentinel so explicit user toggle-off is never overridden.
      */
     fun refreshStaleBuiltinShardsOnce(context: android.content.Context) {
         if (!builtinRefreshStarted.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
-        val mounted = runCatching { rustCore.listShards() }.getOrDefault(emptyList())
-        if (mounted.isEmpty()) return
-        for (pack in BuiltinDictCatalog.packs) {
-            val matching = mounted.filter { shard ->
-                BuiltinDictCatalog.packIdFromShard(shard.shardId) == pack.id ||
-                    BuiltinDictCatalog.packIdFromShard(shard.displayName) == pack.id
+        synchronized(builtinLock) {
+            val mounted = runCatching { rustCore.listShards() }.getOrDefault(emptyList())
+            for (pack in BuiltinDictCatalog.packs) {
+                val matching = mounted.filter { shard ->
+                    BuiltinDictCatalog.packIdFromShard(shard.shardId) == pack.id ||
+                        BuiltinDictCatalog.packIdFromShard(shard.displayName) == pack.id
+                }
+                val currentHash = assetSha256Hex(appCtx, pack.assetPath) ?: continue
+                if (matching.isEmpty()) {
+                    if (pack.defaultEnabled && !builtinAutoMountSentinel(pack).isFile) {
+                        val res = reimportBuiltinPack(appCtx, pack, enabled = true, emptyList(), currentHash)
+                        if (res is DictImportExecutionResult.Success) {
+                            markBuiltinAutoMountHandled(pack)
+                        }
+                    }
+                    continue
+                }
+                markBuiltinAutoMountHandled(pack)
+                val stampFile = builtinStampFile(pack)
+                val savedHash = runCatching { if (stampFile.isFile) stampFile.readText(Charsets.UTF_8).trim() else "" }.getOrDefault("")
+                if (savedHash == currentHash) continue
+                val keepEnabled = matching.any { it.enabled }
+                reimportBuiltinPack(appCtx, pack, keepEnabled, matching, currentHash)
             }
-            if (matching.isEmpty()) continue
-            val currentHash = assetSha256Hex(appCtx, pack.assetPath) ?: continue
-            val stampFile = builtinStampFile(pack)
-            val savedHash = runCatching { if (stampFile.isFile) stampFile.readText(Charsets.UTF_8).trim() else "" }.getOrDefault("")
-            if (savedHash == currentHash) continue
-            val keepEnabled = matching.any { it.enabled }
-            reimportBuiltinPack(appCtx, pack, keepEnabled, matching, currentHash)
         }
     }
 
@@ -335,7 +359,9 @@ class RustPersonalDictRepository(
         context: android.content.Context,
         pack: BuiltinDictPack,
         enabled: Boolean,
-    ): DictImportExecutionResult {
+    ): DictImportExecutionResult = synchronized(builtinLock) {
+        // Explicit user choice (ON or OFF) must never be overridden by defaultEnabled auto-mount.
+        markBuiltinAutoMountHandled(pack)
         val existingList = runCatching { rustCore.listShards() }.getOrDefault(emptyList())
             .filter { shard ->
                 BuiltinDictCatalog.packIdFromShard(shard.shardId) == pack.id ||
@@ -348,7 +374,7 @@ class RustPersonalDictRepository(
             if (f.isFile) f.readText(Charsets.UTF_8).trim() else ""
         }.getOrDefault("")
         if (existing != null && (currentHash == null || savedHash == currentHash)) {
-            return runCatching {
+            return@synchronized runCatching {
                 rustCore.setShardEnabled(existing.shardId, enabled)
                 DictImportExecutionResult.Success(
                     fileName = pack.name,
@@ -360,9 +386,9 @@ class RustPersonalDictRepository(
             }
         }
         if (existing == null && !enabled) {
-            return DictImportExecutionResult.Success(pack.name, 0, pack.shardFileName)
+            return@synchronized DictImportExecutionResult.Success(pack.name, 0, pack.shardFileName)
         }
-        return reimportBuiltinPack(context, pack, enabled, existingList, currentHash)
+        reimportBuiltinPack(context, pack, enabled, existingList, currentHash)
     }
 
     /**
@@ -384,8 +410,9 @@ class RustPersonalDictRepository(
                 DailyHotwordsUpdater.isDailyHotwordsShard(shard.shardId) ||
                     DailyHotwordsUpdater.isDailyHotwordsShard(shard.displayName)
             }
-        val tmpTxt = File(context.cacheDir, "daily_hotwords_${System.currentTimeMillis()}.txt")
-        val importId = "daily_hotwords_${System.currentTimeMillis()}_${importSeq.getAndIncrement()}"
+        val seq = importSeq.getAndIncrement()
+        val importId = "daily_hotwords_${System.currentTimeMillis()}_${seq}"
+        val tmpTxt = File(context.cacheDir, "${importId}.txt")
         activeImportId.set(importId)
         return try {
             tmpTxt.writeText(lines.joinToString("\n", postfix = "\n"), Charsets.UTF_8)
@@ -439,8 +466,146 @@ class RustPersonalDictRepository(
         }.getOrDefault(false)
     }
 
+    /**
+     * Exports a deduplicated merged plain-text personal dictionary (`<word>\t<code>\t<freq>\n`)
+     * combining all user unigrams and all user-imported external shards (`ext_*.tnshd1`),
+     * strictly excluding `builtin_*`, `daily_hotwords*`, `contacts*`, and `apps*`.
+     */
+    fun exportMergedPersonalDictTsv(dstFile: File): Result<Int> = runCatching {
+        val merged = LinkedHashMap<Pair<String, String>, Int>()
+        fun record(word: String, code: String, freq: Int) {
+            val w = word.trim()
+            val c = code.trim()
+            if (w.isEmpty() || c.isEmpty() || c.length % 2 != 0) return
+            val key = w to c
+            val safeFreq = freq.coerceAtLeast(1)
+            val prev = merged[key]
+            if (prev == null || safeFreq > prev) {
+                merged[key] = safeFreq
+            }
+        }
+
+        // 1. Collect all user unigrams from paginated Rust UserDict API.
+        var offset = 0u
+        val pageSize = 500u
+        while (true) {
+            val page = rustCore.listUserUnigrams(offset, pageSize)
+            if (page.items.isEmpty()) break
+            for (item in page.items) {
+                val effCode = item.code.trim().takeIf { it.isNotEmpty() } ?: encoder.encodeWord(item.key.trim()) ?: continue
+                record(item.key, effCode, item.freq.toInt())
+            }
+            offset += page.items.size.toUInt()
+            if (offset >= page.totalCount || page.items.size.toUInt() < pageSize) break
+        }
+
+        // 2. Collect all user-imported external shards (ext_*.tnshd1, excluding builtin/contacts/apps/daily_hotwords).
+        val shards = runCatching { rustCore.listShards() }.getOrDefault(emptyList())
+        for (shard in shards) {
+            val file = File(shard.shardId)
+            if (!isUserImportedPersonalShard(shard.shardId, shard.displayName, shard.sourceFlags.toInt())) continue
+            if (!file.isFile) continue
+            val entries = parseTnshd1Entries(file.readBytes())
+            for (entry in entries) {
+                val weight = kotlin.math.exp(entry.freqScoreLn.toDouble().coerceIn(-12.0, 12.0))
+                    .let { kotlin.math.round(it).toInt() }
+                    .coerceAtLeast(1)
+                record(entry.word, entry.code, weight)
+            }
+        }
+
+        val sorted = merged.entries.sortedWith(
+            compareByDescending<Map.Entry<Pair<String, String>, Int>> { it.value }
+                .thenBy { it.key.first }
+                .thenBy { it.key.second },
+        )
+
+        dstFile.parentFile?.mkdirs()
+        val tmp = File(dstFile.parentFile ?: File("."), "${dstFile.name}.tmp")
+        tmp.bufferedWriter(Charsets.UTF_8).use { writer ->
+            for (e in sorted) {
+                writer.append(e.key.first)
+                writer.append('\t')
+                writer.append(e.key.second)
+                writer.append('\t')
+                writer.append(e.value.toString())
+                writer.append('\n')
+            }
+        }
+        if (dstFile.exists()) dstFile.delete()
+        check(tmp.renameTo(dstFile)) { "写入合并词表失败：${dstFile.absolutePath}" }
+        sorted.size
+    }
+
     companion object {
         const val BIGRAM_DELIMITER: String = "\u2192"
+        const val MERGED_PERSONAL_SHARD_FILENAME: String = "ext_merged_personal.tnshd1"
+        private const val TNSHD1_HEADER_SIZE = 112
+        private const val TNSHD1_RECORD_SIZE = 32
+        private val TNSHD1_MAGIC = byteArrayOf('T'.code.toByte(), 'N'.code.toByte(), 'S'.code.toByte(), 'H'.code.toByte(), 'D'.code.toByte(), '1'.code.toByte())
+
+        data class ParsedTnshdEntry(
+            val code: String,
+            val word: String,
+            val freqScoreLn: Float,
+        )
+
+        internal fun isUserImportedPersonalShard(
+            shardId: String,
+            displayName: String,
+            sourceFlags: Int,
+        ): Boolean {
+            if ((sourceFlags and LocalEcoConstants.SOURCE_CONTACTS) != 0) return false
+            if ((sourceFlags and LocalEcoConstants.SOURCE_APPS) != 0) return false
+            if (shardId == RustLocalEcoLexiconSink.CORE_SHARD_ID) return false
+            val baseName = File(displayName.ifBlank { shardId }).name.lowercase(Locale.ROOT)
+            val idName = File(shardId).name.lowercase(Locale.ROOT)
+            fun isExcluded(name: String): Boolean =
+                name.startsWith("builtin_") ||
+                    name.startsWith("daily_hotwords") ||
+                    name.startsWith("contacts") ||
+                    name.startsWith("apps") ||
+                    name == "core_dict.tnshd1"
+            if (isExcluded(baseName) || isExcluded(idName)) return false
+            return (baseName.startsWith("ext_") && baseName.endsWith(".tnshd1")) ||
+                (idName.startsWith("ext_") && idName.endsWith(".tnshd1"))
+        }
+
+        internal fun parseTnshd1Entries(bytes: ByteArray): List<ParsedTnshdEntry> {
+            if (bytes.size < TNSHD1_HEADER_SIZE) return emptyList()
+            for (i in TNSHD1_MAGIC.indices) {
+                if (bytes[i] != TNSHD1_MAGIC[i]) return emptyList()
+            }
+            val buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val entryCount = buf.getInt(0x50).toLong() and 0xFFFF_FFFFL
+            val indexOffset = buf.getLong(0x58)
+            val poolOffset = buf.getLong(0x60)
+            if (indexOffset < TNSHD1_HEADER_SIZE || poolOffset < indexOffset || poolOffset > bytes.size) {
+                return emptyList()
+            }
+            val maxEntries = (poolOffset - indexOffset) / TNSHD1_RECORD_SIZE
+            val count = minOf(entryCount, maxEntries).toInt()
+            val out = ArrayList<ParsedTnshdEntry>(count)
+            val poolBase = poolOffset.toInt()
+            for (i in 0 until count) {
+                val off = (indexOffset + i.toLong() * TNSHD1_RECORD_SIZE).toInt()
+                val codeOff = buf.getInt(off).toLong() and 0xFFFF_FFFFL
+                val codeLen = buf.getShort(off + 4).toInt() and 0xFFFF
+                val wordOff = buf.getInt(off + 8).toLong() and 0xFFFF_FFFFL
+                val wordLen = buf.getShort(off + 12).toInt() and 0xFFFF
+                val freqLn = buf.getFloat(off + 16)
+                if (codeLen == 0 || codeLen % 2 != 0 || wordLen == 0) continue
+                val cStart = poolBase + codeOff
+                val cEnd = cStart + codeLen
+                val wStart = poolBase + wordOff
+                val wEnd = wStart + wordLen
+                if (cStart < poolBase || cEnd > bytes.size || wStart < poolBase || wEnd > bytes.size) continue
+                val code = String(bytes, cStart.toInt(), codeLen, Charsets.UTF_8)
+                val word = String(bytes, wStart.toInt(), wordLen, Charsets.UTF_8)
+                out.add(ParsedTnshdEntry(code = code, word = word, freqScoreLn = freqLn))
+            }
+            return out
+        }
 
         fun formatBigramKey(prevWord: String, word: String): String =
             "${prevWord.trim()}$BIGRAM_DELIMITER${word.trim()}"
@@ -514,9 +679,13 @@ class RustPersonalDictRepository(
                     }
                     else -> {
                         val fileName = File(shard.displayName).name
-                        val cleanName = fileName.removeSuffix(".tnshd1")
-                            .replace(Regex("^ext_imp_\\d+_\\d+_"), "")
-                            .ifBlank { fileName }
+                        val cleanName = if (fileName == MERGED_PERSONAL_SHARD_FILENAME) {
+                            "已合并个人词库"
+                        } else {
+                            fileName.removeSuffix(".tnshd1")
+                                .replace(Regex("^ext_imp_\\d+_\\d+_"), "")
+                                .ifBlank { fileName }
+                        }
                         mapped.add(
                             DictShardItem(
                                 id = shard.shardId,

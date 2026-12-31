@@ -10,13 +10,15 @@ import java.io.File
 class BuiltinDictPacksTest {
 
     @Test
-    fun catalogHasSevenExpectedPacksWithUniqueIdsAndShardNames() {
+    fun catalogHasEightExpectedPacksWithUniqueIdsAndShardNames() {
         val packs = BuiltinDictCatalog.packs
-        assertEquals(7, packs.size)
-        assertEquals(7, packs.map { it.id }.toSet().size)
-        assertEquals(7, packs.map { it.shardFileName }.toSet().size)
+        assertEquals(8, packs.size)
+        assertEquals(8, packs.map { it.id }.toSet().size)
+        assertEquals(8, packs.map { it.shardFileName }.toSet().size)
         assertTrue(packs.all { it.assetPath.startsWith("builtin_dicts/") && it.assetPath.endsWith(".txt") })
         assertTrue(packs.all { it.shardFileName.startsWith("builtin_") && it.shardFileName.endsWith(".tnshd1") })
+        assertEquals(true, BuiltinDictCatalog.findById("daily_colloquial")?.defaultEnabled)
+        assertEquals(1, packs.count { it.defaultEnabled })
     }
 
     @Test
@@ -186,13 +188,110 @@ class BuiltinDictPacksTest {
         assertEquals("iyjpdh", entries["春节档"])
         assertEquals("fwxkjxbb", entries["飞行嘉宾"])
         assertEquals("bolbdmykjp", entries["柏林电影节"])
-        assertEquals("jxnadmykjp", entries["戛纳电影节"])
+        assertEquals("ganadmykjp", entries["戛纳电影节"])
         assertEquals("pdpmlv", entries["排片率"])
         assertEquals("wjbolv", entries["完播率"])
-        assertEquals("hljbpwjp", entries["黄金配角"])
+        assertEquals("hljbpwjt", entries["黄金配角"])
+        assertEquals("vujt", entries["主角"])
+        assertEquals("pwjt", entries["配角"])
+        assertEquals("jpzztota", entries["节奏拖沓"])
+        assertEquals("vejquijpwu", entries["这就是街舞"])
         assertEquals("bczhjuji", entries["宝藏剧集"])
         assertEquals("djmuhuti", entries["弹幕护体"])
         assertEquals("dajpju", entries["大结局"])
         assertEquals("yjjivalp", entries["演技炸裂"])
+    }
+
+    @Test
+    fun dailyColloquialAndHotMemesAssetsAreValidAndTypoFree() {
+        val syllableTableFile = File("../contracts/xiaohe_syllable_table.json")
+            .takeIf { it.isFile }
+            ?: File("contracts/xiaohe_syllable_table.json")
+        val tableJson = syllableTableFile.readText(Charsets.UTF_8)
+        val byInitStart = tableJson.indexOf("\"canonical_syllables_by_initial\"")
+        val blockStart = tableJson.indexOf('{', byInitStart)
+        var depth = 0
+        var blockEnd = -1
+        for (i in blockStart until tableJson.length) {
+            when (tableJson[i]) {
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) {
+                        blockEnd = i
+                        break
+                    }
+                }
+            }
+        }
+        val validSyllables = Regex("\\[([^\\]]*)\\]")
+            .findAll(tableJson.substring(blockStart, blockEnd + 1))
+            .flatMap { arr -> Regex("\"([a-z]{2})\"").findAll(arr.groupValues[1]).map { it.groupValues[1] } }
+            .toSet()
+        assertEquals(410, validSyllables.size)
+
+        val colloquialFile = File("src/main/assets/builtin_dicts/builtin_daily_colloquial.txt")
+            .takeIf { it.isFile }
+            ?: File("app/src/main/assets/builtin_dicts/builtin_daily_colloquial.txt")
+        assertTrue("Missing asset: ${colloquialFile.path}", colloquialFile.isFile)
+        val hanziRegex = Regex("^[\\u4e00-\\u9fff]{2,6}$")
+        val codeRegex = Regex("^([a-z]{2}){2,6}$")
+        val entries = mutableMapOf<String, String>()
+        var prevFreq = Int.MAX_VALUE
+        colloquialFile.readLines(Charsets.UTF_8).filter { it.isNotEmpty() }.forEach { line ->
+            val cols = line.split('\t')
+            assertEquals("Expected 3 TSV columns: $line", 3, cols.size)
+            val (word, code, freqText) = cols
+            assertTrue("Expected 2..6 pure Hanzi word: $word", hanziRegex.matches(word))
+            assertTrue("Expected lowercase Xiaohe code: $line", codeRegex.matches(code))
+            assertEquals("Code length mismatch for $word", word.length * 2, code.length)
+            for (i in code.indices step 2) {
+                val syl = code.substring(i, i + 2)
+                assertTrue("Invalid Xiaohe syllable '$syl' in $line", syl in validSyllables)
+            }
+            assertNull("Duplicate word in asset: $word", entries.put(word, code))
+            val freq = freqText.toInt()
+            assertTrue("Frequency out of range [200, 1200]: $line", freq in 200..1200)
+            assertTrue("Frequency not descending: $line (prev=$prevFreq)", freq <= prevFreq)
+            prevFreq = freq
+        }
+        assertTrue("Expected >= 3000 entries, got ${entries.size}", entries.size >= 3000)
+        assertEquals("uhgebj", entries["上个班"])
+        assertEquals("uhgebjxm", entries["上个班先"])
+        assertEquals("mogeyu", entries["摸个鱼"])
+        assertEquals("mogeyuxm", entries["摸个鱼先"])
+        assertEquals("jxgebjxm", entries["加个班先"])
+        assertEquals("uvgejnxm", entries["睡个觉先"])
+        assertEquals("uvgejnba", entries["睡个觉吧"])
+        assertEquals("xmuvjn", entries["先睡觉"])
+        assertEquals("xmuvjnba", entries["先睡觉吧"])
+        assertEquals("kkdcle", entries["快到了"])
+        assertEquals("tdukle", entries["太帅了"])
+        assertEquals("yzdmjbvh", entries["有点紧张"])
+        assertEquals("gduvjnle", entries["该睡觉了"])
+        assertEquals("gfbfuvbuvc", entries["根本睡不着"])
+        assertEquals("foxi", entries["佛系"])
+
+        val hotFile = File("src/main/assets/builtin_dicts/builtin_hot_memes_ent.txt")
+            .takeIf { it.isFile }
+            ?: File("app/src/main/assets/builtin_dicts/builtin_hot_memes_ent.txt")
+        val hotText = hotFile.readText(Charsets.UTF_8)
+        assertTrue("Expected 佛系\\tfoxi in hot_memes_ent", hotText.contains("佛系\tfoxi\t"))
+        assertFalse("Unexpected foji typo left in hot_memes_ent", hotText.contains("\tfoji"))
+        assertTrue("Expected 角色扮演\\tjtsebjyj in hot_memes_ent", hotText.contains("角色扮演\tjtsebjyj\t"))
+        assertTrue("Expected 削弱\\txtro in hot_memes_ent", hotText.contains("削弱\txtro\t"))
+
+        val govFile = File("src/main/assets/builtin_dicts/builtin_gov_admin.txt")
+            .takeIf { it.isFile }
+            ?: File("app/src/main/assets/builtin_dicts/builtin_gov_admin.txt")
+        val govText = govFile.readText(Charsets.UTF_8)
+        assertTrue("Expected 行动方案\\txkdsfhan in gov_admin", govText.contains("行动方案\txkdsfhan\t"))
+        assertTrue("Expected 三重一大\\tsjvsyida preserved in gov_admin", govText.contains("三重一大\tsjvsyida\t"))
+
+        val lifeFile = File("src/main/assets/builtin_dicts/builtin_life_maternal.txt")
+            .takeIf { it.isFile }
+            ?: File("app/src/main/assets/builtin_dicts/builtin_life_maternal.txt")
+        val lifeText = lifeFile.readText(Charsets.UTF_8)
+        assertTrue("Expected 鼻塞\\tbisd in life_maternal", lifeText.contains("鼻塞\tbisd\t"))
     }
 }

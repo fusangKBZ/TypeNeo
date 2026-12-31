@@ -83,6 +83,8 @@ pub struct StagedRestoreFile {
     pub rust_personal_db_json: String,
     pub pending_phrases_json: String,
     pub touch_calib_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_ext_words: Vec<crate::user_dict::ImportedExtWordSnapshot>,
 }
 
 pub fn restore_mode_label(mode: RestoreMode) -> &'static str {

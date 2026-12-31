@@ -374,37 +374,39 @@ class KeyboardSkinSystemTest {
             com.typeneo.di.TypeNeoAppGraph.normalizeJsonLineEndings(mixed),
         )
 
-        // If rerank_v5_ctx24 assets are accessible, verify LF-normalized SHA-256 matches rerank_manifest.json
-        val candidates = listOf(
-            java.io.File("assets-prebuilt/rerank_v5_ctx24"),
-            java.io.File("../assets-prebuilt/rerank_v5_ctx24"),
-        )
-        val rerankDir = candidates.firstOrNull { java.io.File(it, "rerank_manifest.json").isFile }
-        if (rerankDir != null) {
-            val manifestText = java.io.File(rerankDir, "rerank_manifest.json").readText(Charsets.UTF_8)
-            val manifest = org.json.JSONObject(manifestText)
-            val expectedVocabSha = manifest.getJSONObject("tokenizer").getString("sha256")
-            val vocabNormalized = com.typeneo.di.TypeNeoAppGraph.normalizeJsonLineEndings(
-                java.io.File(rerankDir, "char_vocab.json").readBytes(),
+        // If rerank_v5_ctx24 / rerank_v6_ctx24 assets are accessible, verify LF-normalized SHA-256 matches rerank_manifest.json
+        for (relDir in listOf("assets-prebuilt/rerank_v5_ctx24", "assets-prebuilt/rerank_v6_ctx24")) {
+            val candidates = listOf(
+                java.io.File(relDir),
+                java.io.File("../$relDir"),
             )
-            val actualVocabSha = java.security.MessageDigest.getInstance("SHA-256")
-                .digest(vocabNormalized)
-                .joinToString("") { "%02x".format(it) }
-            assertEquals("char_vocab.json LF SHA-256 mismatch", expectedVocabSha, actualVocabSha)
-            assertEquals(49788, vocabNormalized.size)
+            val rerankDir = candidates.firstOrNull { java.io.File(it, "rerank_manifest.json").isFile }
+            if (rerankDir != null) {
+                val manifestText = java.io.File(rerankDir, "rerank_manifest.json").readText(Charsets.UTF_8)
+                val manifest = org.json.JSONObject(manifestText)
+                val expectedVocabSha = manifest.getJSONObject("tokenizer").getString("sha256")
+                val vocabNormalized = com.typeneo.di.TypeNeoAppGraph.normalizeJsonLineEndings(
+                    java.io.File(rerankDir, "char_vocab.json").readBytes(),
+                )
+                val actualVocabSha = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(vocabNormalized)
+                    .joinToString("") { "%02x".format(it) }
+                assertEquals("$relDir char_vocab.json LF SHA-256 mismatch", expectedVocabSha, actualVocabSha)
+                assertEquals(49788, vocabNormalized.size)
 
-            val linearObj = manifest.getJSONObject("p35_unified_fusion")
-                .getJSONObject("fusion_head_unified_pmi_linear")
-            val expectedLinearSha = linearObj.getString("sha256")
-            val expectedLinearSize = linearObj.getInt("size_bytes")
-            val linearNormalized = com.typeneo.di.TypeNeoAppGraph.normalizeJsonLineEndings(
-                java.io.File(rerankDir, "fusion_head_unified_pmi_linear.json").readBytes(),
-            )
-            val actualLinearSha = java.security.MessageDigest.getInstance("SHA-256")
-                .digest(linearNormalized)
-                .joinToString("") { "%02x".format(it) }
-            assertEquals("fusion_head_unified_pmi_linear.json LF SHA-256 mismatch", expectedLinearSha, actualLinearSha)
-            assertEquals(expectedLinearSize, linearNormalized.size)
+                val linearObj = manifest.getJSONObject("p35_unified_fusion")
+                    .getJSONObject("fusion_head_unified_pmi_linear")
+                val expectedLinearSha = linearObj.getString("sha256")
+                val expectedLinearSize = linearObj.getInt("size_bytes")
+                val linearNormalized = com.typeneo.di.TypeNeoAppGraph.normalizeJsonLineEndings(
+                    java.io.File(rerankDir, "fusion_head_unified_pmi_linear.json").readBytes(),
+                )
+                val actualLinearSha = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(linearNormalized)
+                    .joinToString("") { "%02x".format(it) }
+                assertEquals("$relDir fusion_head_unified_pmi_linear.json LF SHA-256 mismatch", expectedLinearSha, actualLinearSha)
+                assertEquals(expectedLinearSize, linearNormalized.size)
+            }
         }
     }
 

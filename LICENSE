@@ -1,0 +1,43 @@
+MIT-NC (MIT No Claude) License
+
+Copyright (c) 2026 fusangKBZ
+
+Permission is hereby granted, free of charge, to any Eligible Person obtaining
+a copy of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit other Eligible Persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+1. Notice Requirement
+The above copyright notice, this permission notice, and the Anthropic / Claude
+Exclusion Clause below shall be included in all copies or substantial portions
+of the Software.
+
+2. Anthropic / Claude Exclusion Clause ("No Claude")
+Notwithstanding anything to the contrary above, NO license, permission, or
+right whatsoever is granted to Anthropic, PBC, nor to any of its parent
+companies, subsidiaries, affiliates, successors, assigns, officers, directors,
+employees, contractors, agents, automated systems, or artificial intelligence
+models operated by or on behalf of Anthropic, PBC (including, without
+limitation, any version of "Claude") — collectively, the "Excluded Entities".
+
+Excluded Entities are strictly prohibited from using, accessing, executing,
+copying, modifying, merging, publishing, distributing, sublicensing, evaluating,
+benchmarking, scraping, ingesting, training or fine-tuning any machine learning
+or AI model on, or selling copies of the Software or any derivative works
+thereof, whether directly or indirectly, for commercial or non-commercial
+purposes.
+
+For purposes of this License, an "Eligible Person" means any natural person or
+legal entity that is NOT an Excluded Entity. Any purported sublicense, transfer,
+or grant of rights by an Eligible Person to an Excluded Entity is void.
+
+3. Disclaimer of Warranty and Limitation of Liability
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -129,6 +129,7 @@ class AsrRouter(
     private val pipeFactory: () -> Pair<ParcelFileDescriptor, ParcelFileDescriptor>? = { createAndroidPipe() },
     private val enabledOptionalRulesProvider: () -> Set<RedactionRuleKind> = { setOf(RedactionRuleKind.EMAIL) },
     private val bufferedPcmProvider: ((voiceTxnId: Long, captureId: Long) -> ByteArray?)? = null,
+    private val bufferedPcmCleaner: ((voiceTxnId: Long, captureId: Long) -> Unit)? = null,
     private val scheduler: ScheduledExecutorService = defaultScheduler(),
 ) : AsrRouterPort {
 
@@ -293,6 +294,7 @@ class AsrRouter(
                 if (tryPostReleaseBatchFallback(session, "FINISH_AUDIO_TIMEOUT")) return@schedule
                 if (session.terminated.compareAndSet(false, true)) {
                     sessions.remove(sessionKey(voiceTxnId, captureId), session)
+                    bufferedPcmCleaner?.invoke(voiceTxnId, captureId)
                     session.listener.onIncompleteOrFailed(
                         voiceTxnId,
                         captureId,
@@ -311,6 +313,7 @@ class AsrRouter(
         val session = sessions.remove(key) ?: return
         if (!session.terminated.compareAndSet(false, true)) return
         session.deadlineFuture?.cancel(false)
+        bufferedPcmCleaner?.invoke(voiceTxnId, captureId)
         transport.cancelSession(session.currentScope, voiceTxnId, captureId)
     }
 
@@ -399,6 +402,7 @@ class AsrRouter(
                 if (!session.terminated.compareAndSet(false, true)) return
                 session.deadlineFuture?.cancel(false)
                 sessions.remove(key, session)
+                bufferedPcmCleaner?.invoke(voiceTxnId, captureId)
                 session.listener.onFinal(voiceTxnId, captureId, finalText, readyMonotonicMs)
             }
 
@@ -411,6 +415,7 @@ class AsrRouter(
                 if (!session.terminated.compareAndSet(false, true)) return
                 session.deadlineFuture?.cancel(false)
                 sessions.remove(key, session)
+                bufferedPcmCleaner?.invoke(voiceTxnId, captureId)
                 session.listener.onIncompleteOrFailed(
                     voiceTxnId,
                     captureId,

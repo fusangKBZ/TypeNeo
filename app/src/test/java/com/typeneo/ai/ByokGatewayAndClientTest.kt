@@ -53,7 +53,7 @@ class ByokGatewayAndClientTest {
         val gateway = ByokGateway(vault = vault, legacyRevocationStore = revocationStore)
         val ids = gateway.listProviders().map { it.id }.toSet()
         assertEquals(
-            setOf("deepseek", "antdigital", "doubao", "zhipu", "minimax", "siliconflow", "dashscope", "doubao_asr"),
+            setOf("deepseek", "antdigital", "doubao", "zhipu", "minimax", "siliconflow", "dashscope", "doubao_asr", "xfyun_asr"),
             ids,
         )
         assertTrue(gateway.listProviders().all { it.isBuiltinPreset })

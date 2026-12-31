@@ -56,6 +56,23 @@ DOMAIN_WEIGHTS_WITH_GOV = {
     "gov_admin": 0.10,
 }
 
+DOMAIN_WEIGHTS_COLLOQUIAL_V6 = {
+    "real_dialogue": 0.30,
+    "social_colloquial": 0.15,
+    "wiki": 0.15,
+    "tech_web": 0.15,
+    "news": 0.15,
+    "gov_admin": 0.10,
+}
+
+COLLOQUIAL_AI_BOILERPLATE_RE = re.compile(
+    r"(作为一个人工智能|作为人工智能|作为AI|您好根据您|根据您的问题|综上所述|希望以上回答|希望对您有所|以下是为您|很高兴为您解答|请注意我是一个)"
+)
+COLLOQUIAL_SPAM_RE = re.compile(
+    r"(加微信|加我微信|刷单|点击链接|关注公众号|私信领|免费领取|扫码添加|扣扣群)"
+)
+COLLOQUIAL_CHAR_SPAM_RE = re.compile(r"(.)\1{4,}")
+
 GOV_ADMIN_HINT_RE = re.compile(
     r"(政策|政府|治理|规范|实施|方案|机制|部门|会议|通知|审批|执法|监管|评估|报告|"
     r"责任|整改|台账|督查|依法|政务|基层|服务|协同|保障|制度|改革|条例|办法|意见)"
@@ -63,6 +80,22 @@ GOV_ADMIN_HINT_RE = re.compile(
 
 # Verified ungated streaming HuggingFace datasets & exact column names
 DOMAIN_SOURCES = {
+    "real_dialogue": [
+        ("silver/lccc", None, "auto_dialog"),
+        ("lorinma/Slim-LCCC-zh", None, "auto_dialog"),
+        ("thu-coai/lccc", "base", "auto_dialog"),
+        ("FradSer/OpenSubtitles-en-zh-cn-20m", None, "auto_zh"),
+        ("Helsinki-NLP/open_subtitles", "en-zh_cn", "translation.zh_cn"),
+        ("LooksJuicy/ruozhiba", None, "instruction"),
+    ],
+    "social_colloquial": [
+        ("wangrui6/Zhihu-KOL", None, "RESPONSE"),
+        ("bzb2023/Zhihu-KOL-More-Than-100-Upvotes", None, "RESPONSE"),
+        ("vilarin/weibo-2014", None, "auto_text"),
+        ("seamew/ChnSentiCorp", None, "text"),
+        ("YeungNLP/firefly-train-1.1M", None, "input"),
+        ("BelleGroup/train_0.5M_CN", None, "instruction"),
+    ],
     "wiki": [
         ("pleisto/wikipedia-cn-20230720-filtered", None, "completion"),
         ("wikimedia/wikipedia", "20231101.zh", "text"),
@@ -112,6 +145,84 @@ def _minhash_sig(t: str, n: int = 5) -> tuple[int, ...]:
 
 def _has_pii(text: str) -> bool:
     return any(p.search(text) for p in PII_PATTERNS)
+
+
+def _is_low_quality_colloquial(text: str) -> bool:
+    return bool(
+        COLLOQUIAL_AI_BOILERPLATE_RE.search(text)
+        or COLLOQUIAL_SPAM_RE.search(text)
+        or COLLOQUIAL_CHAR_SPAM_RE.search(text)
+    )
+
+
+def _extract_texts_from_row(row: dict, field_spec: str) -> list[str]:
+    """Extract raw text strings from heterogeneous HuggingFace dataset schemas."""
+    if not isinstance(row, dict):
+        return []
+    if "." in field_spec:
+        cur = row
+        for part in field_spec.split("."):
+            if not isinstance(cur, dict):
+                return []
+            cur = cur.get(part)
+        return [str(cur)] if isinstance(cur, str) and cur else []
+    if field_spec == "auto_dialog":
+        for key in ("conversation", "dialog", "dialogue", "turns", "utterances"):
+            val = row.get(key)
+            if isinstance(val, list):
+                out = []
+                for item in val:
+                    if isinstance(item, str) and item.strip():
+                        out.append(item)
+                    elif isinstance(item, dict):
+                        txt = item.get("text") or item.get("content") or item.get("value")
+                        if isinstance(txt, str) and txt.strip():
+                            out.append(txt)
+                if out:
+                    return out
+        for key in ("conversations", "messages"):
+            val = row.get(key)
+            if isinstance(val, list):
+                out = []
+                for item in val:
+                    if not isinstance(item, dict):
+                        continue
+                    role = str(item.get("role") or item.get("from") or "").lower()
+                    if role in ("system",):
+                        continue
+                    txt = item.get("content") or item.get("value") or item.get("text")
+                    if isinstance(txt, str) and txt.strip():
+                        out.append(txt)
+                if out:
+                    return out
+        for key in ("text", "output", "input", "instruction"):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                return [val]
+        return []
+    if field_spec == "auto_zh":
+        for key in ("zh_cn", "zh", "target", "tgt", "chinese", "translation", "text"):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                return [val]
+            if isinstance(val, dict):
+                for sub in ("zh_cn", "zh", "cn"):
+                    sv = val.get(sub)
+                    if isinstance(sv, str) and sv.strip():
+                        return [sv]
+        return []
+    if field_spec == "auto_text":
+        for key in ("text", "content", "review", "weibo", "comment", "sentence"):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                return [val]
+        return []
+    val = row.get(field_spec)
+    if isinstance(val, str) and val.strip():
+        return [val]
+    if isinstance(val, list):
+        return [str(x) for x in val if isinstance(x, str) and x.strip()]
+    return []
 
 
 def _index_forbidden_text(
@@ -200,25 +311,35 @@ def collect_mixed_corpus(
     min_len: int = 4,
     max_len: int = 48,
     include_gov_admin: bool = False,
+    profile: str = "default",
+    local_seed_dict_dir: Path | None = None,
 ) -> tuple[list[str], dict[str, object]]:
     from datasets import load_dataset
 
     t0 = time.time()
     eval_paths = [eval_dataset_path] if isinstance(eval_dataset_path, (str, Path)) else list(eval_dataset_path)
     forb_sha, forb_8g, forb_sub_by_len, forb_sigs = build_forbidden_index(eval_paths)
-    active_weights = DOMAIN_WEIGHTS_WITH_GOV if include_gov_admin else DOMAIN_WEIGHTS
+    if profile == "colloquial_v6":
+        active_weights = DOMAIN_WEIGHTS_COLLOQUIAL_V6
+    elif include_gov_admin:
+        active_weights = DOMAIN_WEIGHTS_WITH_GOV
+    else:
+        active_weights = DOMAIN_WEIGHTS
     seen_global: set[str] = set()
     sentences: list[str] = []
     stats: dict[str, object] = {
         "total_target": total_samples,
+        "profile": profile,
         "eval_datasets_excluded": [str(p) for p in eval_paths],
         "domain_weights": active_weights,
-        "include_gov_admin": bool(include_gov_admin),
+        "include_gov_admin": bool(include_gov_admin or profile == "colloquial_v6"),
         "domain_collected": {},
         "domain_sources_used": {},
         "filtered_leaked": 0,
         "filtered_pii": 0,
         "filtered_dup": 0,
+        "filtered_low_quality": 0,
+        "local_seed_added": 0,
         "forbidden_short_sub_buckets": {str(k): len(v) for k, v in sorted(forb_sub_by_len.items())},
         "forbidden_8gram_count": len(forb_8g),
         "forbidden_sha_count": len(forb_sha),
@@ -228,6 +349,7 @@ def collect_mixed_corpus(
         target_n = int(round(total_samples * weight))
         collected = 0
         used_sources: list[str] = []
+        is_colloquial_dom = domain in ("real_dialogue", "social_colloquial")
         for repo_id, cfg, field_name in DOMAIN_SOURCES[domain]:
             if collected >= target_n:
                 break
@@ -240,27 +362,33 @@ def collect_mixed_corpus(
                 )
                 used_sources.append(label)
                 for row in ds:
-                    raw_text = str(row.get(field_name, "") or "")
-                    if not raw_text:
+                    raw_texts = _extract_texts_from_row(row, field_name)
+                    if not raw_texts:
                         continue
-                    for m in CLAUSE_RE.finditer(raw_text):
-                        s = m.group(0)
-                        if not (min_len <= len(s) <= max_len):
-                            continue
-                        if domain == "gov_admin" and not GOV_ADMIN_HINT_RE.search(s):
-                            continue
-                        if _has_pii(s):
-                            stats["filtered_pii"] += 1
-                            continue
-                        if s in seen_global:
-                            stats["filtered_dup"] += 1
-                            continue
-                        if is_leaked(s, forb_sha, forb_8g, forb_sub_by_len, forb_sigs):
-                            stats["filtered_leaked"] += 1
-                            continue
-                        seen_global.add(s)
-                        sentences.append(s)
-                        collected += 1
+                    for raw_text in raw_texts:
+                        for m in CLAUSE_RE.finditer(raw_text):
+                            s = m.group(0)
+                            if not (min_len <= len(s) <= max_len):
+                                continue
+                            if domain == "gov_admin" and not GOV_ADMIN_HINT_RE.search(s):
+                                continue
+                            if is_colloquial_dom and _is_low_quality_colloquial(s):
+                                stats["filtered_low_quality"] += 1
+                                continue
+                            if _has_pii(s):
+                                stats["filtered_pii"] += 1
+                                continue
+                            if s in seen_global:
+                                stats["filtered_dup"] += 1
+                                continue
+                            if is_leaked(s, forb_sha, forb_8g, forb_sub_by_len, forb_sigs):
+                                stats["filtered_leaked"] += 1
+                                continue
+                            seen_global.add(s)
+                            sentences.append(s)
+                            collected += 1
+                            if collected >= target_n:
+                                break
                         if collected >= target_n:
                             break
                     if collected >= target_n:
@@ -270,7 +398,36 @@ def collect_mixed_corpus(
                 continue
         stats["domain_collected"][domain] = collected
         stats["domain_sources_used"][domain] = used_sources
-        print(f"[corpus] {domain:10s}: collected {collected:,}/{target_n:,} from {used_sources}", flush=True)
+        print(f"[corpus] {domain:18s}: collected {collected:,}/{target_n:,} from {used_sources}", flush=True)
+
+    # Optional local seed dict clauses (strictly anti-leakage filtered, capped at 50k)
+    if local_seed_dict_dir is not None and local_seed_dict_dir.is_dir():
+        seed_added = 0
+        seed_cap = 50_000
+        for txt_path in sorted(local_seed_dict_dir.glob("*.txt")):
+            if seed_added >= seed_cap:
+                break
+            try:
+                for line in txt_path.read_text(encoding="utf-8").splitlines():
+                    if seed_added >= seed_cap:
+                        break
+                    w = line.split("\t", 1)[0].strip()
+                    if not (min_len <= len(w) <= max_len):
+                        continue
+                    if not re.fullmatch(r"[\u4e00-\u9fff]+", w):
+                        continue
+                    if w in seen_global:
+                        continue
+                    if is_leaked(w, forb_sha, forb_8g, forb_sub_by_len, forb_sigs):
+                        stats["filtered_leaked"] += 1
+                        continue
+                    seen_global.add(w)
+                    sentences.append(w)
+                    seed_added += 1
+            except Exception as exc:
+                print(f"[warn] local seed {txt_path.name} skipped: {exc}", flush=True)
+        stats["local_seed_added"] = seed_added
+        print(f"[corpus] local_seed_dicts  : added {seed_added:,} clean entries", flush=True)
 
     stats["total_collected"] = len(sentences)
     stats["elapsed_sec"] = round(time.time() - t0, 2)
@@ -295,6 +452,18 @@ def main() -> int:
         default=False,
         help="Include gov_admin domain slice (10%) using DOMAIN_WEIGHTS_WITH_GOV",
     )
+    parser.add_argument(
+        "--profile",
+        choices=("default", "colloquial_v6"),
+        default="default",
+        help="Corpus domain profile: 'default' or 'colloquial_v6' (45% real dialogue/social)",
+    )
+    parser.add_argument(
+        "--local-seed-dict-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of TSV dict .txt files for anti-leakage-filtered seed clauses",
+    )
     parser.add_argument("--out-txt", type=Path, required=True)
     parser.add_argument("--out-stats", type=Path, required=True)
     parser.add_argument("--total-samples", type=int, default=500000)
@@ -311,6 +480,8 @@ def main() -> int:
         args.total_samples,
         all_eval_paths,
         include_gov_admin=args.include_gov_admin,
+        profile=args.profile,
+        local_seed_dict_dir=args.local_seed_dict_dir,
     )
     args.out_txt.parent.mkdir(parents=True, exist_ok=True)
     args.out_stats.parent.mkdir(parents=True, exist_ok=True)

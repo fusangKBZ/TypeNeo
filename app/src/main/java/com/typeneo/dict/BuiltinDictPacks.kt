@@ -1,10 +1,11 @@
 package com.typeneo.dict
 
 /**
- * Bundled opt-in domain dictionary packs shipped under `app/src/main/assets/builtin_dicts/`.
+ * Bundled domain dictionary packs shipped under `app/src/main/assets/builtin_dicts/`.
  *
- * All packs are **default OFF**: the underlying `TNSHD1` shard is compiled and mounted only on
- * first user toggle ON, then toggled via `rustCore.setShardEnabled()` without recompiling.
+ * Packs with `defaultEnabled = true` (currently `daily_colloquial`) are compiled and mounted
+ * automatically once on first startup, guarded by a `.automounted` sentinel so explicit user
+ * toggle-off is never overridden. All other packs remain **default OFF**.
  */
 data class BuiltinDictPack(
     val id: String,
@@ -12,6 +13,7 @@ data class BuiltinDictPack(
     val subtitle: String,
     val assetPath: String,
     val approxCountLabel: String,
+    val defaultEnabled: Boolean = false,
 ) {
     val shardFileName: String
         get() = "builtin_$id.tnshd1"
@@ -19,6 +21,14 @@ data class BuiltinDictPack(
 
 object BuiltinDictCatalog {
     val packs: List<BuiltinDictPack> = listOf(
+        BuiltinDictPack(
+            id = "daily_colloquial",
+            name = "日常口语与高频生活",
+            subtitle = "高频口语短句、职场沟通、餐饮外卖、日常出行与现代生活表达（默认开启）",
+            assetPath = "builtin_dicts/builtin_daily_colloquial.txt",
+            approxCountLabel = "约 3,900 词",
+            defaultEnabled = true,
+        ),
         BuiltinDictPack(
             id = "thuocl_it",
             name = "科技与互联网（THUOCL IT）",

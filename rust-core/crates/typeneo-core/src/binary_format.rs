@@ -2,7 +2,11 @@
 //! All multi-byte integers and IEEE-754 floats are little-endian; all sections are 8-byte aligned.
 
 use crate::xiaohe_table::{encode_14key_seq, LayoutId};
+use memmap2::{Mmap, MmapOptions};
 use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::path::Path;
+use std::sync::Arc;
 use thiserror::Error;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -1734,6 +1738,674 @@ pub fn decode_tnbak_tlv(buf: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, BinaryFormatEr
         ));
     }
     Ok(out)
+}
+
+// ==================== 6. Zero-Copy Mmap Backends (TNDAT1 / TNGM1) ====================
+
+fn verify_mmap_sha256(bytes: &[u8], expected_sha256: Option<&str>) -> Result<(), BinaryFormatError> {
+    let Some(expected) = expected_sha256 else {
+        return Ok(());
+    };
+    let trimmed = expected.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let actual_bytes = hasher.finalize();
+    let mut actual_hex = String::with_capacity(64);
+    for b in actual_bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut actual_hex, "{b:02x}");
+    }
+    if !actual_hex.eq_ignore_ascii_case(trimmed) {
+        return Err(BinaryFormatError::InvalidField(format!(
+            "sha256 mismatch: expected {trimmed}, got {actual_hex}"
+        )));
+    }
+    Ok(())
+}
+
+/// Zero-copy view of a single `TNDAT1` word entry backed by either an owned `TndatFile` or `MmapTndat`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TndatWordEntryRef<'a> {
+    pub word_id: u32,
+    pub text: &'a str,
+    pub syllable_count: u8,
+    pub base_log_prob_ln: f32,
+    pub source_flags: u32,
+    pub allowed_flows: u32,
+}
+
+impl<'a> From<&'a TndatWordEntry> for TndatWordEntryRef<'a> {
+    #[inline]
+    fn from(e: &'a TndatWordEntry) -> Self {
+        Self {
+            word_id: e.word_id,
+            text: e.text.as_str(),
+            syllable_count: e.syllable_count,
+            base_log_prob_ln: e.base_log_prob_ln,
+            source_flags: e.source_flags,
+            allowed_flows: e.allowed_flows,
+        }
+    }
+}
+
+/// Read-only memory-mapped `TNDAT1` dictionary (zero heap `String` duplication).
+#[derive(Clone)]
+pub struct MmapTndat {
+    mmap: Arc<Mmap>,
+    pub common: CommonHeader,
+    pub vocab_size: u32,
+    pub unk_word_id: u32,
+    syllable_count: u32,
+    dat_node_count: u32,
+    posting_index_count: u32,
+    posting_word_ids_count: usize,
+    dat_base_offset: usize,
+    dat_check_offset: usize,
+    posting_index_offset: usize,
+    posting_word_ids_offset: usize,
+    word_entries_offset: usize,
+    string_pool_offset: usize,
+    use_indirect: bool,
+}
+
+impl std::fmt::Debug for MmapTndat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmapTndat")
+            .field("vocab_size", &self.vocab_size)
+            .field("dat_node_count", &self.dat_node_count)
+            .field("posting_index_count", &self.posting_index_count)
+            .field("use_indirect", &self.use_indirect)
+            .field("len_bytes", &self.mmap.len())
+            .finish()
+    }
+}
+
+impl MmapTndat {
+    pub fn open_and_verify(
+        path: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<Self, BinaryFormatError> {
+        let file = File::open(path)
+            .map_err(|e| BinaryFormatError::InvalidField(format!("open failed: {e}")))?;
+        let mmap = unsafe { MmapOptions::new().map(&file) }
+            .map_err(|e| BinaryFormatError::InvalidField(format!("mmap failed: {e}")))?;
+        let buf: &[u8] = &mmap;
+        verify_mmap_sha256(buf, expected_sha256)?;
+
+        let common = CommonHeader::parse(buf, MAGIC_TNDAT1, TNDAT1_HEADER_SIZE, 0x01)?;
+        let vocab_size = read_u32(buf, 0x40)?;
+        let unk_word_id = read_u32(buf, 0x44)?;
+        let syllable_count = read_u32(buf, 0x48)?;
+        let dat_node_count = read_u32(buf, 0x4C)?;
+        let posting_index_count = read_u32(buf, 0x50)?;
+        let syllable_table_offset = read_u64(buf, 0x58)?;
+        let dat_base_offset = read_u64(buf, 0x60)?;
+        let dat_check_offset = read_u64(buf, 0x68)?;
+        let posting_index_offset = read_u64(buf, 0x70)?;
+        let posting_word_ids_offset = read_u64(buf, 0x78)?;
+        let word_entries_offset = read_u64(buf, 0x80)?;
+        let string_pool_offset = read_u64(buf, 0x88)?;
+
+        for off in [
+            syllable_table_offset,
+            dat_base_offset,
+            dat_check_offset,
+            posting_index_offset,
+            word_entries_offset,
+            string_pool_offset,
+        ] {
+            check_align8(off)?;
+        }
+        let use_indirect = common.flags & 0x01 != 0;
+        if use_indirect {
+            check_align8(posting_word_ids_offset)?;
+        } else if posting_word_ids_offset != 0 {
+            return Err(BinaryFormatError::InvalidField(
+                "posting_word_ids_offset must be 0 when flags & 0x01 == 0".into(),
+            ));
+        }
+
+        let check_range = |off: u64, count: usize, stride: usize| -> Result<usize, BinaryFormatError> {
+            let start = usize::try_from(off).map_err(|_| {
+                BinaryFormatError::InvalidField("section offset overflow".into())
+            })?;
+            let bytes = count.checked_mul(stride).ok_or_else(|| {
+                BinaryFormatError::InvalidField("section length overflow".into())
+            })?;
+            let end = start.checked_add(bytes).ok_or_else(|| {
+                BinaryFormatError::InvalidField("section end overflow".into())
+            })?;
+            if end > buf.len() {
+                return Err(BinaryFormatError::Truncated {
+                    expected: end,
+                    actual: buf.len(),
+                });
+            }
+            Ok(start)
+        };
+
+        let _ = check_range(syllable_table_offset, syllable_count as usize, 4)?;
+        let dat_base_off = check_range(dat_base_offset, dat_node_count as usize, 4)?;
+        let dat_check_off = check_range(dat_check_offset, dat_node_count as usize, 4)?;
+        let posting_idx_off =
+            check_range(posting_index_offset, posting_index_count as usize, TNDAT1_POSTING_INDEX_SIZE)?;
+        let word_entries_off =
+            check_range(word_entries_offset, vocab_size as usize, TNDAT1_WORD_ENTRY_SIZE)?;
+
+        let mut posting_word_ids_count = 0usize;
+        let posting_ids_off = if use_indirect {
+            let mut needed = 0usize;
+            for i in 0..posting_index_count as usize {
+                let off = posting_idx_off + i * TNDAT1_POSTING_INDEX_SIZE;
+                let p_off = usize::try_from(read_u64(buf, off)?).map_err(|_| {
+                    BinaryFormatError::InvalidField("posting_index.offset overflow".into())
+                })?;
+                let p_cnt = read_u32(buf, off + 8)? as usize;
+                let end = p_off.checked_add(p_cnt).ok_or_else(|| {
+                    BinaryFormatError::InvalidField("posting_index range overflow".into())
+                })?;
+                needed = needed.max(end);
+            }
+            posting_word_ids_count = needed;
+            check_range(posting_word_ids_offset, needed, 4)?
+        } else {
+            0usize
+        };
+
+        let pool_start = usize::try_from(string_pool_offset).map_err(|_| {
+            BinaryFormatError::InvalidField("string_pool_offset overflow".into())
+        })?;
+        if pool_start > buf.len() {
+            return Err(BinaryFormatError::Truncated {
+                expected: pool_start,
+                actual: buf.len(),
+            });
+        }
+        let pool = &buf[pool_start..];
+        for i in 0..vocab_size as usize {
+            let off = word_entries_off + i * TNDAT1_WORD_ENTRY_SIZE;
+            let utf8_offset = read_u32(buf, off + 4)? as usize;
+            let utf8_len = read_u16(buf, off + 8)? as usize;
+            let text_end = utf8_offset
+                .checked_add(utf8_len)
+                .ok_or(BinaryFormatError::InvalidUtf8)?;
+            let text_bytes = pool
+                .get(utf8_offset..text_end)
+                .ok_or(BinaryFormatError::InvalidUtf8)?;
+            std::str::from_utf8(text_bytes).map_err(|_| BinaryFormatError::InvalidUtf8)?;
+        }
+
+        #[cfg(unix)]
+        {
+            let _ = unsafe { mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+
+        Ok(Self {
+            mmap: Arc::new(mmap),
+            common,
+            vocab_size,
+            unk_word_id,
+            syllable_count,
+            dat_node_count,
+            posting_index_count,
+            posting_word_ids_count,
+            dat_base_offset: dat_base_off,
+            dat_check_offset: dat_check_off,
+            posting_index_offset: posting_idx_off,
+            posting_word_ids_offset: posting_ids_off,
+            word_entries_offset: word_entries_off,
+            string_pool_offset: pool_start,
+            use_indirect,
+        })
+    }
+
+    pub fn advise_dontneed(&self) {
+        #[cfg(unix)]
+        {
+            let _ = unsafe { self.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+    }
+
+    #[inline]
+    pub fn is_empty_dat(&self) -> bool {
+        self.dat_node_count == 0
+    }
+
+    #[inline]
+    pub fn dat_len(&self) -> usize {
+        self.dat_node_count as usize
+    }
+
+    #[inline]
+    pub fn use_indirect(&self) -> bool {
+        self.use_indirect
+    }
+
+    #[inline]
+    pub fn word_entry_count(&self) -> usize {
+        self.vocab_size as usize
+    }
+
+    #[inline]
+    pub fn syllable_count(&self) -> u32 {
+        self.syllable_count
+    }
+
+    #[inline]
+    pub fn dat_base(&self, idx: usize) -> Option<i32> {
+        if idx >= self.dat_node_count as usize {
+            return None;
+        }
+        let off = self.dat_base_offset + idx * 4;
+        let bytes: [u8; 4] = self.mmap.get(off..off + 4)?.try_into().ok()?;
+        Some(i32::from_le_bytes(bytes))
+    }
+
+    #[inline]
+    pub fn dat_check(&self, idx: usize) -> Option<i32> {
+        if idx >= self.dat_node_count as usize {
+            return None;
+        }
+        let off = self.dat_check_offset + idx * 4;
+        let bytes: [u8; 4] = self.mmap.get(off..off + 4)?.try_into().ok()?;
+        Some(i32::from_le_bytes(bytes))
+    }
+
+    #[inline]
+    pub fn posting_index(&self, idx: usize) -> Option<TndatPostingIndex> {
+        if idx >= self.posting_index_count as usize {
+            return None;
+        }
+        let off = self.posting_index_offset + idx * TNDAT1_POSTING_INDEX_SIZE;
+        let buf = self.mmap.as_ref();
+        let offset = u64::from_le_bytes(buf.get(off..off + 8)?.try_into().ok()?);
+        let count = u32::from_le_bytes(buf.get(off + 8..off + 12)?.try_into().ok()?);
+        Some(TndatPostingIndex { offset, count })
+    }
+
+    #[inline]
+    pub fn posting_word_id(&self, idx: usize) -> Option<u32> {
+        if !self.use_indirect || idx >= self.posting_word_ids_count {
+            return None;
+        }
+        let off = self.posting_word_ids_offset + idx * 4;
+        let bytes: [u8; 4] = self.mmap.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    #[inline]
+    pub fn word_entry_ref(&self, idx: usize) -> Option<TndatWordEntryRef<'_>> {
+        if idx >= self.vocab_size as usize {
+            return None;
+        }
+        let off = self.word_entries_offset + idx * TNDAT1_WORD_ENTRY_SIZE;
+        let buf = self.mmap.as_ref();
+        let word_id = u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?);
+        let utf8_offset = u32::from_le_bytes(buf.get(off + 4..off + 8)?.try_into().ok()?) as usize;
+        let utf8_len = u16::from_le_bytes(buf.get(off + 8..off + 10)?.try_into().ok()?) as usize;
+        let syllable_count = *buf.get(off + 10)?;
+        let base_log_prob_ln =
+            f32::from_bits(u32::from_le_bytes(buf.get(off + 12..off + 16)?.try_into().ok()?));
+        let source_flags = u32::from_le_bytes(buf.get(off + 16..off + 20)?.try_into().ok()?);
+        let allowed_flows = u32::from_le_bytes(buf.get(off + 20..off + 24)?.try_into().ok()?);
+        let text_start = self.string_pool_offset.checked_add(utf8_offset)?;
+        let text_end = text_start.checked_add(utf8_len)?;
+        let text = std::str::from_utf8(buf.get(text_start..text_end)?).ok()?;
+        Some(TndatWordEntryRef {
+            word_id,
+            text,
+            syllable_count,
+            base_log_prob_ln,
+            source_flags,
+            allowed_flows,
+        })
+    }
+}
+
+/// Read-only memory-mapped `TNGM1` N-gram language model (zero-copy direct lookup & dequantization).
+#[derive(Clone)]
+pub struct MmapTngm {
+    mmap: Arc<Mmap>,
+    pub common: CommonHeader,
+    pub order: u8,
+    pub quant_mode: TngmQuantMode,
+    pub vocab_size: u32,
+    pub unk_word_id: u32,
+    pub bos_word_id: u32,
+    pub eos_word_id: u32,
+    quant_params: Vec<TngmQuantParams>,
+    order_offsets: [usize; 5],
+    order_counts: [u64; 5],
+    order_slot_counts: [usize; 5],
+    is_hash: bool,
+}
+
+impl std::fmt::Debug for MmapTngm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmapTngm")
+            .field("order", &self.order)
+            .field("quant_mode", &self.quant_mode)
+            .field("vocab_size", &self.vocab_size)
+            .field("is_hash", &self.is_hash)
+            .field("len_bytes", &self.mmap.len())
+            .finish()
+    }
+}
+
+impl MmapTngm {
+    pub fn advise_dontneed(&self) {
+        #[cfg(unix)]
+        {
+            let _ = unsafe { self.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+    }
+
+    pub fn open_and_verify(
+        path: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<Self, BinaryFormatError> {
+        let file = File::open(path)
+            .map_err(|e| BinaryFormatError::InvalidField(format!("open failed: {e}")))?;
+        let mmap = unsafe { MmapOptions::new().map(&file) }
+            .map_err(|e| BinaryFormatError::InvalidField(format!("mmap failed: {e}")))?;
+        let buf: &[u8] = &mmap;
+        verify_mmap_sha256(buf, expected_sha256)?;
+
+        let common = CommonHeader::parse(buf, MAGIC_TNGM1, TNGM1_HEADER_SIZE, 0x01)?;
+        let order = read_u8(buf, 0x40)?;
+        if !(2..=5).contains(&order) {
+            return Err(BinaryFormatError::InvalidField(format!(
+                "invalid TNGM1 order: {order}"
+            )));
+        }
+        let quant_mode = TngmQuantMode::from_u8(read_u8(buf, 0x41)?)?;
+        let vocab_size = read_u32(buf, 0x44)?;
+        let unk_word_id = read_u32(buf, 0x48)?;
+        let bos_word_id = read_u32(buf, 0x4C)?;
+        let eos_word_id = read_u32(buf, 0x50)?;
+
+        let mut order_counts = [0u64; 5];
+        let mut raw_slots = [0u64; 5];
+        let mut raw_offsets = [0u64; 5];
+        for i in 0..5 {
+            order_counts[i] = read_u64(buf, 0x58 + i * 8)?;
+            raw_slots[i] = read_u64(buf, 0x80 + i * 8)?;
+            raw_offsets[i] = read_u64(buf, 0xA8 + i * 8)?;
+        }
+        let quant_table_offset = read_u64(buf, 0xD0)?;
+
+        let needs_quant = matches!(
+            quant_mode,
+            TngmQuantMode::Q16Ln
+                | TngmQuantMode::Q8Ln
+                | TngmQuantMode::Q16Log10
+                | TngmQuantMode::Q8Log10
+        );
+        let mut quant_params = Vec::new();
+        if needs_quant {
+            check_align8(quant_table_offset)?;
+            for i in 0..order as usize {
+                let off = usize::try_from(quant_table_offset)
+                    .ok()
+                    .and_then(|base| base.checked_add(i * 16))
+                    .ok_or_else(|| BinaryFormatError::InvalidField("quant offset overflow".into()))?;
+                quant_params.push(TngmQuantParams {
+                    prob_min: read_f32(buf, off)?,
+                    prob_scale: read_f32(buf, off + 4)?,
+                    bow_min: read_f32(buf, off + 8)?,
+                    bow_scale: read_f32(buf, off + 12)?,
+                });
+            }
+        }
+
+        if order_counts[0] != vocab_size as u64 || raw_slots[0] != vocab_size as u64 {
+            return Err(BinaryFormatError::InvalidField(
+                "TNGM1 order 1 counts must equal vocab_size".into(),
+            ));
+        }
+        check_align8(raw_offsets[0])?;
+        let uni_stride = match quant_mode {
+            TngmQuantMode::F32Ln | TngmQuantMode::F32Log10 => 8usize,
+            TngmQuantMode::Q16Ln | TngmQuantMode::Q16Log10 => 4usize,
+            TngmQuantMode::Q8Ln | TngmQuantMode::Q8Log10 => 2usize,
+        };
+        let mut order_offsets = [0usize; 5];
+        let mut order_slot_counts = [0usize; 5];
+        order_offsets[0] = usize::try_from(raw_offsets[0])
+            .map_err(|_| BinaryFormatError::InvalidField("order 1 offset overflow".into()))?;
+        order_slot_counts[0] = vocab_size as usize;
+        let uni_end = order_offsets[0]
+            .checked_add(order_slot_counts[0].checked_mul(uni_stride).ok_or_else(|| {
+                BinaryFormatError::InvalidField("order 1 byte length overflow".into())
+            })?)
+            .ok_or_else(|| BinaryFormatError::InvalidField("order 1 end overflow".into()))?;
+        if uni_end > buf.len() {
+            return Err(BinaryFormatError::Truncated {
+                expected: uni_end,
+                actual: buf.len(),
+            });
+        }
+
+        let is_hash = common.flags & 0x01 != 0;
+        for ord in 2..=order as usize {
+            let slots = usize::try_from(raw_slots[ord - 1])
+                .map_err(|_| BinaryFormatError::InvalidField("slot_count overflow".into()))?;
+            let count = order_counts[ord - 1];
+            if is_hash && slots <= count as usize && count > 0 {
+                return Err(BinaryFormatError::InvalidField(
+                    "hash table slot_count must be > order_count".into(),
+                ));
+            }
+            if !is_hash && slots != count as usize {
+                return Err(BinaryFormatError::InvalidField(
+                    "sorted array slot_count must equal order_count".into(),
+                ));
+            }
+            check_align8(raw_offsets[ord - 1])?;
+            let base = usize::try_from(raw_offsets[ord - 1])
+                .map_err(|_| BinaryFormatError::InvalidField("order offset overflow".into()))?;
+            let end = base
+                .checked_add(slots.checked_mul(TNGM1_NGRAM_RECORD_SIZE).ok_or_else(|| {
+                    BinaryFormatError::InvalidField("order byte length overflow".into())
+                })?)
+                .ok_or_else(|| BinaryFormatError::InvalidField("order end overflow".into()))?;
+            if end > buf.len() {
+                return Err(BinaryFormatError::Truncated {
+                    expected: end,
+                    actual: buf.len(),
+                });
+            }
+            order_offsets[ord - 1] = base;
+            order_slot_counts[ord - 1] = slots;
+        }
+
+        #[cfg(unix)]
+        {
+            let _ = unsafe { mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+
+        Ok(Self {
+            mmap: Arc::new(mmap),
+            common,
+            order,
+            quant_mode,
+            vocab_size,
+            unk_word_id,
+            bos_word_id,
+            eos_word_id,
+            quant_params,
+            order_offsets,
+            order_counts,
+            order_slot_counts,
+            is_hash,
+        })
+    }
+
+    #[inline]
+    pub fn is_hash_table(&self) -> bool {
+        self.is_hash
+    }
+
+    #[inline]
+    pub fn unigram_at(&self, word_id: usize) -> Option<TngmUnigram> {
+        if word_id >= self.vocab_size as usize {
+            return None;
+        }
+        let buf = self.mmap.as_ref();
+        let uni_base = self.order_offsets[0];
+        let (raw_p, raw_b): (f64, f64) = match self.quant_mode {
+            TngmQuantMode::F32Ln | TngmQuantMode::F32Log10 => {
+                let off = uni_base + word_id * 8;
+                let p = f32::from_bits(u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())) as f64;
+                let b = f32::from_bits(u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap())) as f64;
+                (p, b)
+            }
+            TngmQuantMode::Q16Ln | TngmQuantMode::Q16Log10 => {
+                let off = uni_base + word_id * 4;
+                let qp = self.quant_params[0];
+                let pq = u16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as f64;
+                let bq = u16::from_le_bytes(buf[off + 2..off + 4].try_into().unwrap()) as f64;
+                (
+                    qp.prob_min as f64 + pq * qp.prob_scale as f64,
+                    qp.bow_min as f64 + bq * qp.bow_scale as f64,
+                )
+            }
+            TngmQuantMode::Q8Ln | TngmQuantMode::Q8Log10 => {
+                let off = uni_base + word_id * 2;
+                let qp = self.quant_params[0];
+                let pq = buf[off] as f64;
+                let bq = buf[off + 1] as f64;
+                (
+                    qp.prob_min as f64 + pq * qp.prob_scale as f64,
+                    qp.bow_min as f64 + bq * qp.bow_scale as f64,
+                )
+            }
+        };
+        Some(TngmUnigram {
+            prob_ln: self.quant_mode.scale_to_ln(raw_p),
+            bow_ln: self.quant_mode.scale_to_ln(raw_b),
+        })
+    }
+
+    #[inline]
+    fn read_slot_key(&self, ord_idx: usize, slot: usize) -> u64 {
+        let off = self.order_offsets[ord_idx] + slot * TNGM1_NGRAM_RECORD_SIZE;
+        let buf = self.mmap.as_ref();
+        u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+    }
+
+    #[inline]
+    fn decode_slot_record(&self, ord: usize, slot: usize, key: u64) -> TngmNgramRecord {
+        let ord_idx = ord - 1;
+        let off = self.order_offsets[ord_idx] + slot * TNGM1_NGRAM_RECORD_SIZE;
+        let is_highest = ord == self.order as usize;
+        let buf = self.mmap.as_ref();
+        let (raw_p, raw_b): (f64, f64) = match self.quant_mode {
+            TngmQuantMode::F32Ln | TngmQuantMode::F32Log10 => {
+                let p = f32::from_bits(u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap())) as f64;
+                let b = if !is_highest {
+                    f32::from_bits(u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap())) as f64
+                } else {
+                    0.0
+                };
+                (p, b)
+            }
+            TngmQuantMode::Q16Ln | TngmQuantMode::Q16Log10 => {
+                let qp = self.quant_params[ord_idx];
+                let pq = u16::from_le_bytes(buf[off + 8..off + 10].try_into().unwrap()) as f64;
+                let p = qp.prob_min as f64 + pq * qp.prob_scale as f64;
+                let b = if !is_highest {
+                    let bq = u16::from_le_bytes(buf[off + 10..off + 12].try_into().unwrap()) as f64;
+                    qp.bow_min as f64 + bq * qp.bow_scale as f64
+                } else {
+                    0.0
+                };
+                (p, b)
+            }
+            TngmQuantMode::Q8Ln | TngmQuantMode::Q8Log10 => {
+                let qp = self.quant_params[ord_idx];
+                let p = qp.prob_min as f64 + (buf[off + 8] as f64) * qp.prob_scale as f64;
+                let b = if !is_highest {
+                    qp.bow_min as f64 + (buf[off + 9] as f64) * qp.bow_scale as f64
+                } else {
+                    0.0
+                };
+                (p, b)
+            }
+        };
+        TngmNgramRecord {
+            key,
+            prob_ln: self.quant_mode.scale_to_ln(raw_p),
+            bow_ln: self.quant_mode.scale_to_ln(raw_b),
+        }
+    }
+
+    #[inline]
+    pub fn lookup_key(&self, ord: usize, key: u64) -> Option<TngmNgramRecord> {
+        if ord < 2 || ord > self.order as usize {
+            return None;
+        }
+        let ord_idx = ord - 1;
+        let slots = self.order_slot_counts[ord_idx];
+        if slots == 0 {
+            return None;
+        }
+        if self.is_hash {
+            let mut idx = (key as usize) % slots;
+            for _ in 0..slots {
+                let k = self.read_slot_key(ord_idx, idx);
+                if k == key {
+                    return Some(self.decode_slot_record(ord, idx, k));
+                }
+                if k == TNGM1_EMPTY_SENTINEL {
+                    return None;
+                }
+                idx += 1;
+                if idx == slots {
+                    idx = 0;
+                }
+            }
+            None
+        } else {
+            let mut lo = 0usize;
+            let mut hi = slots;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let k = self.read_slot_key(ord_idx, mid);
+                match k.cmp(&key) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => return Some(self.decode_slot_record(ord, mid, k)),
+                }
+            }
+            None
+        }
+    }
+
+    pub fn for_each_bigram(&self, mut f: impl FnMut(TngmNgramRecord)) {
+        if self.order < 2 {
+            return;
+        }
+        let slots = self.order_slot_counts[1];
+        for i in 0..slots {
+            let key = self.read_slot_key(1, i);
+            if self.is_hash && key == TNGM1_EMPTY_SENTINEL {
+                continue;
+            }
+            f(self.decode_slot_record(2, i, key));
+        }
+    }
+
+    pub fn order_count(&self, ord: usize) -> u64 {
+        if (1..=5).contains(&ord) {
+            self.order_counts[ord - 1]
+        } else {
+            0
+        }
+    }
 }
 
 #[cfg(test)]

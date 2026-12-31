@@ -89,6 +89,46 @@ class AiGatewayRoutingStore(
 
     fun askAiEffort(): String = _state.value.askAiEffort
 
+    /**
+     * Atomically replaces primary model overrides, fallback targets, and Ask AI reasoning effort
+     * (used by `.tnaicfg` encrypted portability import).
+     */
+    fun replaceRoutingConfig(
+        primaryModelOverrides: Map<AiScene, String>,
+        fallbacks: Map<AiScene, SceneModelTarget>,
+        askAiEffort: String,
+        retainCachedModelProviderIds: Set<String>? = null,
+    ) {
+        synchronized(lock) {
+            val cleanOverrides = primaryModelOverrides
+                .mapNotNull { (scene, modelId) ->
+                    val cleaned = modelId.trim()
+                    if (cleaned.isNotEmpty()) scene to cleaned else null
+                }
+                .toMap()
+            val cleanFallbacks = fallbacks
+                .mapNotNull { (scene, target) ->
+                    val pid = target.providerId.trim()
+                    if (pid.isNotEmpty()) scene to SceneModelTarget(pid, target.modelId.trim()) else null
+                }
+                .toMap()
+            val validEffort = if (askAiEffort in AiGatewayCatalog.EFFORT_OPTIONS) askAiEffort else "low"
+            val nextCachedModels = if (retainCachedModelProviderIds != null) {
+                _state.value.cachedModels.filterKeys { it in retainCachedModelProviderIds }
+            } else {
+                _state.value.cachedModels
+            }
+            updateLocked(
+                _state.value.copy(
+                    primaryModelOverrides = cleanOverrides,
+                    fallbacks = cleanFallbacks,
+                    askAiEffort = validEffort,
+                    cachedModels = nextCachedModels,
+                ),
+            )
+        }
+    }
+
     fun cacheFetchedModels(providerId: String, models: List<ModelOption>) {
         synchronized(lock) {
             val deduped = linkedMapOf<String, ModelOption>()

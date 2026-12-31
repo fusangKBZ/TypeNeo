@@ -78,11 +78,17 @@ class TypeNeoImeService : InputMethodService() {
         if (pressureLevel > 0) {
             TypeNeoAppGraph.get(this).onMemoryPressure(pressureLevel)
         }
+        if (::delegate.isInitialized) {
+            delegate.onTrimMemory(level)
+        }
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
         TypeNeoAppGraph.get(this).onMemoryPressure(2)
+        if (::delegate.isInitialized) {
+            delegate.onLowMemory()
+        }
     }
 
     override fun onDestroy() {

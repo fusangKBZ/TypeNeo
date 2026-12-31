@@ -594,29 +594,31 @@ fn load_assets_from_manifest(
         .unwrap_or_else(|| Path::new(data_dir));
 
     let core_path = resolve_asset_path(base_dir, &manifest.core_dict.file);
-    let core_bytes = load_and_verify_bytes(&core_path, &manifest.core_dict.sha256)?;
-    let core_file =
-        crate::binary_format::TndatFile::decode(&core_bytes).map_err(|_| ImeCoreError::ShardLoadFailed)?;
-    if core_file.common.xiaohe_table_sha256 != expected_table_sha || core_file.unk_word_id != 0 {
-        return Err(ImeCoreError::ShardLoadFailed);
-    }
-    let core_word_count = core_file
-        .word_entries
-        .iter()
-        .filter(|e| e.syllable_count > 0)
-        .count() as u32;
-    let core = CoreDict::from_file(core_file);
-
-    let lm_path = resolve_asset_path(base_dir, &manifest.ngram_lm.file);
-    let lm_bytes = load_and_verify_bytes(&lm_path, &manifest.ngram_lm.sha256)?;
-    let lm_file =
-        TngmFile::decode(&lm_bytes).map_err(|_| ImeCoreError::ShardLoadFailed)?;
-    if lm_file.common.xiaohe_table_sha256 != expected_table_sha
-        || lm_file.order != manifest.ngram_lm.order
+    let core_mapped = crate::binary_format::MmapTndat::open_and_verify(
+        &core_path,
+        Some(manifest.core_dict.sha256.as_str()),
+    )
+    .map_err(|_| ImeCoreError::ShardLoadFailed)?;
+    if core_mapped.common.xiaohe_table_sha256 != expected_table_sha
+        || core_mapped.unk_word_id != 0
     {
         return Err(ImeCoreError::ShardLoadFailed);
     }
-    let lm = TngmLm::from_file(lm_file);
+    let core = CoreDict::from_mmap(core_mapped);
+    let core_word_count = core.active_word_count();
+
+    let lm_path = resolve_asset_path(base_dir, &manifest.ngram_lm.file);
+    let lm_mapped = crate::binary_format::MmapTngm::open_and_verify(
+        &lm_path,
+        Some(manifest.ngram_lm.sha256.as_str()),
+    )
+    .map_err(|_| ImeCoreError::ShardLoadFailed)?;
+    if lm_mapped.common.xiaohe_table_sha256 != expected_table_sha
+        || lm_mapped.order != manifest.ngram_lm.order
+    {
+        return Err(ImeCoreError::ShardLoadFailed);
+    }
+    let lm = TngmLm::from_mmap(lm_mapped);
 
     let en = if let Some(en_meta) = &manifest.en_whitelist {
         let en_path = resolve_asset_path(base_dir, &en_meta.file);
@@ -688,9 +690,70 @@ impl CoreState {
     }
 }
 
+pub const MERGED_PERSONAL_SHARD_FILENAME: &str = "ext_merged_personal.tnshd1";
+
+/// True strictly for user-imported external personal dictionary shards (`ext_*.tnshd1`),
+/// excluding core, built-in domain packs, daily hotwords, contacts, and app names.
+pub fn is_user_imported_ext_shard(shard_id: &str, source_flags: u32) -> bool {
+    if shard_id == CORE_SHARD_ID {
+        return false;
+    }
+    if (source_flags & SOURCE_EXT) == 0 || (source_flags & (SOURCE_CONTACTS | SOURCE_APPS)) != 0 {
+        return false;
+    }
+    let name = Path::new(shard_id)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(shard_id);
+    name.starts_with("ext_") && name.ends_with(".tnshd1")
+}
+
+fn collect_deduped_ext_words(
+    overlay: &OverlayTrie,
+) -> Vec<crate::user_dict::ImportedExtWordSnapshot> {
+    let mut map: std::collections::BTreeMap<(String, String), crate::user_dict::ImportedExtWordSnapshot> =
+        std::collections::BTreeMap::new();
+    for shard in overlay.shards() {
+        if !is_user_imported_ext_shard(&shard.shard_id, shard.default_source_flags) {
+            continue;
+        }
+        for e in shard.entries() {
+            if (e.source_flags & SOURCE_EXT) == 0
+                || (e.source_flags & (SOURCE_CONTACTS | SOURCE_APPS)) != 0
+            {
+                continue;
+            }
+            let key = (e.word.clone(), e.code.clone());
+            match map.get_mut(&key) {
+                Some(cur) => {
+                    if e.freq_score_ln > cur.freq_score_ln {
+                        cur.freq_score_ln = e.freq_score_ln;
+                    }
+                    cur.source_flags |= e.source_flags;
+                    cur.allowed_flows &= e.allowed_flows;
+                }
+                None => {
+                    map.insert(
+                        key,
+                        crate::user_dict::ImportedExtWordSnapshot {
+                            word: e.word.clone(),
+                            code: e.code.clone(),
+                            freq_score_ln: e.freq_score_ln,
+                            source_flags: e.source_flags,
+                            allowed_flows: e.allowed_flows,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    map.into_values().collect()
+}
+
 pub struct ExportSnapshotHandle {
     snapshot_ts_ms: u64,
     learning_snapshot: UserDict,
+    imported_ext_words: Vec<crate::user_dict::ImportedExtWordSnapshot>,
     touch_calib_json: Option<String>,
     released: Mutex<bool>,
 }
@@ -709,7 +772,19 @@ impl ExportSnapshotHandle {
     }
 }
 
-const RERANK_DEBOUNCE_MS: u64 = 45;
+const RERANK_DEBOUNCE_SHORT_MS: u64 = 50;
+const RERANK_DEBOUNCE_LONG_MS: u64 = 95;
+#[cfg(test)]
+const RERANK_DEBOUNCE_MS: u64 = RERANK_DEBOUNCE_LONG_MS;
+
+#[inline]
+fn rerank_debounce_ms_for_batch(batch: &CandidateBatch) -> u64 {
+    if batch.active_display_path.len() <= 1 {
+        RERANK_DEBOUNCE_SHORT_MS
+    } else {
+        RERANK_DEBOUNCE_LONG_MS
+    }
+}
 
 struct AsyncRerankQueue {
     pending_targets: HashMap<InputTarget, (Weak<Mutex<SessionInner>>, std::time::Instant)>,
@@ -881,7 +956,7 @@ impl AsyncRerankDispatcher {
         *guard = handle;
     }
 
-    fn notify(&self, target: InputTarget, session: Weak<Mutex<SessionInner>>) {
+    fn notify(&self, target: InputTarget, session: Weak<Mutex<SessionInner>>, debounce_ms: u64) {
         self.ensure_worker_started();
         let (lock, cvar) = &*self.queue;
         {
@@ -890,7 +965,7 @@ impl AsyncRerankDispatcher {
                 return;
             }
             let ready_at =
-                std::time::Instant::now() + std::time::Duration::from_millis(RERANK_DEBOUNCE_MS);
+                std::time::Instant::now() + std::time::Duration::from_millis(debounce_ms);
             q.pending_targets.insert(target, (session, ready_at));
         }
         cvar.notify_one();
@@ -1208,8 +1283,8 @@ impl TypeNeoCore {
                 } else {
                     rec.allowed_flows
                 };
-                overlay.mount_shard(shard);
-                overlay.set_shard_enabled(&rec.shard_id, rec.enabled);
+                overlay.mount_shard_deferred(shard);
+                overlay.set_shard_enabled_deferred(&rec.shard_id, rec.enabled);
                 shards.insert(
                     rec.shard_id.clone(),
                     ShardInfo {
@@ -1222,6 +1297,7 @@ impl TypeNeoCore {
                     },
                 );
             }
+            overlay.finish_batch_shard_changes();
         }
 
         let mut next_gen = learning.rust_gen.saturating_add(1).max(2);
@@ -1501,11 +1577,16 @@ impl TypeNeoCore {
     }
 
     pub fn on_memory_pressure(&self, level: u8) {
-        self.state
-            .lock()
-            .unwrap()
-            .rerank_scheduler
-            .on_memory_pressure(level);
+        let mut st = self.state.lock().unwrap();
+        st.rerank_scheduler.on_memory_pressure(level);
+        if level >= 1 {
+            st.overlay.advise_dontneed();
+            st.lm.advise_dontneed();
+        }
+        if level >= 2 {
+            // Release lazily rebuildable ~10-13 MB reverse association index under high memory pressure.
+            st.association_index = None;
+        }
     }
 
     pub fn list_shards(&self) -> Vec<ShardInfo> {
@@ -1753,9 +1834,11 @@ impl TypeNeoCore {
         } else {
             None
         };
+        let imported_ext_words = collect_deduped_ext_words(&st.overlay);
         Ok(Arc::new(ExportSnapshotHandle {
             snapshot_ts_ms: ts,
             learning_snapshot: st.learning.clone(),
+            imported_ext_words,
             touch_calib_json,
             released: Mutex::new(false),
         }))
@@ -1774,7 +1857,7 @@ impl TypeNeoCore {
         let kdf_params = self.state.lock().unwrap().backup_kdf_params;
         let db_json = snapshot
             .learning_snapshot
-            .to_snapshot_json()
+            .to_snapshot_json_with_ext(snapshot.imported_ext_words.clone())
             .map_err(|_| ImeCoreError::BackupFormatInvalid)?;
         let sealed = seal_tnbak(
             &passphrase,
@@ -1800,8 +1883,14 @@ impl TypeNeoCore {
         }
         let raw = std::fs::read(&src_path).map_err(|_| ImeCoreError::IoError)?;
         let decrypted = open_tnbak(&raw, &passphrase)?;
-        let incoming = UserDict::from_snapshot_json(&decrypted.rust_personal_db_json)
-            .map_err(|_| ImeCoreError::BackupFormatInvalid)?;
+        let incoming_snap: crate::user_dict::UserDictSnapshot =
+            serde_json::from_str(&decrypted.rust_personal_db_json)
+                .map_err(|_| ImeCoreError::BackupFormatInvalid)?;
+        if incoming_snap.schema_version != 1 {
+            return Err(ImeCoreError::BackupFormatInvalid);
+        }
+        let incoming_ext_words = incoming_snap.imported_ext_words.clone();
+        let incoming = UserDict::from_snapshot(incoming_snap);
 
         let mut st = self.state.lock().unwrap();
         let rust_gen = st.next_gen;
@@ -1833,6 +1922,7 @@ impl TypeNeoCore {
             } else {
                 None
             },
+            imported_ext_words: incoming_ext_words,
         };
         let stage_path = staging_file_path(&st.data_dir, &restore_id);
         let stage_bytes =
@@ -1917,6 +2007,154 @@ impl TypeNeoCore {
             st.touch_dirty = false;
         }
         st.next_gen = st.next_gen.max(rust_gen.saturating_add(1));
+
+        // Consolidate imported external personal dictionary entries into a single shard (`ext_merged_personal.tnshd1`)
+        // so migrating a `.tnbak` restores all learned + imported personal dictionaries in one pass.
+        let is_overwrite = staged_file.mode == "overwrite";
+        if (!staged_file.imported_ext_words.is_empty() || is_overwrite) && !st.data_dir.trim().is_empty() {
+            let existing_ext_ids: Vec<String> = st
+                .shards
+                .values()
+                .filter(|s| is_user_imported_ext_shard(&s.shard_id, s.source_flags))
+                .map(|s| s.shard_id.clone())
+                .collect();
+
+            let mut merged_ext: std::collections::BTreeMap<(String, String), crate::binary_format::TnshdEntry> =
+                std::collections::BTreeMap::new();
+            if !is_overwrite {
+                for e in collect_deduped_ext_words(&st.overlay) {
+                    merged_ext.insert(
+                        (e.word.clone(), e.code.clone()),
+                        crate::binary_format::TnshdEntry {
+                            code: e.code,
+                            word: e.word,
+                            freq_score_ln: e.freq_score_ln,
+                            source_flags: e.source_flags,
+                            allowed_flows: e.allowed_flows,
+                        },
+                    );
+                }
+            }
+            for e in &staged_file.imported_ext_words {
+                if e.word.is_empty() || e.code.is_empty() || e.code.len() % 2 != 0 {
+                    continue;
+                }
+                let sf = e.source_flags | SOURCE_EXT;
+                let af = crate::overlay_trie::sanitize_entry_flows(sf, e.allowed_flows);
+                let key = (e.word.clone(), e.code.clone());
+                match merged_ext.get_mut(&key) {
+                    Some(cur) => {
+                        if e.freq_score_ln > cur.freq_score_ln {
+                            cur.freq_score_ln = e.freq_score_ln;
+                        }
+                        cur.source_flags |= sf;
+                        cur.allowed_flows = crate::overlay_trie::sanitize_entry_flows(
+                            cur.source_flags,
+                            cur.allowed_flows & af,
+                        );
+                    }
+                    None => {
+                        merged_ext.insert(
+                            key,
+                            crate::binary_format::TnshdEntry {
+                                code: e.code.clone(),
+                                word: e.word.clone(),
+                                freq_score_ln: e.freq_score_ln,
+                                source_flags: sf,
+                                allowed_flows: af,
+                            },
+                        );
+                    }
+                }
+            }
+
+            let shards_dir = existing_ext_ids
+                .first()
+                .and_then(|id| Path::new(id).parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| {
+                    Path::new(&st.data_dir)
+                        .parent()
+                        .unwrap_or_else(|| Path::new(&st.data_dir))
+                        .join("shards")
+                });
+            let merged_path = shards_dir.join(MERGED_PERSONAL_SHARD_FILENAME);
+            let merged_id = merged_path.to_string_lossy().into_owned();
+
+            // Unmount old individual ext_* shards and remove their files after writing consolidated shard.
+            if merged_ext.is_empty() {
+                if is_overwrite {
+                    for old_id in &existing_ext_ids {
+                        st.shards.remove(old_id);
+                        st.overlay.unmount_shard(old_id);
+                        let p = Path::new(old_id);
+                        if p.is_file() {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                    st.shards_dirty = true;
+                    let _ = st.persist_shards_if_dirty();
+                }
+            } else {
+                let mut entries: Vec<crate::binary_format::TnshdEntry> =
+                    merged_ext.into_values().collect();
+                entries.sort_by(|a, b| a.code.as_bytes().cmp(b.code.as_bytes()));
+                let word_count = entries.len() as u32;
+                let tnshd = crate::binary_format::TnshdFile {
+                    common: crate::binary_format::CommonHeader {
+                        magic: crate::binary_format::MAGIC_TNSHD1.into(),
+                        format_version: crate::binary_format::FORMAT_VERSION_V1,
+                        header_size: crate::binary_format::TNSHD1_HEADER_SIZE as u32,
+                        flags: 0,
+                        payload_size: 0,
+                        xiaohe_table_sha256: crate::xiaohe_table::xiaohe_table_sha256(),
+                    },
+                    default_source_flags: SOURCE_EXT,
+                    default_allowed_flows: FLOW_ALL,
+                    shard_id_hash: 0,
+                    entries,
+                };
+                if let Ok(encoded) = tnshd.encode() {
+                    if let Some(parent) = merged_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if atomic_write_file(&merged_path, &encoded).is_ok() {
+                        if let Ok(new_shard) = OverlayShard::from_bytes(
+                            merged_id.clone(),
+                            merged_id.clone(),
+                            &encoded,
+                            Some(SOURCE_EXT),
+                            Some(FLOW_ALL),
+                        ) {
+                            for old_id in &existing_ext_ids {
+                                if old_id != &merged_id {
+                                    st.shards.remove(old_id);
+                                    st.overlay.unmount_shard(old_id);
+                                    let p = Path::new(old_id);
+                                    if p.is_file() {
+                                        let _ = std::fs::remove_file(p);
+                                    }
+                                }
+                            }
+                            st.overlay.mount_shard(new_shard);
+                            st.shards.insert(
+                                merged_id.clone(),
+                                ShardInfo {
+                                    shard_id: merged_id.clone(),
+                                    display_name: merged_id,
+                                    source_flags: SOURCE_EXT,
+                                    allowed_flows: FLOW_ALL,
+                                    word_count,
+                                    enabled: true,
+                                },
+                            );
+                            st.shards_dirty = true;
+                            let _ = st.persist_shards_if_dirty();
+                        }
+                    }
+                }
+            }
+        }
+
         let _ = std::fs::remove_file(&stage_path);
         Ok(())
     }
@@ -2630,7 +2868,7 @@ impl EngineSession {
         }
         if let Some(target) = notify_target {
             self.async_rerank
-                .notify(target, Arc::downgrade(&self.inner));
+                .notify(target, Arc::downgrade(&self.inner), rerank_debounce_ms_for_batch(&batch));
         } else if batch.has_odd_tail_key {
             self.async_rerank.cancel(batch.target);
         }
@@ -2661,7 +2899,7 @@ impl EngineSession {
         };
         if let Some(target) = notify_target {
             self.async_rerank
-                .notify(target, Arc::downgrade(&self.inner));
+                .notify(target, Arc::downgrade(&self.inner), rerank_debounce_ms_for_batch(&batch));
         } else if batch.has_odd_tail_key {
             self.async_rerank.cancel(batch.target);
         }
@@ -2774,7 +3012,7 @@ impl EngineSession {
                 Stage1::NormalDecode(batch, notify_target) => {
                     if let Some(target) = notify_target {
                         self.async_rerank
-                            .notify(target, Arc::downgrade(&self.inner));
+                            .notify(target, Arc::downgrade(&self.inner), rerank_debounce_ms_for_batch(&batch));
                     } else if batch.has_odd_tail_key {
                         self.async_rerank.cancel(batch.target);
                     }
@@ -2885,7 +3123,7 @@ impl EngineSession {
         };
         if let Some(target) = notify_target {
             self.async_rerank
-                .notify(target, Arc::downgrade(&self.inner));
+                .notify(target, Arc::downgrade(&self.inner), rerank_debounce_ms_for_batch(&batch));
         } else if batch.has_odd_tail_key {
             self.async_rerank.cancel(batch.target);
         }
@@ -4374,6 +4612,10 @@ mod tests {
         assert!(!def_cand.is_en_whitelist);
         assert_eq!(def_cand.consumed_keys, KeyRange { start: 0, end: 2 });
 
+        // Drop session/core before overwriting core.tndat1 (Windows forbids writes to open mmap regions).
+        drop(s);
+        drop(core);
+
         // Corrupt core.tndat1 -> SHA-256 verification MUST reject with ShardLoadFailed
         let core_path = dir.join("core.tndat1");
         let mut bytes = std::fs::read(&core_path).unwrap();
@@ -5742,6 +5984,410 @@ mod tests {
             remaining_bigrams.items.iter().any(|e| e.key.contains("其他甲")),
             "unrelated bigram must remain after deleting 测词甲"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn real_prod_v3_colloquial_and_rerank_v6_ctx24_e2e_colloquial_ranking() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .expect("typeneo repo root");
+        let core_manifest = repo_root.join("app/src/main/assets/core_assets/asset_manifest.json");
+        let rerank_src = repo_root.join("assets-prebuilt/rerank_v6_ctx24");
+        let colloquial_txt =
+            repo_root.join("app/src/main/assets/builtin_dicts/builtin_daily_colloquial.txt");
+        if !core_manifest.is_file()
+            || !rerank_src.join("rerank_manifest.json").is_file()
+            || !colloquial_txt.is_file()
+        {
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "typeneo_full_e2e_v6_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let rerank_dir = tmp.join("rerank_v6_ctx24");
+        std::fs::create_dir_all(&rerank_dir).unwrap();
+        for f in [
+            "rerank_fp16.onnx",
+            "char_vocab.json",
+            "rerank_manifest.json",
+            "fusion_head_unified_pmi_mlp.onnx",
+            "fusion_head_unified_pmi_linear.json",
+        ] {
+            std::fs::copy(rerank_src.join(f), rerank_dir.join(f)).unwrap();
+        }
+
+        let core = TypeNeoCore::new(
+            data_dir.to_string_lossy().into_owned(),
+            core_manifest.to_string_lossy().into_owned(),
+            None,
+        )
+        .expect("load real prod_v3_colloquial core assets");
+
+        let shard_dst = tmp.join("builtin_daily_colloquial.tnshd1");
+        core.import_dict(
+            "builtin-colloquial".into(),
+            colloquial_txt.to_string_lossy().into_owned(),
+            DictImportFormat::PlainTxt,
+            shard_dst.to_string_lossy().into_owned(),
+            SOURCE_EXT,
+            FLOW_ALL,
+            None,
+        )
+        .expect("import builtin_daily_colloquial.txt");
+        core.mount_shard(
+            shard_dst.to_string_lossy().into_owned(),
+            SOURCE_EXT,
+            FLOW_ALL,
+        )
+        .expect("mount builtin_daily_colloquial.tnshd1");
+
+        core.load_rerank_model(
+            rerank_dir
+                .join("rerank_manifest.json")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .expect("load real rerank_v6_ctx24");
+        assert!(core.is_rerank_loaded());
+        {
+            let mut st = core.state.lock().unwrap();
+            assert_eq!(st.rerank_scheduler.max_prev_ctx_chars(), 24);
+            if cfg!(debug_assertions) {
+                st.rerank_scheduler.set_latency_guard_override_ms(Some(5000.0));
+            }
+        }
+
+        let cfg = SessionConfig {
+            allow_neural_rerank: true,
+            allow_learn: true,
+            ..SessionConfig::default()
+        };
+
+        let mk_s14_keys = |key_ids: &[&str], norm_x_vals: &[f64]| -> Vec<KeyInput> {
+            key_ids
+                .iter()
+                .zip(norm_x_vals.iter())
+                .enumerate()
+                .map(|(i, (kid, nx))| KeyInput::SoftKeyTouch {
+                    key_id: (*kid).to_string(),
+                    norm_x: (*nx) as f32,
+                    norm_y: 0.5,
+                    monotonic_ts_ms: (i + 1) as u64,
+                })
+                .collect()
+        };
+
+        // A. Physical 26-key checks WITH daily_colloquial mounted
+        for (code, expected_word, max_rank) in [
+            ("rfgsving", "人工智能", 1usize),
+            ("uhgebjxm", "上个班先", 1usize),
+            ("mogeyuxm", "摸个鱼先", 1usize),
+            ("uvgejnba", "睡个觉吧", 1usize),
+            ("xmuvjnba", "先睡觉吧", 1usize),
+        ] {
+            let session = core.open_session(InputTarget::HostEditor, 1, cfg.clone()).unwrap();
+            let mut last_batch = None;
+            for (i, ch) in code.chars().enumerate() {
+                last_batch = Some(
+                    session
+                        .push_key(phys(ch, i as u64), None, None)
+                        .expect("push_key"),
+                );
+            }
+            let batch = last_batch.expect("candidate batch");
+            let l1_top: Vec<String> = batch
+                .items
+                .iter()
+                .filter(|c| !c.is_en_whitelist)
+                .take(8)
+                .map(|c| c.text.clone())
+                .collect();
+
+            let outcome = {
+                let mut st = core.state.lock().unwrap();
+                let job = st
+                    .rerank_scheduler
+                    .take_next_job(InputTarget::HostEditor)
+                    .expect("rerank job must be queued");
+                let out = crate::neural_rerank::run_rerank_job(job);
+                st.rerank_scheduler.record_job_outcome(&out);
+                out
+            };
+            assert!(
+                outcome.items.is_some(),
+                "v6 rerank must return scored candidates for {code} (tripped_guard={}, elapsed_ms={:.1})",
+                outcome.tripped_guard,
+                outcome.elapsed_ms
+            );
+            let l2_top: Vec<String> = outcome
+                .items
+                .unwrap()
+                .into_iter()
+                .filter(|c| !c.is_en_whitelist)
+                .take(8)
+                .map(|c| c.text)
+                .collect();
+
+            eprintln!("[E2E v6 PHYS {code}] L1={l1_top:?} | L2={l2_top:?} ({:.1}ms)", outcome.elapsed_ms);
+            let pos = l2_top
+                .iter()
+                .position(|w| w == expected_word)
+                .unwrap_or_else(|| panic!("{expected_word} missing in L2 top8 for {code}: {l2_top:?}"));
+            assert!(
+                pos < max_rank,
+                "Expected {expected_word} in L2 Top-{max_rank} for PHYS {code}, got rank {} ({l2_top:?})",
+                pos + 1
+            );
+        }
+
+        // B. Standard14 (center 0.50 AND centroid 0.25/0.75) checks WITH daily_colloquial mounted
+        let s14_cases: Vec<(&str, &[&str], &[f64], &str, usize, usize)> = vec![
+            (
+                "uvgejnba_center",
+                &["UI", "CV", "GH", "ER", "JK", "BN", "BN", "AS"],
+                &[0.5; 8],
+                "睡个觉吧",
+                3,
+                1,
+            ),
+            (
+                "uvgejnba_centroid",
+                &["UI", "CV", "GH", "ER", "JK", "BN", "BN", "AS"],
+                &[0.25, 0.75, 0.25, 0.75, 0.25, 0.75, 0.25, 0.25],
+                "睡个觉吧",
+                3,
+                1,
+            ),
+            (
+                "xmuvjnba_center",
+                &["ZX", "M", "UI", "CV", "JK", "BN", "BN", "AS"],
+                &[0.5; 8],
+                "先睡觉吧",
+                1,
+                1,
+            ),
+            (
+                "xmuvjnba_centroid",
+                &["ZX", "M", "UI", "CV", "JK", "BN", "BN", "AS"],
+                &[0.75, 0.5, 0.25, 0.75, 0.25, 0.75, 0.25, 0.25],
+                "先睡觉吧",
+                1,
+                1,
+            ),
+        ];
+        for (label, kids, nxs, expected_word, max_l1, max_l2) in s14_cases {
+            let session = core.open_session(InputTarget::HostEditor, 1, cfg.clone()).unwrap();
+            let keys = mk_s14_keys(kids, nxs);
+            let mut last_batch = None;
+            for k in keys {
+                last_batch = Some(session.push_key(k, None, None).expect("push_key s14"));
+            }
+            let batch = last_batch.unwrap();
+            let l1_top: Vec<String> = batch
+                .items
+                .iter()
+                .filter(|c| !c.is_en_whitelist)
+                .take(8)
+                .map(|c| c.text.clone())
+                .collect();
+            let l1_pos = l1_top
+                .iter()
+                .position(|w| w == expected_word)
+                .unwrap_or_else(|| panic!("{expected_word} missing in L1 top8 for {label}: {l1_top:?}"));
+            assert!(
+                l1_pos < max_l1,
+                "Expected {expected_word} in L1 Top-{max_l1} for {label}, got rank {} ({l1_top:?})",
+                l1_pos + 1
+            );
+
+            let outcome = {
+                let mut st = core.state.lock().unwrap();
+                let job = st
+                    .rerank_scheduler
+                    .take_next_job(InputTarget::HostEditor)
+                    .expect("rerank job must be queued");
+                let out = crate::neural_rerank::run_rerank_job(job);
+                st.rerank_scheduler.record_job_outcome(&out);
+                out
+            };
+            let l2_top: Vec<String> = outcome
+                .items
+                .unwrap()
+                .into_iter()
+                .filter(|c| !c.is_en_whitelist)
+                .take(8)
+                .map(|c| c.text)
+                .collect();
+            eprintln!("[E2E v6 S14 {label}] L1={l1_top:?} | L2={l2_top:?} ({:.1}ms)", outcome.elapsed_ms);
+            let l2_pos = l2_top
+                .iter()
+                .position(|w| w == expected_word)
+                .unwrap_or_else(|| panic!("{expected_word} missing in L2 top8 for {label}: {l2_top:?}"));
+            assert!(
+                l2_pos < max_l2,
+                "Expected {expected_word} in L2 Top-{max_l2} for {label}, got rank {} ({l2_top:?})",
+                l2_pos + 1
+            );
+        }
+
+        // C. Verify uvgejnba STILL works Top-1 WITHOUT daily_colloquial (thanks to P1-2 d2a_clean 觉(jn) bigrams!)
+        let core_no_dict = TypeNeoCore::new(
+            tmp.join("data_nodict").to_string_lossy().into_owned(),
+            core_manifest.to_string_lossy().into_owned(),
+            None,
+        )
+        .expect("load core without daily_colloquial");
+        let s_nd = core_no_dict
+            .open_session(
+                InputTarget::HostEditor,
+                1,
+                SessionConfig { allow_neural_rerank: false, ..SessionConfig::default() },
+            )
+            .unwrap();
+        let mut last_nd = None;
+        for k in mk_s14_keys(&["UI", "CV", "GH", "ER", "JK", "BN", "BN", "AS"], &[0.25, 0.75, 0.25, 0.75, 0.25, 0.75, 0.25, 0.25]) {
+            last_nd = Some(s_nd.push_key(k, None, None).unwrap());
+        }
+        let nd_top: Vec<String> = last_nd
+            .unwrap()
+            .items
+            .iter()
+            .filter(|c| !c.is_en_whitelist)
+            .take(5)
+            .map(|c| c.text.clone())
+            .collect();
+        eprintln!("[E2E v6 S14 uvgejnba NO_DICT] L1={nd_top:?}");
+        assert_eq!(nd_top[0], "睡个觉吧", "P1-2 d2a_clean must keep 睡个觉吧 #1 even without daily_colloquial: {nd_top:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tnbak_merges_user_imported_ext_shards_and_excludes_builtin_and_contacts() {
+        let tmp = std::env::temp_dir().join(format!("typeneo_tnbak_ext_merge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data_src = tmp.join("src_data");
+        let shards_src = tmp.join("shards_src");
+        let data_dst = tmp.join("dst_data");
+        let shards_dst = tmp.join("shards_dst");
+        std::fs::create_dir_all(&data_src).unwrap();
+        std::fs::create_dir_all(&shards_src).unwrap();
+        std::fs::create_dir_all(&data_dst).unwrap();
+        std::fs::create_dir_all(&shards_dst).unwrap();
+
+        let mk_tnshd = |path: &Path, entries: Vec<(&str, &str, f32, u32, u32)>, def_sf: u32, def_af: u32| {
+            let tnshd = crate::binary_format::TnshdFile {
+                common: crate::binary_format::CommonHeader {
+                    magic: crate::binary_format::MAGIC_TNSHD1.into(),
+                    format_version: crate::binary_format::FORMAT_VERSION_V1,
+                    header_size: crate::binary_format::TNSHD1_HEADER_SIZE as u32,
+                    flags: 0,
+                    payload_size: 0,
+                    xiaohe_table_sha256: crate::xiaohe_table::xiaohe_table_sha256(),
+                },
+                default_source_flags: def_sf,
+                default_allowed_flows: def_af,
+                shard_id_hash: 0,
+                entries: entries
+                    .into_iter()
+                    .map(|(code, word, freq, sf, af)| crate::binary_format::TnshdEntry {
+                        code: code.into(),
+                        word: word.into(),
+                        freq_score_ln: freq,
+                        source_flags: sf,
+                        allowed_flows: af,
+                    })
+                    .collect(),
+            };
+            std::fs::write(path, tnshd.encode().unwrap()).unwrap();
+        };
+
+        let ext1 = shards_src.join("ext_imp_1_dictA.tnshd1");
+        let ext2 = shards_src.join("ext_imp_2_dictB.tnshd1");
+        let builtin = shards_src.join("builtin_daily_colloquial.tnshd1");
+        let contacts = shards_src.join("contacts.tnshd1");
+        mk_tnshd(&ext1, vec![("ceui", "测试甲", 2.0, SOURCE_EXT, FLOW_ALL), ("gdxy", "共有词", 1.5, SOURCE_EXT, FLOW_ALL)], SOURCE_EXT, FLOW_ALL);
+        mk_tnshd(&ext2, vec![("ceyc", "测试乙", 2.5, SOURCE_EXT, FLOW_ALL), ("gdxy", "共有词", 3.0, SOURCE_EXT, FLOW_ALL)], SOURCE_EXT, FLOW_ALL);
+        mk_tnshd(&builtin, vec![("nwbu", "内置词", 2.0, SOURCE_EXT, FLOW_ALL)], SOURCE_EXT, FLOW_ALL);
+        mk_tnshd(&contacts, vec![("tslx", "张三", 3.0, SOURCE_CONTACTS, FLOW_LOCAL_DECODE)], SOURCE_CONTACTS, FLOW_LOCAL_DECODE);
+
+        let src_core = TypeNeoCore::new(data_src.to_string_lossy().into_owned(), String::new(), None).unwrap();
+        src_core.mount_shard(ext1.to_string_lossy().into_owned(), SOURCE_EXT, FLOW_ALL).unwrap();
+        src_core.mount_shard(ext2.to_string_lossy().into_owned(), SOURCE_EXT, FLOW_ALL).unwrap();
+        src_core.mount_shard(builtin.to_string_lossy().into_owned(), SOURCE_EXT, FLOW_ALL).unwrap();
+        src_core.mount_shard(contacts.to_string_lossy().into_owned(), SOURCE_CONTACTS, FLOW_LOCAL_DECODE).unwrap();
+        src_core.add_manual_user_word("自学习词".into(), Some("zixx".into()));
+
+        let bak_path = tmp.join("merged.tnbak");
+        src_core
+            .export_tnbak("pw123456".into(), "[]".into(), bak_path.to_string_lossy().into_owned())
+            .unwrap();
+
+        // Restore in MERGE mode into dst_core which already has its own ext_imp_9_existing.tnshd1
+        let existing_ext = shards_dst.join("ext_imp_9_existing.tnshd1");
+        mk_tnshd(&existing_ext, vec![("yiyz", "已有词", 2.2, SOURCE_EXT, FLOW_ALL)], SOURCE_EXT, FLOW_ALL);
+        let dst_core = TypeNeoCore::new(data_dst.to_string_lossy().into_owned(), String::new(), None).unwrap();
+        dst_core.mount_shard(existing_ext.to_string_lossy().into_owned(), SOURCE_EXT, FLOW_ALL).unwrap();
+
+        let staged = dst_core
+            .prepare_restore_tnbak("r_merge".into(), bak_path.to_string_lossy().into_owned(), "pw123456".into(), RestoreMode::Merge, false)
+            .unwrap();
+        dst_core.activate_restore_generation(staged.restore_id, staged.rust_gen).unwrap();
+
+        let dst_ext_shards: Vec<ShardInfo> = dst_core
+            .list_shards()
+            .into_iter()
+            .filter(|s| is_user_imported_ext_shard(&s.shard_id, s.source_flags))
+            .collect();
+        assert_eq!(dst_ext_shards.len(), 1, "should consolidate into ONE ext_merged_personal.tnshd1: {:?}", dst_ext_shards);
+        assert!(dst_ext_shards[0].shard_id.ends_with(MERGED_PERSONAL_SHARD_FILENAME));
+        // 4 unique words: 测试甲, 测试乙, 共有词 (deduped), 已有词; built-in & contacts excluded!
+        assert_eq!(dst_ext_shards[0].word_count, 4);
+        assert!(!existing_ext.exists(), "old ext shard should be consolidated away");
+        let ov_words: Vec<String> = dst_core
+            .state
+            .lock()
+            .unwrap()
+            .overlay
+            .shards()
+            .iter()
+            .flat_map(|s| s.entries().iter().map(|e| e.word.clone()))
+            .collect();
+        assert!(ov_words.contains(&"测试甲".to_string()) && ov_words.contains(&"测试乙".to_string()) && ov_words.contains(&"共有词".to_string()) && ov_words.contains(&"已有词".to_string()));
+        assert!(!ov_words.contains(&"内置词".to_string()), "builtin shard must NOT leak into .tnbak");
+        assert!(!ov_words.contains(&"张三".to_string()), "contacts shard must NOT leak into .tnbak");
+
+        // Restore in OVERWRITE mode -> drops 已有词, keeps only 3 backup words
+        let staged_ow = dst_core
+            .prepare_restore_tnbak("r_ow".into(), bak_path.to_string_lossy().into_owned(), "pw123456".into(), RestoreMode::Overwrite, false)
+            .unwrap();
+        dst_core.activate_restore_generation(staged_ow.restore_id, staged_ow.rust_gen).unwrap();
+        let ow_ext: Vec<ShardInfo> = dst_core
+            .list_shards()
+            .into_iter()
+            .filter(|s| is_user_imported_ext_shard(&s.shard_id, s.source_flags))
+            .collect();
+        assert_eq!(ow_ext.len(), 1);
+        assert_eq!(ow_ext[0].word_count, 3);
+
+        // Verify memory pressure level 2 clears association_index cleanly
+        {
+            let mut st = dst_core.state.lock().unwrap();
+            st.association_index = Some(AssociationIndex::build(&st.overlay, &st.lm));
+            assert!(st.association_index.is_some());
+        }
+        dst_core.on_memory_pressure(2);
+        assert!(dst_core.state.lock().unwrap().association_index.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

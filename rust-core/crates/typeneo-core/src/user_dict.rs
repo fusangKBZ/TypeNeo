@@ -46,7 +46,16 @@ pub struct StagingRecord {
     pub last_ts_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ImportedExtWordSnapshot {
+    pub word: String,
+    pub code: String,
+    pub freq_score_ln: f32,
+    pub source_flags: u32,
+    pub allowed_flows: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserDictSnapshot {
     pub schema_version: u32,
     pub rust_gen: u64,
@@ -58,6 +67,8 @@ pub struct UserDictSnapshot {
     pub bigrams: Vec<UserEntrySnapshot>,
     pub staging: Vec<StagingRecord>,
     pub penalties: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_ext_words: Vec<ImportedExtWordSnapshot>,
 }
 
 fn sanitize_flows(source_flags: u32, allowed_flows: u32) -> u32 {
@@ -488,6 +499,13 @@ impl UserDict {
     }
 
     pub fn to_snapshot(&self) -> UserDictSnapshot {
+        self.to_snapshot_with_ext(Vec::new())
+    }
+
+    pub fn to_snapshot_with_ext(
+        &self,
+        imported_ext_words: Vec<ImportedExtWordSnapshot>,
+    ) -> UserDictSnapshot {
         let unigrams = self
             .unigrams
             .values()
@@ -521,11 +539,20 @@ impl UserDict {
             bigrams,
             staging: self.staging.values().cloned().collect(),
             penalties: self.penalties.clone(),
+            imported_ext_words,
         }
     }
 
     pub fn to_snapshot_json(&self) -> Result<String, String> {
         serde_json::to_string(&self.to_snapshot()).map_err(|e| format!("serialize UserDict: {e}"))
+    }
+
+    pub fn to_snapshot_json_with_ext(
+        &self,
+        imported_ext_words: Vec<ImportedExtWordSnapshot>,
+    ) -> Result<String, String> {
+        serde_json::to_string(&self.to_snapshot_with_ext(imported_ext_words))
+            .map_err(|e| format!("serialize UserDict: {e}"))
     }
 
     pub fn from_snapshot(snap: UserDictSnapshot) -> Self {

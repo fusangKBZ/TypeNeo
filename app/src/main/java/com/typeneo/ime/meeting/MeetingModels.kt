@@ -30,6 +30,13 @@ enum class SpeakerGender(val displayTag: String) {
     UNKNOWN(""),
 }
 
+enum class MeetingSpeakerBadgeMode {
+    CLOUD_DIARIZATION,
+    LOCAL_CAMPPLUS,
+    LOCAL_LIGHTWEIGHT,
+    UNSUPPORTED,
+}
+
 /**
  * Immutable UI snapshot rendered by [MeetingOverlayPanel].
  */
@@ -43,6 +50,7 @@ data class MeetingState(
     val speakerNames: Map<String, String> = emptyMap(),
     val speakerGenders: Map<String, SpeakerGender> = emptyMap(),
     val neuralSpeakerIdReady: Boolean = false,
+    val cloudDiarizationActive: Boolean = false,
     val segments: List<MeetingSegment> = emptyList(),
     val livePartialText: String = "",
     val summaryMarkdown: String? = null,
@@ -53,7 +61,16 @@ data class MeetingState(
     val activeEngineBinding: RouteBinding? = null,
     val availableEngines: List<MeetingEngineOption> = emptyList(),
     val whisperPickupOn: Boolean = false,
+    val activeCapabilityBadge: String = "",
+    val activeCapabilityNote: String = "",
 ) {
+    fun resolveSpeakerBadgeMode(): MeetingSpeakerBadgeMode = when {
+        cloudDiarizationActive -> MeetingSpeakerBadgeMode.CLOUD_DIARIZATION
+        activeEngineBinding is RouteBinding.SystemNativeAsr ||
+            activeEngineBinding is RouteBinding.Unconfigured -> MeetingSpeakerBadgeMode.UNSUPPORTED
+        neuralSpeakerIdReady -> MeetingSpeakerBadgeMode.LOCAL_CAMPPLUS
+        else -> MeetingSpeakerBadgeMode.LOCAL_LIGHTWEIGHT
+    }
     fun rawNameFor(speakerId: String): String =
         speakerNames[speakerId]?.takeIf { it.isNotBlank() } ?: speakerId
 
