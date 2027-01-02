@@ -750,7 +750,7 @@ class TopBarStateMachineTest {
     }
 
     @Test
-    fun associationModeShowsChipsAndSpaceCommitsPlainSpaceNeverAssociation() {
+    fun associationModeShowsChipsAndSpaceCommitsFirstAssociation() {
         val dispatcher = FakeDispatcher(normalPolicy)
         val session = FakeSession().apply {
             planMap[7L to 1L] = "智能" to RustKeyRange(0u, 0u)
@@ -775,13 +775,25 @@ class TopBarStateMachineTest {
         assertEquals(TopBarMode.ASSOCIATION, sm.uiState.value.mode)
         assertEquals(ComposingPhase.IDLE, sm.uiState.value.composingPhase)
         assertEquals(listOf("智能", "技术"), sm.uiState.value.candidates.map { it.text })
-        assertEquals(null, sm.uiState.value.defaultCandidateId)
+        assertEquals(1L, sm.uiState.value.defaultCandidateId)
 
-        // Space MUST dismiss associations and commit plain space, NEVER an association!
+        // Space commits the #1 recommended association via two-phase commit and returns to IDLE.
         assertTrue(sm.submitIntent(PendingIntentKind.SPACE_COMMIT))
         assertEquals(TopBarMode.IDLE, sm.uiState.value.mode)
-        assertEquals(listOf(" "), dispatcher.committedTexts)
-        assertEquals(0, session.prepareCalls)
+        assertEquals(listOf("智能"), dispatcher.committedTexts)
+        assertEquals(1, session.prepareCalls)
+        assertEquals(listOf(RustWriteResult.COMMITTED), session.finishedResults)
+
+        // Plain idle Space (no active associations) still commits a regular space.
+        assertTrue(sm.submitIntent(PendingIntentKind.SPACE_COMMIT))
+        assertEquals(listOf("智能", " "), dispatcher.committedTexts)
+
+        // Non-space intent (e.g. punctuation) dismisses associations and commits the punctuation directly.
+        assertTrue(sm.applyAssociationBatch(assocBatch))
+        assertTrue(sm.submitIntent(PendingIntentKind.PUNCTUATION_AFTER_COMMIT, payload = "，"))
+        assertEquals(TopBarMode.IDLE, sm.uiState.value.mode)
+        assertEquals(listOf("智能", " ", "，"), dispatcher.committedTexts)
+        assertEquals(1, session.prepareCalls)
     }
 
     @Test

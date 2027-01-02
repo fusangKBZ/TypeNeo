@@ -853,6 +853,19 @@ class TopBarStateMachine(
     ): Boolean {
         val st = stateFor(target)
         val now = clockMs()
+        if (!st.hasKeys &&
+            intentKind == PendingIntentKind.SPACE_COMMIT &&
+            activePanel == SubPanelId.KEYBOARD
+        ) {
+            val firstAssoc = st.associationBatch?.items?.firstOrNull()
+            if (firstAssoc != null) {
+                val outcome = onAssociationClicked(
+                    candidateId = firstAssoc.candidateId.toLong(),
+                    target = target,
+                )
+                return outcome?.result == WriteResult.COMMITTED
+            }
+        }
         val hadAssociations = st.associationBatch != null
         st.associationBatch = null
         val hadEditorUndo = st.clearedEditorUndoText != null
@@ -1674,7 +1687,11 @@ class TopBarStateMachine(
             tempSyllableSlot = st.spotEditSlot,
             tempSyllableOptions = st.tempSyllableOptions,
             candidates = mergedCandidates,
-            defaultCandidateId = if (st.hasKeys) batch?.defaultCandidateId?.toLong() else null,
+            defaultCandidateId = when {
+                st.hasKeys -> batch?.defaultCandidateId?.toLong()
+                mode == TopBarMode.ASSOCIATION -> st.associationBatch?.items?.firstOrNull()?.candidateId?.toLong()
+                else -> null
+            },
             activeSyllableSlot = activeSlot,
             activeSyllableOptions = activeSylOpts,
             hasOddTailKey = st.hasKeys && (batch?.hasOddTailKey == true),

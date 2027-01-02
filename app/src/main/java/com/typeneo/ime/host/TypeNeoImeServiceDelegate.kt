@@ -1575,10 +1575,11 @@ class TypeNeoImeServiceDelegate(
             KeyEvent.KEYCODE_SPACE -> {
                 cancelPendingAssociation()
                 val curState = topBarMachine.uiState.value
-                if (curState.composingPhase != ComposingPhase.IDLE) {
+                val isAssocReady = curState.mode == TopBarMode.ASSOCIATION && curState.candidates.isNotEmpty()
+                if (curState.composingPhase != ComposingPhase.IDLE || isAssocReady) {
                     val committedText = curState.defaultCandidateId?.let { id ->
                         curState.candidates.firstOrNull { it.candidateId.toLong() == id }?.text
-                    }
+                    } ?: curState.candidates.firstOrNull()?.text
                     val ok = topBarMachine.submitIntent(PendingIntentKind.SPACE_COMMIT, target = target)
                     invalidateComposingContextCache()
                     if (target == InputTarget.ASK_PANEL) askController?.syncBufferSnapshot()
@@ -1763,10 +1764,11 @@ class TypeNeoImeServiceDelegate(
             cancelPendingAssociation()
             val curState = topBarMachine.uiState.value
             val wasComposing = curState.composingPhase != ComposingPhase.IDLE
-            val defaultText = if (wasComposing) {
+            val wasAssociation = curState.mode == TopBarMode.ASSOCIATION && curState.candidates.isNotEmpty()
+            val defaultText = if (wasComposing || wasAssociation) {
                 curState.defaultCandidateId?.let { id ->
                     curState.candidates.firstOrNull { it.candidateId.toLong() == id }?.text
-                }
+                } ?: curState.candidates.firstOrNull()?.text
             } else {
                 null
             }
@@ -1777,7 +1779,7 @@ class TypeNeoImeServiceDelegate(
             } else {
                 refreshAutoCaps()
             }
-            if (wasComposing && ok &&
+            if ((wasComposing || wasAssociation) && ok &&
                 keyboardView?.mode == KeyboardMode.ZH_14 &&
                 topBarMachine.uiState.value.composingPhase == ComposingPhase.IDLE
             ) {
@@ -2836,18 +2838,41 @@ class TypeNeoImeServiceDelegate(
             TopBarMode.ASSOCIATION -> {
                 val chipBatchId = state.associationBatchId
                 val chipInputRev = state.associationInputRev
+                val isObsidianDark = !useCustomBg && skin.id == com.typeneo.settings.KeyboardSkinCatalog.ID_OBSIDIAN_NIGHT
                 for (cand in state.candidates.take(8)) {
+                    val isDefault = cand.candidateId.toLong() == state.defaultCandidateId
+                    val chipBg = when {
+                        isDefault && isObsidianDark -> 0xFF181C28.toInt()
+                        isDefault -> accentSoftColor
+                        else -> surfaceColor
+                    }
+                    val chipTextCol = when {
+                        isDefault && isObsidianDark -> 0xFFF4F6FA.toInt()
+                        isDefault -> accentColor
+                        else -> textColor
+                    }
+                    val chipStroke = when {
+                        isDefault && isObsidianDark -> 0x668E9CFF
+                        isDefault -> null
+                        else -> borderColor
+                    }
+                    val chipStrokeDp = when {
+                        isDefault && isObsidianDark -> 1f
+                        isDefault -> 0f
+                        else -> 0.5f
+                    }
                     val chip = TextView(service).apply {
                         text = cand.text
                         textSize = 14f
-                        setTextColor(textColor)
+                        typeface = if (isDefault) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                        setTextColor(chipTextCol)
                         setPadding(dp(11, density), dp(5, density), dp(11, density), dp(5, density))
                         background = com.typeneo.ime.panels.PanelTheme.pressableRoundedBg(
-                            color = surfaceColor,
+                            color = chipBg,
                             radiusDp = 999f,
                             density = density,
-                            strokeColor = borderColor,
-                            strokeWidthDp = 0.5f,
+                            strokeColor = chipStroke,
+                            strokeWidthDp = chipStrokeDp,
                         )
                         elevation = density
                         layoutParams = LinearLayout.LayoutParams(
