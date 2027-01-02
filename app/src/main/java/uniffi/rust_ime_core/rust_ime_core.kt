@@ -864,6 +864,8 @@ internal open class UniffiVTableCallbackInterfaceRerankCallback(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -994,6 +996,8 @@ internal interface UniffiLib : Library {
     fun uniffi_rust_ime_core_fn_method_typeneocore_prepare_restore_tnbak(`ptr`: Pointer,`restoreId`: RustBuffer.ByValue,`srcPath`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,`importTouchCalib`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_rust_ime_core_fn_method_typeneocore_reset_all_learning(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_rust_ime_core_fn_method_typeneocore_set_active_scene(`ptr`: Pointer,`sceneId`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_rust_ime_core_fn_method_typeneocore_set_shard_enabled(`ptr`: Pointer,`shardId`: RustBuffer.ByValue,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1213,6 +1217,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_rust_ime_core_checksum_method_typeneocore_reset_all_learning(
     ): Short
+    fun uniffi_rust_ime_core_checksum_method_typeneocore_set_active_scene(
+    ): Short
     fun uniffi_rust_ime_core_checksum_method_typeneocore_set_shard_enabled(
     ): Short
     fun uniffi_rust_ime_core_checksum_method_typeneocore_unload_rerank_model(
@@ -1384,6 +1390,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_rust_ime_core_checksum_method_typeneocore_reset_all_learning() != 62320.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_rust_ime_core_checksum_method_typeneocore_set_active_scene() != 15584.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_rust_ime_core_checksum_method_typeneocore_set_shard_enabled() != 53193.toShort()) {
@@ -2626,6 +2635,8 @@ public interface TypeNeoCoreInterface {
     
     fun `resetAllLearning`()
     
+    fun `setActiveScene`(`sceneId`: kotlin.UByte)
+    
     fun `setShardEnabled`(`shardId`: kotlin.String, `enabled`: kotlin.Boolean)
     
     fun `unloadRerankModel`()
@@ -2991,6 +3002,17 @@ open class TypeNeoCore: Disposable, AutoCloseable, TypeNeoCoreInterface {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_rust_ime_core_fn_method_typeneocore_reset_all_learning(
         it, _status)
+}
+    }
+    
+    
+
+    override fun `setActiveScene`(`sceneId`: kotlin.UByte)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_rust_ime_core_fn_method_typeneocore_set_active_scene(
+        it, FfiConverterUByte.lower(`sceneId`),_status)
 }
     }
     

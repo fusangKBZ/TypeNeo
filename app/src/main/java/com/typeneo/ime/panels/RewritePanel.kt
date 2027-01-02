@@ -117,10 +117,17 @@ class RewritePanelController(
     private val onStateChanged: (RewriteUiState) -> Unit = {},
 ) {
     @Volatile
-    var uiState: RewriteUiState = RewriteUiState(
-        originatingTarget = originatingTarget,
-        availableStyles = styleStore?.listEnabled() ?: defaultStyleItems(),
-    )
+    var uiState: RewriteUiState = run {
+        val initialEnabled = styleStore?.listEnabled()?.takeIf { it.isNotEmpty() } ?: defaultStyleItems()
+        val first = initialEnabled.first()
+        RewriteUiState(
+            originatingTarget = originatingTarget,
+            style = RewriteStyle.entries.firstOrNull { it.id == first.id } ?: RewriteStyle.POLISH,
+            activeStyleId = first.id,
+            activeStyleLabel = first.label,
+            availableStyles = initialEnabled,
+        )
+    }
         private set
 
     @Volatile
@@ -132,7 +139,7 @@ class RewritePanelController(
 
     fun open(
         fallbackText: String? = null,
-        style: RewriteStyle = RewriteStyle.POLISH,
+        style: RewriteStyle? = null,
     ): Boolean {
         val policy = dispatcher.currentPolicy()
         if (!policy.allowRewrite) {
@@ -140,8 +147,12 @@ class RewritePanelController(
             return false
         }
         val enabledStyles = currentEnabledStyles()
-        val chosen = enabledStyles.firstOrNull { it.id == style.id } ?: enabledStyles.first()
-        val mappedEnum = RewriteStyle.entries.firstOrNull { it.id == chosen.id } ?: style
+        val chosen = if (style != null) {
+            enabledStyles.firstOrNull { it.id == style.id } ?: enabledStyles.first()
+        } else {
+            enabledStyles.first()
+        }
+        val mappedEnum = RewriteStyle.entries.firstOrNull { it.id == chosen.id } ?: (style ?: RewriteStyle.POLISH)
 
         val snap = dispatcher.snapshot(originatingTarget)
         val scope = contextProvider.readForRewrite(originatingTarget, policy)
@@ -211,7 +222,7 @@ class RewritePanelController(
         return true
     }
 
-    fun rewriteExternalText(text: String, style: RewriteStyle = uiState.style): Boolean {
+    fun rewriteExternalText(text: String, style: RewriteStyle? = null): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) {
             subPanelHost.showToast("剪贴板为空")
@@ -233,8 +244,13 @@ class RewritePanelController(
         }
         anchor = currentAnchor.copy(isSelection = false)
         val enabledStyles = currentEnabledStyles()
-        val match = enabledStyles.firstOrNull { it.id == style.id } ?: enabledStyles.first()
-        runRewrite(trimmed, RewriteStyle.entries.firstOrNull { it.id == match.id } ?: style, match.id, match.label, enabledStyles)
+        val match = if (style != null) {
+            enabledStyles.firstOrNull { it.id == style.id } ?: enabledStyles.first()
+        } else {
+            enabledStyles.firstOrNull { it.id == uiState.activeStyleId } ?: enabledStyles.first()
+        }
+        val mappedEnum = RewriteStyle.entries.firstOrNull { it.id == match.id } ?: (style ?: uiState.style)
+        runRewrite(trimmed, mappedEnum, match.id, match.label, enabledStyles)
         return true
     }
 
@@ -283,6 +299,17 @@ class RewritePanelController(
         if (!ok) {
             subPanelHost.showToast("至少需保留 1 个启用风格")
             return false
+        }
+        refreshStyles()
+        return true
+    }
+
+    fun moveStyleToTopInline(styleId: String): Boolean {
+        val store = styleStore ?: return false
+        if (!store.moveToTop(styleId)) return false
+        val label = store.findById(styleId)?.label
+        if (label != null) {
+            subPanelHost.showToast("已将「$label」置顶")
         }
         refreshStyles()
         return true
@@ -658,6 +685,7 @@ class RewritePanelView(
 
     private var managingStylesInline: Boolean = false
     private val pillsRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+    private val pillScroll: HorizontalScrollView
     private val cardView: LinearLayout
     private val outputText = TextView(context)
     private val actionCtaBtn = Button(context).apply { visibility = View.GONE }
@@ -676,7 +704,7 @@ class RewritePanelView(
         val pad = PanelTheme.dp(6, d)
         setPadding(pad, pad, pad, PanelTheme.dp(4, d))
 
-        val pillScroll = HorizontalScrollView(context).apply {
+        pillScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = PanelTheme.dp(6, d)
@@ -689,10 +717,10 @@ class RewritePanelView(
             orientation = VERTICAL
             background = PanelTheme.roundedBg(
                 PanelTheme.surface(tokens),
-                12f,
+                14f,
                 d,
                 strokeColor = PanelTheme.border(tokens),
-                strokeWidthDp = 0.6f,
+                strokeWidthDp = 0.5f,
             )
             setPadding(PanelTheme.dp(12, d), PanelTheme.dp(10, d), PanelTheme.dp(12, d), PanelTheme.dp(8, d))
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
@@ -706,14 +734,15 @@ class RewritePanelView(
                 orientation = VERTICAL
                 addView(outputText.apply {
                     textSize = 13.5f
+                    setLineSpacing(0f, 1.38f)
                     setTextColor(PanelTheme.text(tokens))
                 })
                 addView(actionCtaBtn.apply {
                     PanelTheme.applyFlatStyle(this)
                     textSize = 12f
                     setTextColor(PanelTheme.onAccent(tokens))
-                    background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 999f, d)
-                    setPadding(PanelTheme.dp(12, d), PanelTheme.dp(6, d), PanelTheme.dp(12, d), PanelTheme.dp(6, d))
+                    background = PanelTheme.pressableRoundedBg(PanelTheme.accent(tokens), 999f, d)
+                    setPadding(PanelTheme.dp(14, d), PanelTheme.dp(6, d), PanelTheme.dp(14, d), PanelTheme.dp(6, d))
                     layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(32, d)).apply {
                         topMargin = PanelTheme.dp(8, d)
                     }
@@ -738,8 +767,8 @@ class RewritePanelView(
             PanelTheme.applyFlatStyle(this)
             textSize = 11f
             setTextColor(if (tokens.isDark) 0xFF34D399.toInt() else 0xFF059669.toInt())
-            background = PanelTheme.roundedBg(0x2410B981, 999f, d)
-            setPadding(PanelTheme.dp(8, d), PanelTheme.dp(3, d), PanelTheme.dp(8, d), PanelTheme.dp(3, d))
+            background = PanelTheme.pressableRoundedBg(0x2410B981, 999f, d)
+            setPadding(PanelTheme.dp(9, d), PanelTheme.dp(3, d), PanelTheme.dp(9, d), PanelTheme.dp(3, d))
             setOnClickListener {
                 controller.toggleSanitizedPreview()
                 render()
@@ -764,8 +793,8 @@ class RewritePanelView(
         })
         val staleActions = LinearLayout(context).apply {
             orientation = HORIZONTAL
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = PanelTheme.dp(4, d)
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(34, d)).apply {
+                topMargin = PanelTheme.dp(6, d)
             }
         }
         staleActions.addView(makeBtn("取消", false, d) {
@@ -785,7 +814,7 @@ class RewritePanelView(
 
         val footer = LinearLayout(context).apply {
             orientation = HORIZONTAL
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(34, d))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(36, d))
         }
         footer.addView(makeBtn("换一版", false, d) {
             controller.retry()
@@ -805,7 +834,7 @@ class RewritePanelView(
             textSize = 12f
             maxLines = 1
             setTextColor(PanelTheme.onAccent(tokens))
-            background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 9f, d)
+            background = PanelTheme.pressableRoundedBg(PanelTheme.accent(tokens), 10f, d)
             layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1.45f)
             setOnClickListener {
                 controller.applyReplace()
@@ -824,36 +853,37 @@ class RewritePanelView(
         background = PanelTheme.panelBackground(tokens)
         cardView.background = PanelTheme.roundedBg(
             PanelTheme.surface(tokens),
-            12f,
+            14f,
             d,
             strokeColor = PanelTheme.border(tokens),
-            strokeWidthDp = 0.6f,
+            strokeWidthDp = 0.5f,
         )
         outputText.setTextColor(PanelTheme.text(tokens))
         disclaimerText.setTextColor(PanelTheme.sub(tokens))
         privacyPill.setTextColor(if (tokens.isDark) 0xFF34D399.toInt() else 0xFF059669.toInt())
+        privacyPill.background = PanelTheme.pressableRoundedBg(0x2410B981, 999f, d)
         staleMsg.setTextColor(PanelTheme.text(tokens))
         actionCtaBtn.apply {
             setTextColor(PanelTheme.onAccent(tokens))
-            background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 999f, d)
+            background = PanelTheme.pressableRoundedBg(PanelTheme.accent(tokens), 999f, d)
         }
         replaceBtn.apply {
             setTextColor(PanelTheme.onAccent(tokens))
-            background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 9f, d)
+            background = PanelTheme.pressableRoundedBg(PanelTheme.accent(tokens), 10f, d)
         }
         secondaryBtns.forEach { btn ->
             btn.setTextColor(PanelTheme.text(tokens))
-            btn.background = PanelTheme.roundedBg(
+            btn.background = PanelTheme.pressableRoundedBg(
                 PanelTheme.surface(tokens),
-                9f,
+                10f,
                 d,
                 strokeColor = PanelTheme.border(tokens),
-                strokeWidthDp = 0.75f,
+                strokeWidthDp = 0.5f,
             )
         }
         primaryStaleBtns.forEach { btn ->
             btn.setTextColor(PanelTheme.onAccent(tokens))
-            btn.background = PanelTheme.roundedBg(PanelTheme.accent(tokens), 9f, d)
+            btn.background = PanelTheme.pressableRoundedBg(PanelTheme.accent(tokens), 10f, d)
         }
         render()
     }
@@ -871,58 +901,79 @@ class RewritePanelView(
                 density = d,
                 textSizeSp = 11.5f,
                 strokeColor = PanelTheme.border(tokens),
-                strokeWidthDp = 0.6f,
-                padHDp = 9,
+                strokeWidthDp = 0.5f,
+                padHDp = 10,
                 padVDp = 2,
             ) {
                 managingStylesInline = false
                 render()
             }.apply {
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
-                    marginEnd = PanelTheme.dp(5, d)
+                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d)).apply {
+                    marginEnd = PanelTheme.dp(6, d)
                 }
             })
-            controller.allConfiguredStyles().forEach { item ->
+            controller.allConfiguredStyles().forEachIndexed { idx, item ->
                 val enabled = item.enabled
                 pillsRow.addView(PanelTheme.flatButton(
                     context = context,
-                    label = (if (enabled) "✓ " else "○ ") + item.label,
+                    label = if (enabled) "✓ ${item.label}" else item.label,
                     textColor = if (enabled) PanelTheme.onAccent(tokens) else PanelTheme.sub(tokens),
                     bgColor = if (enabled) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
                     radiusDp = 999f,
                     density = d,
                     textSizeSp = 11.5f,
                     strokeColor = if (enabled) null else PanelTheme.border(tokens),
-                    strokeWidthDp = 0.6f,
-                    padHDp = 9,
+                    strokeWidthDp = 0.5f,
+                    padHDp = 10,
                     padVDp = 2,
                 ) {
                     controller.toggleStyleEnabledInline(item.id, !enabled)
                     render()
                 }.apply {
-                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
-                        marginEnd = PanelTheme.dp(5, d)
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d)).apply {
+                        marginEnd = PanelTheme.dp(if (idx > 0) 4 else 6, d)
                     }
                 })
+                if (idx > 0) {
+                    pillsRow.addView(PanelTheme.flatButton(
+                        context = context,
+                        label = "置顶",
+                        textColor = PanelTheme.accent(tokens),
+                        bgColor = PanelTheme.accentSoft(tokens),
+                        radiusDp = 999f,
+                        density = d,
+                        textSizeSp = 11f,
+                        padHDp = 8,
+                        padVDp = 2,
+                    ) {
+                        if (controller.moveStyleToTopInline(item.id)) {
+                            render()
+                            pillScroll.post { pillScroll.smoothScrollTo(0, 0) }
+                        }
+                    }.apply {
+                        contentDescription = "置顶${item.label}"
+                        layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d)).apply {
+                            marginEnd = PanelTheme.dp(8, d)
+                        }
+                    })
+                }
             }
             if (onOpenStyleSettings != null) {
                 pillsRow.addView(PanelTheme.flatButton(
                     context = context,
-                    label = "+ 新增/编辑 ›",
+                    label = "+ 排序/新增 ›",
                     textColor = PanelTheme.accent(tokens),
-                    bgColor = PanelTheme.surface(tokens),
+                    bgColor = PanelTheme.accentSoft(tokens),
                     radiusDp = 999f,
                     density = d,
                     textSizeSp = 11.5f,
-                    strokeColor = PanelTheme.border(tokens),
-                    strokeWidthDp = 0.6f,
-                    padHDp = 10,
+                    padHDp = 11,
                     padVDp = 2,
                 ) {
                     managingStylesInline = false
                     onOpenStyleSettings.invoke()
                 }.apply {
-                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d)).apply {
                         marginEnd = PanelTheme.dp(4, d)
                     }
                 })
@@ -944,35 +995,35 @@ class RewritePanelView(
                     density = d,
                     textSizeSp = 12f,
                     strokeColor = if (active) null else PanelTheme.border(tokens),
-                    strokeWidthDp = 0.6f,
-                    padHDp = 10,
+                    strokeWidthDp = 0.5f,
+                    padHDp = 11,
                     padVDp = 2,
                 ) {
                     controller.selectStyleById(st.id)
                     render()
                 }.apply {
-                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
-                        marginEnd = PanelTheme.dp(5, d)
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d)).apply {
+                        marginEnd = PanelTheme.dp(6, d)
                     }
                 })
             }
             pillsRow.addView(PanelTheme.flatButton(
                 context = context,
-                label = "⚙ 管理",
+                label = "管理",
                 textColor = PanelTheme.sub(tokens),
                 bgColor = PanelTheme.surface(tokens),
                 radiusDp = 999f,
                 density = d,
                 textSizeSp = 11.5f,
                 strokeColor = PanelTheme.border(tokens),
-                strokeWidthDp = 0.6f,
-                padHDp = 9,
+                strokeWidthDp = 0.5f,
+                padHDp = 10,
                 padVDp = 2,
             ) {
                 managingStylesInline = true
                 render()
             }.apply {
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
+                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d)).apply {
                     marginEnd = PanelTheme.dp(4, d)
                 }
             })
@@ -984,13 +1035,13 @@ class RewritePanelView(
             err != null -> {
                 outputText.typeface = Typeface.DEFAULT
                 outputText.text = if (isUnconfigured) {
-                    "尚未配置 AI 推理模型（BYOK），请前往设置配置后重试。"
+                    "尚未配置 AI 推理模型，请前往 AI 模型配置后重试。"
                 } else {
                     err
                 }
                 if (isUnconfigured && onOpenByokSettings != null) {
                     actionCtaBtn.visibility = View.VISIBLE
-                    actionCtaBtn.text = "前往配置 BYOK 网关 ›"
+                    actionCtaBtn.text = "前往 AI 模型配置 ›"
                     actionCtaBtn.setOnClickListener { onOpenByokSettings.invoke() }
                 } else {
                     actionCtaBtn.visibility = View.GONE
@@ -1036,9 +1087,9 @@ class RewritePanelView(
         if (state.redactions.isNotEmpty()) {
             privacyPill.visibility = View.VISIBLE
             privacyPill.text = if (state.showSanitizedPreview) {
-                "👁 查看还原结果"
+                "查看还原结果"
             } else {
-                "🛡 已保护 ${state.redactions.size} 项隐私"
+                "已脱敏 ${state.redactions.size} 项"
             }
         } else {
             privacyPill.visibility = View.GONE
@@ -1061,15 +1112,15 @@ class RewritePanelView(
             label = label,
             textColor = if (primary) PanelTheme.onAccent(tokens) else PanelTheme.text(tokens),
             bgColor = if (primary) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
-            radiusDp = 9f,
+            radiusDp = 10f,
             density = d,
             textSizeSp = 12f,
             strokeColor = if (primary) null else PanelTheme.border(tokens),
-            strokeWidthDp = 0.75f,
+            strokeWidthDp = 0.5f,
             onClick = onClick,
         ).apply {
-            layoutParams = LayoutParams(0, PanelTheme.dp(32, d), 1f).apply {
-                marginEnd = PanelTheme.dp(5, d)
+            layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+                marginEnd = PanelTheme.dp(6, d)
             }
         }
 }

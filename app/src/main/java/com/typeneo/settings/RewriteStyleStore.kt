@@ -25,6 +25,9 @@ interface RewriteStyleStorePort {
     fun addCustom(label: String, promptInstruction: String): RewriteStyleItem?
     fun update(id: String, label: String, promptInstruction: String): Boolean
     fun setEnabled(id: String, enabled: Boolean): Boolean
+    fun moveBy(id: String, delta: Int): Boolean
+    fun moveToTop(id: String): Boolean
+    fun reorder(orderedIds: List<String>): Boolean
     fun deleteCustom(id: String): Boolean
     fun resetDefaults()
 
@@ -132,6 +135,51 @@ open class InMemoryRewriteStyleStore(
             return false // Always keep at least one enabled style
         }
         items[idx] = cur.copy(enabled = enabled)
+        onMutatedLocked(items)
+        true
+    }
+
+    override fun moveBy(id: String, delta: Int): Boolean = synchronized(lock) {
+        if (delta == 0) return false
+        val idx = items.indexOfFirst { it.id == id }
+        if (idx < 0) return false
+        val target = idx + delta
+        if (target !in items.indices) return false
+        val moved = items.removeAt(idx)
+        items.add(target, moved)
+        onMutatedLocked(items)
+        true
+    }
+
+    override fun moveToTop(id: String): Boolean = synchronized(lock) {
+        val idx = items.indexOfFirst { it.id == id }
+        if (idx <= 0) return false
+        val moved = items.removeAt(idx)
+        items.add(0, moved)
+        onMutatedLocked(items)
+        true
+    }
+
+    override fun reorder(orderedIds: List<String>): Boolean = synchronized(lock) {
+        if (orderedIds.isEmpty() || items.size <= 1) return false
+        val byId = items.associateBy { it.id }
+        val reordered = ArrayList<RewriteStyleItem>(items.size)
+        val seen = HashSet<String>(items.size)
+        for (rawId in orderedIds) {
+            val id = rawId.trim()
+            val item = byId[id] ?: continue
+            if (seen.add(id)) {
+                reordered.add(item)
+            }
+        }
+        for (item in items) {
+            if (seen.add(item.id)) {
+                reordered.add(item)
+            }
+        }
+        if (reordered == items) return false
+        items.clear()
+        items.addAll(reordered)
         onMutatedLocked(items)
         true
     }

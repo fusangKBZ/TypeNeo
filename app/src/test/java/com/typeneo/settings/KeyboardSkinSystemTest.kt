@@ -158,6 +158,10 @@ class KeyboardSkinSystemTest {
             intArrayOf(0xFF000000.toInt(), 0xFFFFFFFF.toInt()),
         )
         assertTrue("Expected ~128 midGray, got $midGray", midGray in 127..129)
+
+        assertEquals(1, CustomSkinMediaStore.computeSampleSize(1080, 720, 1280))
+        assertEquals(2, CustomSkinMediaStore.computeSampleSize(3000, 2000, 1280))
+        assertEquals(4, CustomSkinMediaStore.computeSampleSize(6000, 4000, 1280))
     }
 
     @Test
@@ -433,9 +437,14 @@ class KeyboardSkinSystemTest {
 
         // Exact palette spot checks
         assertEquals(0xFFF3F5F9.toInt(), cloud.bg)
-        assertEquals(0xFF11141A.toInt(), obsidian.bg)
+        assertEquals(0xFF07080C.toInt(), obsidian.bg)
+        assertEquals(0xFFF4F6FA.toInt(), obsidian.primaryBtnBg)
+        assertEquals(0xFF090B10.toInt(), obsidian.primaryBtnText)
+        assertTrue(obsidian.useObsidianHairline)
         assertEquals(0xFF10162B.toInt(), aurora.bgColors[0])
         assertEquals(0xFF291D45.toInt(), aurora.bgColors[2])
+        assertFalse(aurora.useObsidianHairline)
+        assertEquals(aurora.accent, aurora.primaryBtnBg)
         assertEquals(0xFFFDF8F1.toInt(), whale.bgColors[0])
         assertEquals(0xFFF4E0CA.toInt(), whale.bgColors[2])
         assertEquals(0xFFFAF6FF.toInt(), gemini.bgColors[0])
@@ -465,5 +474,41 @@ class KeyboardSkinSystemTest {
         assertNotEquals(customLight.accent, customDark.accent)
         assertArrayEquals(intArrayOf(customLight.bg), customLight.bgColors)
         assertArrayEquals(intArrayOf(customDark.bg), customDark.bgColors)
+
+        // Prismatic Obsidian dark-mode isolation: enabled strictly for OBSIDIAN_NIGHT + dark custom-bg fallback,
+        // NEVER leaking into MIDNIGHT_AURORA or any light skin
+        assertEquals(4, KeyboardSkinCatalog.PRISMATIC_SPECTRUM_COLORS.size)
+        assertEquals(5, KeyboardSkinCatalog.PRISMATIC_SPECTRUM_CLOSED.size)
+        assertEquals(
+            KeyboardSkinCatalog.PRISMATIC_SPECTRUM_CLOSED.first(),
+            KeyboardSkinCatalog.PRISMATIC_SPECTRUM_CLOSED.last(),
+        )
+        assertTrue(KeyboardSkinCatalog.OBSIDIAN_NIGHT.voiceOverlay.usePrismaticDark)
+        assertTrue(KeyboardSkinCatalog.OBSIDIAN_NIGHT.meetingCard.usePrismaticDark)
+        assertEquals(0xFF090B10.toInt(), KeyboardSkinCatalog.OBSIDIAN_NIGHT.panel.onAccent)
+        assertEquals(0xFFF4F6FA.toInt(), KeyboardSkinCatalog.OBSIDIAN_NIGHT.meetingCard.primaryBtnBg)
+        assertEquals(0xFF090B10.toInt(), KeyboardSkinCatalog.OBSIDIAN_NIGHT.meetingCard.primaryBtnText)
+        assertEquals(0xFFF4F6FA.toInt(), KeyboardSkinCatalog.OBSIDIAN_NIGHT.voiceOverlay.orbActiveBg)
+        assertEquals(0xFF090B10.toInt(), KeyboardSkinCatalog.OBSIDIAN_NIGHT.voiceOverlay.orbActiveMainText)
+
+        assertFalse(KeyboardSkinCatalog.MIDNIGHT_AURORA.voiceOverlay.usePrismaticDark)
+        assertFalse(KeyboardSkinCatalog.MIDNIGHT_AURORA.meetingCard.usePrismaticDark)
+        assertFalse(KeyboardSkinCatalog.CLOUD_MIST.voiceOverlay.usePrismaticDark)
+        assertFalse(KeyboardSkinCatalog.BLUE_WHALE.voiceOverlay.usePrismaticDark)
+        assertFalse(KeyboardSkinCatalog.GEMINI_VIOLET.voiceOverlay.usePrismaticDark)
+        assertTrue(
+            KeyboardSkinCatalog.resolveVoiceOverlayPalette(
+                KeyboardSkinCatalog.BLUE_WHALE,
+                customBgEnabled = true,
+                effectiveIsDark = true,
+            ).usePrismaticDark,
+        )
+        assertFalse(
+            KeyboardSkinCatalog.resolveVoiceOverlayPalette(
+                KeyboardSkinCatalog.OBSIDIAN_NIGHT,
+                customBgEnabled = true,
+                effectiveIsDark = false,
+            ).usePrismaticDark,
+        )
     }
 }

@@ -459,21 +459,32 @@ object SettingsPortability {
         // 4. Rewrite styles
         var stylesApplied = 0
         if (rewriteStyleStore != null && bundle.rewriteStyles.isNotEmpty()) {
-            val existingById = rewriteStyleStore.listAll().associateBy { it.id }
+            val existingList = rewriteStyleStore.listAll()
+            val existingById = existingList.associateBy { it.id }
+            val existingCustomByKey = existingList
+                .filter { !it.isBuiltin }
+                .associateBy { "${it.label}\u0000${it.promptInstruction}" }
+            val importedOrder = ArrayList<String>(bundle.rewriteStyles.size)
             for (incoming in bundle.rewriteStyles) {
-                val existing = existingById[incoming.id]
-                if (existing != null) {
-                    if (rewriteStyleStore.update(incoming.id, incoming.label, incoming.promptInstruction)) {
-                        rewriteStyleStore.setEnabled(incoming.id, incoming.enabled)
+                val matchedExisting = existingById[incoming.id]
+                    ?: existingCustomByKey["${incoming.label}\u0000${incoming.promptInstruction}"]
+                if (matchedExisting != null) {
+                    if (rewriteStyleStore.update(matchedExisting.id, incoming.label, incoming.promptInstruction)) {
+                        rewriteStyleStore.setEnabled(matchedExisting.id, incoming.enabled)
+                        importedOrder.add(matchedExisting.id)
                         stylesApplied++
                     }
                 } else {
                     val created = rewriteStyleStore.addCustom(incoming.label, incoming.promptInstruction)
                     if (created != null) {
                         if (!incoming.enabled) rewriteStyleStore.setEnabled(created.id, false)
+                        importedOrder.add(created.id)
                         stylesApplied++
                     }
                 }
+            }
+            if (importedOrder.isNotEmpty()) {
+                rewriteStyleStore.reorder(importedOrder)
             }
         }
 

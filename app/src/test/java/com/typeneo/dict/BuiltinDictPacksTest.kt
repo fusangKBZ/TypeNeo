@@ -271,6 +271,7 @@ class BuiltinDictPacksTest {
         assertEquals("gduvjnle", entries["该睡觉了"])
         assertEquals("gfbfuvbuvc", entries["根本睡不着"])
         assertEquals("foxi", entries["佛系"])
+        assertEquals("hclo", entries["好咯"])
 
         val hotFile = File("src/main/assets/builtin_dicts/builtin_hot_memes_ent.txt")
             .takeIf { it.isFile }

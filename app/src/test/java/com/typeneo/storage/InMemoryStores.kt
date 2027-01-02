@@ -208,4 +208,19 @@ class InMemoryClipboardStore : ClipboardStorePort {
     override fun clearBucket(bucket: ClipboardBucket) {
         records.removeAll { it.bucket == bucket }
     }
+
+    @Synchronized
+    override fun restoreRecord(record: ClipboardRecord, policy: InputCapabilityPolicy) {
+        if (record.text.isEmpty()) return
+        val idToUse = if (record.id > 0L && records.none { it.id == record.id }) {
+            var cur = nextId.get()
+            while (record.id >= cur && !nextId.compareAndSet(cur, record.id + 1L)) {
+                cur = nextId.get()
+            }
+            record.id
+        } else {
+            nextId.getAndIncrement()
+        }
+        records.add(record.copy(id = idToUse))
+    }
 }

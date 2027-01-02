@@ -40,6 +40,47 @@ pub fn sanitize_entry_flows(source_flags: u32, allowed_flows: u32) -> u32 {
     }
 }
 
+pub const SCENE_ID_GENERAL: u8 = 0;
+pub const SCENE_ID_CHAT: u8 = 1;
+pub const SCENE_ID_DOC_FORMAL: u8 = 2;
+pub const SCENE_ID_CODE_TERMINAL: u8 = 3;
+
+const SCENE_BIT_CHAT: u8 = 1 << 0;
+const SCENE_BIT_DOC_FORMAL: u8 = 1 << 1;
+const SCENE_BIT_CODE_TERMINAL: u8 = 1 << 2;
+
+/// Bounded per-shard scene prior (`<= 0.45 ln`), applied strictly outside `ext_bonus_sentence_cap`
+/// so builtin domain shards with high `freq_score_ln` still separate cleanly by foreground app scene
+/// without overpowering learned personal unigrams/bigrams.
+pub const SCENE_SHARD_BONUS_LN: f32 = 0.42;
+
+/// Maps a mounted shard's full path or short pack id to its foreground-app scene bitmask.
+pub fn scene_mask_for_shard_id(shard_id: &str) -> u8 {
+    let norm = shard_id.replace('\\', "/").to_ascii_lowercase();
+    let file_name = norm.rsplit('/').next().unwrap_or(norm.as_str());
+    let pack = file_name
+        .strip_prefix("builtin_")
+        .unwrap_or(file_name)
+        .strip_suffix(".tnshd1")
+        .unwrap_or(file_name.strip_prefix("builtin_").unwrap_or(file_name));
+    match pack {
+        "daily_colloquial" | "hot_memes_ent" | "film_tv_variety" => SCENE_BIT_CHAT,
+        "gov_admin" | "thuocl_law" | "thuocl_caijing" => SCENE_BIT_DOC_FORMAL,
+        "thuocl_it" => SCENE_BIT_CODE_TERMINAL,
+        _ => 0,
+    }
+}
+
+#[inline]
+pub fn scene_id_to_bit(scene_id: u8) -> u8 {
+    match scene_id {
+        SCENE_ID_CHAT => SCENE_BIT_CHAT,
+        SCENE_ID_DOC_FORMAL => SCENE_BIT_DOC_FORMAL,
+        SCENE_ID_CODE_TERMINAL => SCENE_BIT_CODE_TERMINAL,
+        _ => 0,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedLexEntry {
     pub word_id: u32,
@@ -48,6 +89,7 @@ pub struct MergedLexEntry {
     pub syllable_count: u8,
     pub base_log_prob_ln: f32,
     pub ext_bonus_ln: f32,
+    pub scene_bonus_ln: f32,
     pub source_flags: u32,
     pub allowed_flows: u32,
 }
@@ -593,6 +635,7 @@ pub struct OverlayShard {
     pub default_source_flags: u32,
     pub default_allowed_flows: u32,
     pub union_source_flags: u32,
+    pub scene_mask: u8,
     pub enabled: bool,
     entries: Vec<TnshdEntry>, // sorted by code ASCII bytes
 }
@@ -624,12 +667,14 @@ impl OverlayShard {
             union_source_flags |= e.source_flags;
         }
         entries.sort_by(|a, b| a.code.as_bytes().cmp(b.code.as_bytes()));
+        let scene_mask = scene_mask_for_shard_id(&shard_id);
         Ok(Self {
             shard_id,
             display_name,
             default_source_flags,
             default_allowed_flows,
             union_source_flags,
+            scene_mask,
             enabled: true,
             entries,
         })
@@ -647,6 +692,7 @@ impl OverlayShard {
             union_source_flags |= e.source_flags;
         }
         entries.sort_by(|a, b| a.code.as_bytes().cmp(b.code.as_bytes()));
+        let scene_mask = scene_mask_for_shard_id(&shard_id);
         Self {
             shard_id,
             display_name,
@@ -656,6 +702,7 @@ impl OverlayShard {
                 file.default_allowed_flows,
             ),
             union_source_flags,
+            scene_mask,
             enabled: true,
             entries,
         }
@@ -728,6 +775,8 @@ pub struct OverlayTrie {
     shards: Vec<OverlayShard>,
     en_whitelist: Option<TnenwFile>,
     enabled_shard_source_mask: u32,
+    active_scene_id: u8,
+    scene_version: u64,
 }
 
 impl OverlayTrie {
@@ -737,7 +786,31 @@ impl OverlayTrie {
             shards: Vec::new(),
             en_whitelist,
             enabled_shard_source_mask: 0,
+            active_scene_id: SCENE_ID_GENERAL,
+            scene_version: 0,
         }
+    }
+
+    pub fn set_active_scene(&mut self, scene_id: u8) {
+        let clamped = if scene_id <= SCENE_ID_CODE_TERMINAL {
+            scene_id
+        } else {
+            SCENE_ID_GENERAL
+        };
+        if self.active_scene_id != clamped {
+            self.active_scene_id = clamped;
+            self.scene_version = self.scene_version.wrapping_add(1);
+        }
+    }
+
+    #[inline]
+    pub fn active_scene_id(&self) -> u8 {
+        self.active_scene_id
+    }
+
+    #[inline]
+    pub fn scene_version(&self) -> u64 {
+        self.scene_version
     }
 
     pub fn advise_dontneed(&self) {
@@ -924,15 +997,21 @@ impl OverlayTrie {
         readable_source_mask: u32,
         user_words: &[(String, f32, u32, u32)], // (text, ext_bonus_ln, source_flags, allowed_flows)
     ) -> Vec<MergedLexEntry> {
-        let mut shard_hits: Vec<&TnshdEntry> = Vec::new();
+        let active_scene_bit = scene_id_to_bit(self.active_scene_id);
+        let mut shard_hits: Vec<(&TnshdEntry, f32)> = Vec::new();
         if (self.enabled_shard_source_mask & readable_source_mask) != 0 {
             for shard in &self.shards {
                 if !shard.enabled || (shard.union_source_flags & readable_source_mask) == 0 {
                     continue;
                 }
+                let scene_bonus = if active_scene_bit != 0 && (shard.scene_mask & active_scene_bit) != 0 {
+                    SCENE_SHARD_BONUS_LN
+                } else {
+                    0.0
+                };
                 for e in shard.lookup_exact(code) {
                     if (e.source_flags & readable_source_mask) != 0 {
-                        shard_hits.push(e);
+                        shard_hits.push((e, scene_bonus));
                     }
                 }
             }
@@ -956,6 +1035,7 @@ impl OverlayTrie {
                     syllable_count: w.syllable_count,
                     base_log_prob_ln: w.base_log_prob_ln,
                     ext_bonus_ln: 0.0,
+                    scene_bonus_ln: 0.0,
                     source_flags: w.source_flags,
                     allowed_flows: sanitize_entry_flows(w.source_flags, w.allowed_flows),
                 });
@@ -1005,6 +1085,7 @@ impl OverlayTrie {
                     syllable_count: w.syllable_count,
                     base_log_prob_ln: w.base_log_prob_ln,
                     ext_bonus_ln: 0.0,
+                    scene_bonus_ln: 0.0,
                     source_flags: w.source_flags,
                     allowed_flows: sanitize_entry_flows(w.source_flags, w.allowed_flows),
                 });
@@ -1012,7 +1093,7 @@ impl OverlayTrie {
         }
 
         // 2. Enabled TNSHD1 shards matching this code (binary search on sorted shard entries)
-        for e in shard_hits {
+        for (e, scene_bonus) in shard_hits {
             let core_wid = self.core.word_id_for_text(&e.word).unwrap_or(0);
             let ext_bonus = normalized_ext_bonus_for(e.source_flags, e.freq_score_ln);
             let key = e.word.as_str();
@@ -1035,6 +1116,9 @@ impl OverlayTrie {
                 if ext_bonus > existing.ext_bonus_ln {
                     existing.ext_bonus_ln = ext_bonus;
                 }
+                if scene_bonus > existing.scene_bonus_ln {
+                    existing.scene_bonus_ln = scene_bonus;
+                }
             } else {
                 let idx = out.len();
                 idx_by_text.insert(key, idx);
@@ -1045,6 +1129,7 @@ impl OverlayTrie {
                     syllable_count: syl_count,
                     base_log_prob_ln: e.freq_score_ln,
                     ext_bonus_ln: ext_bonus,
+                    scene_bonus_ln: scene_bonus,
                     source_flags: e.source_flags,
                     allowed_flows: sanitize_entry_flows(e.source_flags, e.allowed_flows),
                 });
@@ -1082,6 +1167,7 @@ impl OverlayTrie {
                         syllable_count: syl_count,
                         base_log_prob_ln: 0.0,
                         ext_bonus_ln: *ext_bonus,
+                        scene_bonus_ln: 0.0,
                         source_flags: *sf,
                         allowed_flows: sanitize_entry_flows(*sf, *af),
                     });
@@ -1175,6 +1261,7 @@ impl OverlayTrie {
                                 syllable_count: w.syllable_count,
                                 base_log_prob_ln: w.base_log_prob_ln,
                                 ext_bonus_ln: 0.0,
+                                scene_bonus_ln: 0.0,
                                 source_flags: w.source_flags,
                                 allowed_flows: sanitize_entry_flows(w.source_flags, w.allowed_flows),
                             });
@@ -1184,10 +1271,16 @@ impl OverlayTrie {
             }
 
             if shard_has_prefix {
+                let active_scene_bit = scene_id_to_bit(self.active_scene_id);
                 for shard in &self.shards {
                     if !shard.enabled || (shard.union_source_flags & readable_source_mask) == 0 {
                         continue;
                     }
+                    let scene_bonus = if active_scene_bit != 0 && (shard.scene_mask & active_scene_bit) != 0 {
+                        SCENE_SHARD_BONUS_LN
+                    } else {
+                        0.0
+                    };
                     for e in shard.lookup_exact(full_code.as_str()) {
                         if (e.source_flags & readable_source_mask) == 0 {
                             continue;
@@ -1213,6 +1306,9 @@ impl OverlayTrie {
                             if ext_bonus > existing.ext_bonus_ln {
                                 existing.ext_bonus_ln = ext_bonus;
                             }
+                            if scene_bonus > existing.scene_bonus_ln {
+                                existing.scene_bonus_ln = scene_bonus;
+                            }
                         } else {
                             let idx = out.len();
                             idx_by_text.insert(e.word.clone(), idx);
@@ -1223,6 +1319,7 @@ impl OverlayTrie {
                                 syllable_count: syl_count,
                                 base_log_prob_ln: e.freq_score_ln,
                                 ext_bonus_ln: ext_bonus,
+                                scene_bonus_ln: scene_bonus,
                                 source_flags: e.source_flags,
                                 allowed_flows: sanitize_entry_flows(e.source_flags, e.allowed_flows),
                             });
@@ -1260,6 +1357,7 @@ impl OverlayTrie {
                             syllable_count: syl_count,
                             base_log_prob_ln: 0.0,
                             ext_bonus_ln: ext_bonus,
+                            scene_bonus_ln: 0.0,
                             source_flags: sf,
                             allowed_flows: sanitize_entry_flows(sf, af),
                         });
@@ -1435,5 +1533,87 @@ mod tests {
 
         let decoded_en = TnenwFile::decode(&ebuf).unwrap();
         assert_eq!(decoded_en.lookup(LayoutId::Standard14, &[4, 6, 6]).len(), 1);
+    }
+
+    #[test]
+    fn app_scene_shard_prior_matches_full_paths_and_zero_drifts_in_general() {
+        assert_eq!(
+            scene_mask_for_shard_id("/data/user/0/com.typeneo.ime/files/shards/builtin_daily_colloquial.tnshd1"),
+            scene_id_to_bit(SCENE_ID_CHAT)
+        );
+        assert_eq!(
+            scene_mask_for_shard_id(r"C:\shards\BUILTIN_GOV_ADMIN.TNSHD1"),
+            scene_id_to_bit(SCENE_ID_DOC_FORMAL)
+        );
+        assert_eq!(
+            scene_mask_for_shard_id("builtin_thuocl_it"),
+            scene_id_to_bit(SCENE_ID_CODE_TERMINAL)
+        );
+        assert_eq!(scene_mask_for_shard_id("user_custom_pack.tnshd1"), 0);
+
+        let core_file = CoreDict::build_tndat_file(special_entries(), vec![]);
+        let core = CoreDict::from_bytes(&core_file.encode()).unwrap();
+        let mut overlay = OverlayTrie::new(core, None);
+        let mk_shard = |id: &str, word: &str| {
+            OverlayShard::from_file(
+                id.to_string(),
+                id.to_string(),
+                TnshdFile {
+                    common: CommonHeader {
+                        magic: "TNSHD1".into(),
+                        format_version: FORMAT_VERSION_V1,
+                        header_size: 112,
+                        flags: 0,
+                        payload_size: 0,
+                        xiaohe_table_sha256: xiaohe_table_sha256(),
+                    },
+                    shard_id_hash: 0x55,
+                    default_source_flags: SOURCE_EXT,
+                    default_allowed_flows: FLOW_ALL,
+                    entries: vec![TnshdEntry {
+                        code: "uuli".into(),
+                        word: word.into(),
+                        freq_score_ln: 2.8,
+                        source_flags: SOURCE_EXT,
+                        allowed_flows: FLOW_ALL,
+                    }],
+                },
+            )
+        };
+        overlay.mount_shard(mk_shard(
+            "/data/user/0/com.typeneo.ime/files/shards/builtin_daily_colloquial.tnshd1",
+            "顺溜",
+        ));
+        overlay.mount_shard(mk_shard(
+            "/data/user/0/com.typeneo.ime/files/shards/builtin_gov_admin.tnshd1",
+            "受理",
+        ));
+
+        // Default GENERAL (0) -> zero drift
+        assert_eq!(overlay.active_scene_id(), SCENE_ID_GENERAL);
+        let v0 = overlay.scene_version();
+        let hits0 = overlay.lookup_merged("uuli", SOURCE_CORE | SOURCE_EXT, &[]);
+        assert!(hits0.iter().all(|h| h.scene_bonus_ln == 0.0));
+
+        // Setting same scene or out-of-range (normalizes to 0) keeps version stable
+        overlay.set_active_scene(99);
+        assert_eq!(overlay.active_scene_id(), SCENE_ID_GENERAL);
+        assert_eq!(overlay.scene_version(), v0);
+
+        // CHAT (1) -> boosts colloquial shard only & bumps scene_version
+        overlay.set_active_scene(SCENE_ID_CHAT);
+        assert_eq!(overlay.scene_version(), v0 + 1);
+        let hits_chat = overlay.lookup_merged("uuli", SOURCE_CORE | SOURCE_EXT, &[]);
+        let chat_w = hits_chat.iter().find(|h| h.text == "顺溜").unwrap();
+        let doc_w = hits_chat.iter().find(|h| h.text == "受理").unwrap();
+        assert!((chat_w.scene_bonus_ln - SCENE_SHARD_BONUS_LN).abs() < 1e-6);
+        assert_eq!(doc_w.scene_bonus_ln, 0.0);
+
+        // DOC_FORMAL (2) -> flips bonus cleanly to office shard
+        overlay.set_active_scene(SCENE_ID_DOC_FORMAL);
+        assert_eq!(overlay.scene_version(), v0 + 2);
+        let hits_doc = overlay.lookup_merged("uuli", SOURCE_CORE | SOURCE_EXT, &[]);
+        assert_eq!(hits_doc.iter().find(|h| h.text == "顺溜").unwrap().scene_bonus_ln, 0.0);
+        assert!((hits_doc.iter().find(|h| h.text == "受理").unwrap().scene_bonus_ln - SCENE_SHARD_BONUS_LN).abs() < 1e-6);
     }
 }

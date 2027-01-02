@@ -41,7 +41,7 @@ class CandidateExpandedPanelView(
 
         railContainer = LinearLayout(context).apply {
             orientation = VERTICAL
-            setPadding(PanelTheme.dp(3, d), PanelTheme.dp(3, d), PanelTheme.dp(3, d), PanelTheme.dp(3, d))
+            setPadding(PanelTheme.dp(4, d), PanelTheme.dp(4, d), PanelTheme.dp(4, d), PanelTheme.dp(4, d))
         }
         railScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
@@ -49,12 +49,12 @@ class CandidateExpandedPanelView(
             clipToPadding = true
             background = PanelTheme.roundedBg(
                 railBgColor(tokens),
-                8f,
+                12f,
                 d,
                 strokeColor = PanelTheme.border(tokens),
-                strokeWidthDp = 0.6f,
+                strokeWidthDp = 0.5f,
             )
-            layoutParams = LayoutParams(PanelTheme.dp(52, d), LayoutParams.MATCH_PARENT).apply {
+            layoutParams = LayoutParams(PanelTheme.dp(56, d), LayoutParams.MATCH_PARENT).apply {
                 marginEnd = PanelTheme.dp(6, d)
             }
             addView(railContainer, ViewGroup.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -85,10 +85,10 @@ class CandidateExpandedPanelView(
         railScroll.visibility = if (showSyllableRail) View.VISIBLE else View.GONE
         railScroll.background = PanelTheme.roundedBg(
             railBgColor(tokens),
-            8f,
+            12f,
             d,
             strokeColor = PanelTheme.border(tokens),
-            strokeWidthDp = 0.6f,
+            strokeWidthDp = 0.5f,
         )
         railContainer.removeAllViews()
         val slot = state.activeSyllableSlot
@@ -101,8 +101,8 @@ class CandidateExpandedPanelView(
                     textSize = 10.5f
                     gravity = Gravity.CENTER
                     setTextColor(0xFFE5484D.toInt())
-                    background = PanelTheme.roundedBg(0x14E5484D, 6f, d)
-                    setPadding(PanelTheme.dp(2, d), PanelTheme.dp(5, d), PanelTheme.dp(2, d), PanelTheme.dp(5, d))
+                    background = PanelTheme.pressableRoundedBg(0x14E5484D, 8f, d)
+                    setPadding(PanelTheme.dp(2, d), PanelTheme.dp(6, d), PanelTheme.dp(2, d), PanelTheme.dp(6, d))
                     layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                         bottomMargin = PanelTheme.dp(3, d)
                     }
@@ -118,11 +118,11 @@ class CandidateExpandedPanelView(
                     typeface = if (opt.isLocked) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                     setTextColor(if (opt.isLocked) PanelTheme.onAccent(tokens) else PanelTheme.text(tokens))
                     background = if (opt.isLocked) {
-                        PanelTheme.roundedBg(PanelTheme.accent(tokens), 6f, d)
+                        PanelTheme.pressableRoundedBg(PanelTheme.accent(tokens), 8f, d)
                     } else {
-                        null
+                        PanelTheme.pressableRoundedBg(0x00000000, 8f, d)
                     }
-                    setPadding(PanelTheme.dp(2, d), PanelTheme.dp(5, d), PanelTheme.dp(2, d), PanelTheme.dp(5, d))
+                    setPadding(PanelTheme.dp(2, d), PanelTheme.dp(6, d), PanelTheme.dp(2, d), PanelTheme.dp(6, d))
                     layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                         bottomMargin = PanelTheme.dp(3, d)
                     }
@@ -155,14 +155,14 @@ class CandidateExpandedPanelView(
                 typeface = if (isFirst) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 setTextColor(if (isFirst) PanelTheme.accent(tokens) else PanelTheme.text(tokens))
                 gravity = if (span == 4) Gravity.CENTER_VERTICAL or Gravity.START else Gravity.CENTER
-                minHeight = PanelTheme.dp(38, d)
+                minHeight = PanelTheme.dp(40, d)
                 setPadding(PanelTheme.dp(8, d), PanelTheme.dp(6, d), PanelTheme.dp(8, d), PanelTheme.dp(6, d))
-                background = PanelTheme.roundedBg(
-                    PanelTheme.surface(tokens),
-                    7f,
+                background = PanelTheme.pressableRoundedBg(
+                    if (isFirst) PanelTheme.accentSoft(tokens) else PanelTheme.surface(tokens),
+                    10f,
                     d,
-                    strokeColor = PanelTheme.border(tokens),
-                    strokeWidthDp = 0.6f,
+                    strokeColor = if (isFirst) PanelTheme.accent(tokens) else PanelTheme.border(tokens),
+                    strokeWidthDp = if (isFirst) 0.9f else 0.5f,
                 )
                 elevation = if (Color.alpha(PanelTheme.surface(tokens)) == 255) d else 0f
                 maxLines = 2

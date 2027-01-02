@@ -72,6 +72,7 @@ data class MeetingCardSkinPalette(
     val headerAvatarRim: Int = 0,
     val watermarkResName: String? = null,
     val watermarkAlpha: Float = 0.18f,
+    val usePrismaticDark: Boolean = false,
 )
 
 data class VoiceOverlaySkinPalette(
@@ -98,6 +99,7 @@ data class VoiceOverlaySkinPalette(
     val cancelPadBg: Int,
     val cancelPadBorder: Int,
     val cancelPadText: Int,
+    val usePrismaticDark: Boolean = false,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -124,7 +126,8 @@ data class VoiceOverlaySkinPalette(
             cancelActiveBorder == other.cancelActiveBorder &&
             cancelPadBg == other.cancelPadBg &&
             cancelPadBorder == other.cancelPadBorder &&
-            cancelPadText == other.cancelPadText
+            cancelPadText == other.cancelPadText &&
+            usePrismaticDark == other.usePrismaticDark
     }
 
     override fun hashCode(): Int {
@@ -151,6 +154,7 @@ data class VoiceOverlaySkinPalette(
         result = 31 * result + cancelPadBg
         result = 31 * result + cancelPadBorder
         result = 31 * result + cancelPadText
+        result = 31 * result + usePrismaticDark.hashCode()
         return result
     }
 }
@@ -399,103 +403,106 @@ object KeyboardSkinCatalog {
     val OBSIDIAN_NIGHT = KeyboardSkinSpec(
         id = ID_OBSIDIAN_NIGHT,
         name = "曜石暗夜",
-        subtitle = "OLED 深空黑 · 夜间护眼",
+        subtitle = "OLED 碳黑 · 棱镜微光",
         isDark = true,
-        bgColors = intArrayOf(0xFF11141A.toInt()),
+        bgColors = intArrayOf(0xFF07080C.toInt()),
         decorKind = SkinDecorKind.NONE,
         defaultKeyOpacity = 1.0f,
-        topBarBg = 0xFF181C24.toInt(),
-        topBarBorder = 0xFF262C38.toInt(),
-        railBg = 0xFF181C24.toInt(),
-        keyNormal = 0xFF222733.toInt(),
-        keyPress = 0xFF313849.toInt(),
-        keyFn = 0xFF181C25.toInt(),
-        keyFnPress = 0xFF262D3B.toInt(),
+        topBarBg = 0xF20D0F15.toInt(),
+        topBarBorder = 0x24FFFFFF,
+        railBg = 0xFF0D0F15.toInt(),
+        keyNormal = 0xFF161922.toInt(),
+        keyPress = 0xFF232838.toInt(),
+        keyFn = 0xFF0E1118.toInt(),
+        keyFnPress = 0xFF1B202E.toInt(),
         keyStroke = 0x22FFFFFF,
-        keyFnStroke = 0x18FFFFFF,
-        shadowColor = 0x7A000000,
-        textColor = 0xFFF1F5FA.toInt(),
-        subColor = 0xFF7E8796.toInt(),
-        hintColor = 0xFF7CB4FF.toInt(),
-        accent = 0xFF4C94FF.toInt(),
-        accentEnd = 0xFF4C94FF.toInt(),
-        accentPressed = 0xFF3A7FE6.toInt(),
-        accentSoft = 0x2E4C94FF,
+        keyFnStroke = 0x16FFFFFF,
+        shadowColor = 0x99000000.toInt(),
+        textColor = 0xFFF4F6FA.toInt(),
+        subColor = 0xFF7C8598.toInt(),
+        hintColor = 0xFFA4B0FF.toInt(),
+        accent = 0xFF8E9CFF.toInt(),
+        accentEnd = 0xFF69C8FF.toInt(),
+        accentPressed = 0xFF7382EE.toInt(),
+        accentSoft = 0x288E9CFF,
         floatIcon = FloatIconSkinPalette(
             style = FloatIconStyle.WAVE_DARK,
-            bgColor = 0xEB1C212C.toInt(),
-            bgActiveColor = 0xF8242B3A.toInt(),
-            strokeColor = 0xFF353D4F.toInt(),
-            strokeRecordingColor = 0xFF4C94FF.toInt(),
-            waveOrAccentColor = 0xFF4C94FF.toInt(),
+            bgColor = 0xF20C0E14.toInt(),
+            bgActiveColor = 0xFA141824.toInt(),
+            strokeColor = 0x38FFFFFF,
+            strokeRecordingColor = 0xFF8E9CFF.toInt(),
+            waveOrAccentColor = 0xFFF4F6FA.toInt(),
         ),
         meetingCard = MeetingCardSkinPalette(
             isDark = true,
-            cardBg = 0xF5181C24.toInt(),
-            cardBorder = 0xFF2D3545.toInt(),
-            headerBg = 0xFF1F2530.toInt(),
-            titleColor = 0xFFF1F5FA.toInt(),
-            subColor = 0xFF8C96A8.toInt(),
-            accentColor = 0xFF4C94FF.toInt(),
-            pillBg = 0xFF252D3D.toInt(),
-            pillBorder = 0xFF3A4760.toInt(),
-            pillText = 0xFF8EC0FF.toInt(),
-            bubbleBg = 0xFF202633.toInt(),
-            bubbleBorder = 0xFF2E3749.toInt(),
-            levelTrack = 0xFF272F3E.toInt(),
-            levelFill = 0xFF4C94FF.toInt(),
-            primaryBtnBg = 0xFF4C94FF.toInt(),
-            primaryBtnText = 0xFFFFFFFF.toInt(),
-            primaryBtnBorder = 0xFF3B82F6.toInt(),
-            secondaryBtnBg = 0xFF252C3B.toInt(),
-            secondaryBtnText = 0xFFE2E8F0.toInt(),
-            secondaryBtnBorder = 0xFF343D50.toInt(),
-            dangerBtnBg = 0xFF3A1F24.toInt(),
+            cardBg = 0xFA0B0D13.toInt(),
+            cardBorder = 0x2EFFFFFF,
+            headerBg = 0xFF10131C.toInt(),
+            titleColor = 0xFFF4F6FA.toInt(),
+            subColor = 0xFF8B95A8.toInt(),
+            accentColor = 0xFF8E9CFF.toInt(),
+            pillBg = 0xFF181C28.toInt(),
+            pillBorder = 0x30FFFFFF,
+            pillText = 0xFFB8C2FF.toInt(),
+            bubbleBg = 0xFF141824.toInt(),
+            bubbleBorder = 0x22FFFFFF,
+            levelTrack = 0xFF1A1E2A.toInt(),
+            levelFill = 0xFF8E9CFF.toInt(),
+            primaryBtnBg = 0xFFF4F6FA.toInt(),
+            primaryBtnText = 0xFF090B10.toInt(),
+            primaryBtnBorder = 0x55FFFFFF,
+            secondaryBtnBg = 0xFF181C28.toInt(),
+            secondaryBtnText = 0xFFE6ECF7.toInt(),
+            secondaryBtnBorder = 0x28FFFFFF,
+            dangerBtnBg = 0xFF2E1419.toInt(),
             dangerBtnText = 0xFFFCA5A5.toInt(),
-            dangerBtnBorder = 0xFF5A2A32.toInt(),
-            dividerColor = 0xFF2A3242.toInt(),
-            summaryBg = 0xFF1F293B.toInt(),
-            summaryBorder = 0xFF364869.toInt(),
-            summaryTitleColor = 0xFF8EC0FF.toInt(),
-            summaryTextColor = 0xFFE2E8F0.toInt(),
+            dangerBtnBorder = 0xFF5A232D.toInt(),
+            dividerColor = 0x1EFFFFFF,
+            summaryBg = 0xFF131724.toInt(),
+            summaryBorder = 0x388E9CFF,
+            summaryTitleColor = 0xFFB8C2FF.toInt(),
+            summaryTextColor = 0xFFE6ECF7.toInt(),
+            usePrismaticDark = true,
         ),
         voiceOverlay = VoiceOverlaySkinPalette(
             isDark = true,
-            scrimColors = intArrayOf(0xD60C1018.toInt(), 0xE6111622.toInt()),
-            compactBarBg = 0xF0151A24.toInt(),
-            releasePadBg = 0xF51A202C.toInt(),
-            releasePadBorder = 0xFF303A4D.toInt(),
-            releasePadText = 0xFFD5DFEE.toInt(),
-            accentText = 0xFF7CB4FF.toInt(),
-            orbBg = 0xF2232A38.toInt(),
-            orbBorder = 0xFF3E4A62.toInt(),
-            orbMainText = 0xFFF2F6FC.toInt(),
-            orbSubText = 0xFFA2B0C6.toInt(),
-            orbActiveBg = 0xFF4C94FF.toInt(),
-            orbActiveBgEnd = 0xFF3478E8.toInt(),
-            orbActiveBorder = 0xFF9AC5FF.toInt(),
-            orbActiveMainText = 0xFFFFFFFF.toInt(),
-            orbActiveSubText = 0xEBF0F7FF.toInt(),
-            cancelBg = 0x42E5484D.toInt(),
-            cancelBorder = 0x73FF8286.toInt(),
+            scrimColors = intArrayOf(0xE6050609.toInt(), 0xF4080A10.toInt()),
+            compactBarBg = 0xF20C0E14.toInt(),
+            releasePadBg = 0xF50E1118.toInt(),
+            releasePadBorder = 0x32FFFFFF,
+            releasePadText = 0xFFDCE2EE.toInt(),
+            accentText = 0xFF9EA9FF.toInt(),
+            orbBg = 0xF2141824.toInt(),
+            orbBorder = 0x34FFFFFF,
+            orbMainText = 0xFFF4F6FA.toInt(),
+            orbSubText = 0xFF9AA5BA.toInt(),
+            orbActiveBg = 0xFFF4F6FA.toInt(),
+            orbActiveBgEnd = 0xFFE7ECF8.toInt(),
+            orbActiveBorder = 0xFFFFFFFF.toInt(),
+            orbActiveMainText = 0xFF090B10.toInt(),
+            orbActiveSubText = 0xCC2A3142.toInt(),
+            cancelBg = 0x36E5484D,
+            cancelBorder = 0x7AFF8286,
             cancelActiveBg = 0xFFE5484D.toInt(),
             cancelActiveBorder = 0xFFFF9C9F.toInt(),
-            cancelPadBg = 0xF2331920.toInt(),
-            cancelPadBorder = 0xFF6B2D38.toInt(),
+            cancelPadBg = 0xF22C1218.toInt(),
+            cancelPadBorder = 0xFF6B2834.toInt(),
             cancelPadText = 0xFFFFA8AD.toInt(),
+            usePrismaticDark = true,
         ),
         panel = PanelSkinPalette(
             isDark = true,
-            bgColors = intArrayOf(0xFF11141A.toInt()),
-            bgSolid = 0xFF161A22.toInt(),
-            railBg = 0xFF181C24.toInt(),
-            surface = 0xFF222733.toInt(),
-            fnSurface = 0xFF191E28.toInt(),
-            border = 0xFF303746.toInt(),
-            text = 0xFFF1F5FA.toInt(),
-            sub = 0xFF838D9F.toInt(),
-            accent = 0xFF4C94FF.toInt(),
-            accentSoft = 0x2E4C94FF,
+            bgColors = intArrayOf(0xFF07080C.toInt()),
+            bgSolid = 0xFF0C0E14.toInt(),
+            railBg = 0xFF0E1118.toInt(),
+            surface = 0xFF161A24.toInt(),
+            fnSurface = 0xFF10131B.toInt(),
+            border = 0x26FFFFFF,
+            text = 0xFFF4F6FA.toInt(),
+            sub = 0xFF8892A6.toInt(),
+            accent = 0xFF8E9CFF.toInt(),
+            accentSoft = 0x288E9CFF,
+            onAccent = 0xFF090B10.toInt(),
         ),
     )
 
@@ -606,7 +613,7 @@ object KeyboardSkinCatalog {
     val BLUE_WHALE = KeyboardSkinSpec(
         id = ID_BLUE_WHALE,
         name = "蓝色大肥鱼",
-        subtitle = "淡百褶杏暖白 · 角色双态头像",
+        subtitle = "暖白百褶 · 角色双态",
         isDark = false,
         bgColors = intArrayOf(0xFFFDF8F1.toInt(), 0xFFFAEEE0.toInt(), 0xFFF4E0CA.toInt()),
         decorKind = SkinDecorKind.PLEATED_CREAM_LACE,
@@ -722,7 +729,7 @@ object KeyboardSkinCatalog {
     val GEMINI_VIOLET = KeyboardSkinSpec(
         id = ID_GEMINI_VIOLET,
         name = "哈基米星紫",
-        subtitle = "星云薰衣草 · 正/侧耳双态头像",
+        subtitle = "星云紫韵 · 双态头像",
         isDark = false,
         bgColors = intArrayOf(0xFFFAF6FF.toInt(), 0xFFF2EAFF.toInt(), 0xFFE6D9FC.toInt()),
         decorKind = SkinDecorKind.NEBULA_STARS,
@@ -883,6 +890,41 @@ object KeyboardSkinCatalog {
         return (argb and 0x00FFFFFF) or (outAlpha shl 24)
     }
 
+    /**
+     * Concentric inner corner radius formula: `R_inner = max(R_min, R_outer - border - padding)`.
+     * Sanitizes non-finite/negative inputs so nested containers never bulge visually.
+     */
+    fun computeConcentricRadiusDp(
+        outerRadiusDp: Float,
+        borderWidthDp: Float = 0f,
+        paddingDp: Float = 0f,
+        minRadiusDp: Float = 4f,
+    ): Float {
+        val safeMin = if (minRadiusDp.isFinite()) minRadiusDp.coerceAtLeast(0f) else 4f
+        if (!outerRadiusDp.isFinite()) return safeMin
+        val safeOuter = outerRadiusDp.coerceAtLeast(0f)
+        val safeBorder = if (borderWidthDp.isFinite()) borderWidthDp.coerceAtLeast(0f) else 0f
+        val safePadding = if (paddingDp.isFinite()) paddingDp.coerceAtLeast(0f) else 0f
+        return maxOf(safeMin, safeOuter - safeBorder - safePadding)
+    }
+
+    /** 4-stop prismatic rim spectrum (Warm Peach-Gold -> Orchid Magenta -> Electric Indigo -> Ice Cyan). */
+    val PRISMATIC_SPECTRUM_COLORS: IntArray = intArrayOf(
+        0xFFF5A67E.toInt(),
+        0xFFD968C8.toInt(),
+        0xFF7C7BFF.toInt(),
+        0xFF59C8FF.toInt(),
+    )
+
+    /** Closed 5-stop loop for circular `SweepGradient` prismatic halo rings. */
+    val PRISMATIC_SPECTRUM_CLOSED: IntArray = intArrayOf(
+        0xFFF5A67E.toInt(),
+        0xFFD968C8.toInt(),
+        0xFF7C7BFF.toInt(),
+        0xFF59C8FF.toInt(),
+        0xFFF5A67E.toInt(),
+    )
+
     fun resolveVoiceOverlayPalette(
         skin: KeyboardSkinSpec,
         customBgEnabled: Boolean,
@@ -891,7 +933,7 @@ object KeyboardSkinCatalog {
         if (!customBgEnabled) return skin.voiceOverlay
         return if (effectiveIsDark) {
             OBSIDIAN_NIGHT.voiceOverlay.copy(
-                scrimColors = intArrayOf(0xC40C1018.toInt(), 0xD6121724.toInt()),
+                scrimColors = intArrayOf(0xC8050609.toInt(), 0xDC080A10.toInt()),
             )
         } else {
             CLOUD_MIST.voiceOverlay.copy(
@@ -908,11 +950,11 @@ object KeyboardSkinCatalog {
         if (!customBgEnabled) return skin.panel
         return if (effectiveIsDark) {
             OBSIDIAN_NIGHT.panel.copy(
-                bgColors = intArrayOf(0xA611141A.toInt()),
-                railBg = 0xC8181C24.toInt(),
-                surface = 0xE6222733.toInt(),
-                fnSurface = 0xDC191E28.toInt(),
-                border = 0x66FFFFFF,
+                bgColors = intArrayOf(0xB407080C.toInt()),
+                railBg = 0xCC0D0F15.toInt(),
+                surface = 0xE6161A24.toInt(),
+                fnSurface = 0xDC10131B.toInt(),
+                border = 0x48FFFFFF,
             )
         } else {
             CLOUD_MIST.panel.copy(

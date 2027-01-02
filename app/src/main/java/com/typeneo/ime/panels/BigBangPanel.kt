@@ -20,6 +20,7 @@ import com.typeneo.contracts.ThemeTokens
 import com.typeneo.contracts.Utf16Range
 import com.typeneo.contracts.WriteOutcome
 import com.typeneo.ime.guard.GraphemeStepper
+import com.typeneo.settings.SpringSegmentedControl
 
 enum class BigBangMode(val label: String) {
     CHAR("逐字"),
@@ -520,16 +521,16 @@ class BigBangPanelView(
     private val clipboardStore: ClipboardStorePort,
     private val systemClipboard: SystemClipboardPort,
     private val subPanelHost: SubPanelHost,
-    private val tokens: ThemeTokens,
+    private var tokens: ThemeTokens,
 ) : LinearLayout(context) {
 
-    private val modeCharBtn = Button(context)
-    private val modeWordBtn = Button(context)
+    private val modeSegment: SpringSegmentedControl
     private val statusText = TextView(context)
     private val density = resources.displayMetrics.density
     private val flow = TokenFlowLayout(context, PanelTheme.dp(5, density), PanelTheme.dp(5, density))
     private val scrollView = ScrollView(context)
     private val tokenViews = mutableListOf<TextView>()
+    private val footerButtons = mutableListOf<Pair<Button, Boolean>>()
 
     private var lastTouchX: Float = 0f
     private var lastTouchY: Float = 0f
@@ -563,33 +564,31 @@ class BigBangPanelView(
                 bottomMargin = PanelTheme.dp(6, density)
             }
         }
-        modeCharBtn.apply {
-            PanelTheme.applyFlatStyle(this)
-            text = BigBangMode.CHAR.label
-            textSize = 11.5f
-            setOnClickListener {
-                controller.setMode(BigBangMode.CHAR)
+        modeSegment = SpringSegmentedControl(
+            context = context,
+            options = listOf(BigBangMode.CHAR.name to BigBangMode.CHAR.label, BigBangMode.WORD.name to BigBangMode.WORD.label),
+            initialSelectedKey = controller.mode.name,
+            trackBgColor = PanelTheme.railBg(tokens),
+            thumbBgColor = PanelTheme.surface(tokens),
+            activeTextColor = PanelTheme.text(tokens),
+            inactiveTextColor = PanelTheme.sub(tokens),
+            thumbStrokeColor = PanelTheme.border(tokens),
+            compact = true,
+            onSelected = { key ->
+                val mode = BigBangMode.entries.firstOrNull { it.name == key } ?: BigBangMode.CHAR
+                controller.setMode(mode)
                 rebuildTokens()
+            },
+        ).apply {
+            layoutParams = LayoutParams(PanelTheme.dp(112, density), LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = PanelTheme.dp(8, density)
             }
         }
-        modeWordBtn.apply {
-            PanelTheme.applyFlatStyle(this)
-            text = BigBangMode.WORD.label
-            textSize = 11.5f
-            setOnClickListener {
-                controller.setMode(BigBangMode.WORD)
-                rebuildTokens()
-            }
-        }
-        head.addView(modeCharBtn, LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, density)).apply {
-            marginEnd = PanelTheme.dp(3, density)
-        })
-        head.addView(modeWordBtn, LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, density)).apply {
-            marginEnd = PanelTheme.dp(8, density)
-        })
+        head.addView(modeSegment)
         statusText.apply {
             textSize = 11.5f
             maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(PanelTheme.sub(tokens))
             layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -602,10 +601,10 @@ class BigBangPanelView(
             isVerticalScrollBarEnabled = false
             background = PanelTheme.roundedBg(
                 PanelTheme.surface(tokens),
-                12f,
+                14f,
                 density,
                 strokeColor = PanelTheme.border(tokens),
-                strokeWidthDp = 0.6f,
+                strokeWidthDp = 0.5f,
             )
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
                 bottomMargin = PanelTheme.dp(6, density)
@@ -617,27 +616,57 @@ class BigBangPanelView(
 
         val footer = LinearLayout(context).apply {
             orientation = HORIZONTAL
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(34, density))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(36, density))
         }
-        footer.addView(makeFooterBtn("清空", false) {
+        footer.addView(makeFooterBtn("清空", false, hasTrailingGap = true) {
             controller.clearSelection()
             syncSelectionVisuals()
         })
-        footer.addView(makeFooterBtn("全选", false) {
+        footer.addView(makeFooterBtn("全选", false, hasTrailingGap = true) {
             controller.selectAll()
             syncSelectionVisuals()
         })
-        footer.addView(makeFooterBtn("复制", false) {
+        footer.addView(makeFooterBtn("复制", false, hasTrailingGap = true) {
             val txt = controller.copySelected(systemClipboard, clipboardStore, dispatcher.currentPolicy())
             if (txt.isEmpty()) subPanelHost.showToast("请先滑动选择文字")
             else subPanelHost.showToast("已复制：${txt.replace("\n", "↵").take(16)}")
         })
-        footer.addView(makeFooterBtn("上屏", true) {
+        footer.addView(makeFooterBtn("上屏", true, hasTrailingGap = false) {
             controller.commitSelected(dispatcher, subPanelHost)
         })
         addView(footer)
 
         rebuildTokens()
+    }
+
+    fun updateTokens(newTokens: ThemeTokens) {
+        tokens = newTokens
+        background = PanelTheme.panelBackground(tokens)
+        modeSegment.updateColors(
+            trackBgColor = PanelTheme.railBg(tokens),
+            thumbBgColor = PanelTheme.surface(tokens),
+            activeTextColor = PanelTheme.text(tokens),
+            inactiveTextColor = PanelTheme.sub(tokens),
+            thumbStrokeColor = PanelTheme.border(tokens),
+        )
+        scrollView.background = PanelTheme.roundedBg(
+            PanelTheme.surface(tokens),
+            14f,
+            density,
+            strokeColor = PanelTheme.border(tokens),
+            strokeWidthDp = 0.5f,
+        )
+        footerButtons.forEach { (btn, primary) ->
+            btn.setTextColor(if (primary) PanelTheme.onAccent(tokens) else PanelTheme.text(tokens))
+            btn.background = PanelTheme.pressableRoundedBg(
+                color = if (primary) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
+                radiusDp = 10f,
+                density = density,
+                strokeColor = if (primary) null else PanelTheme.border(tokens),
+                strokeWidthDp = 0.5f,
+            )
+        }
+        syncSelectionVisuals()
     }
 
     private fun handlePointerEvent(event: MotionEvent): Boolean {
@@ -699,12 +728,6 @@ class BigBangPanelView(
     }
 
     private fun rebuildTokens() {
-        val isChar = controller.mode == BigBangMode.CHAR
-        modeCharBtn.setTextColor(if (isChar) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens))
-        modeCharBtn.background = PanelTheme.roundedBg(if (isChar) PanelTheme.accent(tokens) else PanelTheme.surface(tokens), 6f, density)
-        modeWordBtn.setTextColor(if (!isChar) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens))
-        modeWordBtn.background = PanelTheme.roundedBg(if (!isChar) PanelTheme.accent(tokens) else PanelTheme.surface(tokens), 6f, density)
-
         flow.removeAllViews()
         tokenViews.clear()
         if (controller.tokens.isEmpty()) {
@@ -723,9 +746,9 @@ class BigBangPanelView(
                 text = tok.display
                 textSize = if (tok.isNewline) 11f else 13.5f
                 gravity = Gravity.CENTER
-                minWidth = PanelTheme.dp(if (tok.isNewline) 24 else 27, density)
-                height = PanelTheme.dp(29, density)
-                setPadding(PanelTheme.dp(7, density), 0, PanelTheme.dp(7, density), 0)
+                minWidth = PanelTheme.dp(if (tok.isNewline) 24 else 28, density)
+                height = PanelTheme.dp(31, density)
+                setPadding(PanelTheme.dp(8, density), 0, PanelTheme.dp(8, density), 0)
             }
             tokenViews.add(tv)
             flow.addView(tv)
@@ -743,7 +766,7 @@ class BigBangPanelView(
             val isSel = selected.contains(idx)
             tv.setTextColor(
                 when {
-                    isSel -> 0xFFFFFFFF.toInt()
+                    isSel -> PanelTheme.onAccent(tokens)
                     tok.isNewline -> PanelTheme.sub(tokens)
                     else -> PanelTheme.text(tokens)
                 },
@@ -754,13 +777,15 @@ class BigBangPanelView(
                     tok.isNewline -> 0x00000000
                     else -> PanelTheme.bg(tokens)
                 },
-                7f,
+                8f,
                 density,
+                strokeColor = if (!isSel && !tok.isNewline) PanelTheme.border(tokens) else null,
+                strokeWidthDp = 0.5f,
             )
         }
         val text = controller.selectedText()
         if (text.isEmpty()) {
-            statusText.text = "按住拖动：按阅读顺序连续选择（边缘驻留自动滚动）"
+            statusText.text = "按住拖动连续选择（贴边自动滚动）"
             statusText.setTextColor(PanelTheme.sub(tokens))
         } else {
             val preview = text.replace("\r\n", "↵").replace("\n", "↵").replace("\r", "↵")
@@ -769,21 +794,22 @@ class BigBangPanelView(
         }
     }
 
-    private fun makeFooterBtn(label: String, primary: Boolean, onClick: () -> Unit): Button =
+    private fun makeFooterBtn(label: String, primary: Boolean, hasTrailingGap: Boolean, onClick: () -> Unit): Button =
         PanelTheme.flatButton(
             context = context,
             label = label,
-            textColor = if (primary) 0xFFFFFFFF.toInt() else PanelTheme.text(tokens),
+            textColor = if (primary) PanelTheme.onAccent(tokens) else PanelTheme.text(tokens),
             bgColor = if (primary) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
-            radiusDp = 9f,
+            radiusDp = 10f,
             density = density,
             textSizeSp = 12.5f,
             strokeColor = if (primary) null else PanelTheme.border(tokens),
-            strokeWidthDp = 0.75f,
+            strokeWidthDp = 0.5f,
             onClick = onClick,
         ).apply {
             layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-                marginEnd = PanelTheme.dp(5, density)
+                marginEnd = if (hasTrailingGap) PanelTheme.dp(6, density) else 0
             }
+            footerButtons.add(this to primary)
         }
 }

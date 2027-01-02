@@ -134,6 +134,16 @@ class KeyboardBackdropDrawable : Drawable() {
             }
         }
 
+    /** Floating transparent headroom above the IME hairline (never painted by backdrop). */
+    var transparentTopPx: Int = 0
+        set(value) {
+            val safe = value.coerceAtLeast(0)
+            if (field != safe) {
+                field = safe
+                invalidateSelf()
+            }
+        }
+
     /** Optional anchor top inside bounds (e.g. `topBarRow.top` so float slot stays uncluttered or docked AskAI doesn't stretch photo). */
     var contentTopPx: Int = 0
         set(value) {
@@ -197,15 +207,16 @@ class KeyboardBackdropDrawable : Drawable() {
         if (w <= 0 || h <= 0) return
 
         val top = contentTopPx.coerceIn(0, h - 1)
+        val clearTop = transparentTopPx.coerceIn(0, top)
         val drawH = (h - top).coerceAtLeast(1)
 
         val bgBmp = customBgBitmap
         if (bgBmp != null && !bgBmp.isRecycled) {
-            // Paint neutral base behind top bar gap if any
-            if (top > 0) {
+            // Leave [0, clearTop) 100% transparent for floating pinyin overlay; only fill non-floating gap (e.g. AskAI dock)
+            if (top > clearTop) {
                 bgPaint.shader = null
                 bgPaint.color = if (effectiveIsDark) 0xFF161920.toInt() else 0xFFEBEEF2.toInt()
-                canvas.drawRect(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), (b.top + top).toFloat(), bgPaint)
+                canvas.drawRect(b.left.toFloat(), (b.top + clearTop).toFloat(), b.right.toFloat(), (b.top + top).toFloat(), bgPaint)
             }
             // CenterCrop matrix draw
             val bw = bgBmp.width.toFloat().coerceAtLeast(1f)
@@ -235,12 +246,12 @@ class KeyboardBackdropDrawable : Drawable() {
             return
         }
 
-        // Preset skin solid or vertical gradient
+        // Preset skin solid or vertical gradient (leave [0, clearTop) 100% transparent)
         val colors = skin.bgColors
-        if (top > 0) {
+        if (top > clearTop) {
             bgPaint.shader = null
             bgPaint.color = colors.firstOrNull() ?: 0xFFEEF1F5.toInt()
-            canvas.drawRect(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), (b.top + top).toFloat(), bgPaint)
+            canvas.drawRect(b.left.toFloat(), (b.top + clearTop).toFloat(), b.right.toFloat(), (b.top + top).toFloat(), bgPaint)
         }
         if (colors.size <= 1) {
             bgPaint.shader = null

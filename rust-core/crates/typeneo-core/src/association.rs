@@ -26,6 +26,7 @@ pub const PREFIX_COMPLETION_BONUS: f64 = 1.2;
 pub const PERSONAL_UNIGRAM_SCALE: f64 = 0.35;
 pub const CONTENT_2_3_CHAR_BONUS: f64 = 0.45;
 pub const CONTENT_4_CHAR_BONUS: f64 = 0.25;
+pub const TOPIC_ASSOCIATION_MAX_BONUS: f64 = 0.55;
 pub const NEURAL_BLEND_WEIGHT: f64 = 0.75;
 pub const MIN_STOP_PARTICLE_RANK0_PERSONAL_FREQ: f64 = 3.0;
 pub const MIN_ABS_BASE_SCORE: f64 = -11.5;
@@ -456,6 +457,7 @@ pub fn blend_neural_association_score(
 /// 1. Personal bigrams (`UserDict.bigrams`)
 /// 2. `lm.tngm1` 2-gram reverse adjacency (`AssociationIndex.bigram_next`)
 /// 3. Prefix continuations (`AssociationIndex.prefix_ext`, enabled overlay shards, `UserDict.unigrams`)
+#[allow(clippy::too_many_arguments)]
 pub fn recall_association_pool(
     context_before: &str,
     prev_word: Option<&str>,
@@ -465,6 +467,31 @@ pub fn recall_association_pool(
     lm: &TngmLm,
     user_dict: &UserDict,
     weights: &ScoringWeights,
+) -> Option<AssocPool> {
+    recall_association_pool_with_topic(
+        context_before,
+        prev_word,
+        config,
+        index,
+        overlay,
+        lm,
+        user_dict,
+        weights,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn recall_association_pool_with_topic(
+    context_before: &str,
+    prev_word: Option<&str>,
+    config: &SessionConfig,
+    index: &AssociationIndex,
+    overlay: &OverlayTrie,
+    lm: &TngmLm,
+    user_dict: &UserDict,
+    weights: &ScoringWeights,
+    topic_bonus_lookup: Option<&dyn Fn(&str, f64) -> f64>,
 ) -> Option<AssocPool> {
     let ctx_tail = extract_hanzi_context_tail(context_before, MAX_CONTEXT_TAIL_CHARS)?;
     let (w_prev2, w_prev1) = segment_tail_words(&ctx_tail, prev_word, overlay, user_dict);
@@ -670,6 +697,12 @@ pub fn recall_association_pool(
             }
             if cand.personal_unigram_freq > 0.0 {
                 score += PERSONAL_UNIGRAM_SCALE * (1.0 + cand.personal_unigram_freq).ln();
+            }
+            if let Some(lookup) = topic_bonus_lookup {
+                let raw_topic = lookup(&cand.text, cand.personal_unigram_freq);
+                if raw_topic > 0.0 {
+                    score += (raw_topic * 0.5).clamp(0.0, TOPIC_ASSOCIATION_MAX_BONUS);
+                }
             }
         }
 
@@ -1591,5 +1624,63 @@ mod tests {
             b3.items.iter().map(|c| &c.text).collect::<Vec<_>>()
         );
         assert!(!b4.items.is_empty(), "expected associations after 悬浮");
+    }
+
+    #[test]
+    fn association_topic_cache_boosts_recalled_item_and_respects_privacy_gate() {
+        let core = TypeNeoCore::new(String::new(), String::new(), None).unwrap();
+
+        // Normal session: baseline association scores after "我去见"
+        let s_base = core
+            .open_session(InputTarget::HostEditor, 10, SessionConfig::default())
+            .unwrap();
+        let b_base = s_base
+            .redecode(Some("我去见".into()), Some("去见".into()))
+            .unwrap();
+        let base_score = b_base
+            .items
+            .iter()
+            .find(|c| c.text == "陈明轩")
+            .expect("陈明轩 must be recalled after 去见")
+            .score;
+
+        // Normal session where "陈明轩" appeared earlier in context -> topic cache seeds & boosts it!
+        let s_topic = core
+            .open_session(InputTarget::HostEditor, 11, SessionConfig::default())
+            .unwrap();
+        let b_topic = s_topic
+            .redecode(Some("刚才聊到陈明轩，现在我去见".into()), Some("去见".into()))
+            .unwrap();
+        let topic_score = b_topic
+            .items
+            .iter()
+            .find(|c| c.text == "陈明轩")
+            .expect("陈明轩 must be recalled")
+            .score;
+        assert!(
+            topic_score > base_score + 0.1
+                && topic_score <= base_score + (TOPIC_ASSOCIATION_MAX_BONUS as f32) + 1e-5,
+            "expected bounded topic boost on recalled association (base={base_score:.3}, topic={topic_score:.3})"
+        );
+
+        // Incognito session (allow_learn = false): triple privacy gate MUST disable topic boost!
+        let mut incog_cfg = SessionConfig::default();
+        incog_cfg.allow_learn = false;
+        let s_incog = core
+            .open_session(InputTarget::HostEditor, 12, incog_cfg)
+            .unwrap();
+        let b_incog = s_incog
+            .redecode(Some("刚才聊到陈明轩，现在我去见".into()), Some("去见".into()))
+            .unwrap();
+        let incog_score = b_incog
+            .items
+            .iter()
+            .find(|c| c.text == "陈明轩")
+            .expect("陈明轩 must be recalled")
+            .score;
+        assert!(
+            (incog_score - base_score).abs() < 1e-6,
+            "incognito must not apply topic cache boost (base={base_score:.3}, incog={incog_score:.3})"
+        );
     }
 }

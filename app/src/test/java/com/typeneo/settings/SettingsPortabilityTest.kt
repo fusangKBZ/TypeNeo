@@ -58,7 +58,8 @@ class SettingsPortabilityTest {
             recordCustomFloatIconImported()
         }
         val srcStyles = InMemoryRewriteStyleStore().apply {
-            addCustom("毒舌", "用幽默简洁的方式重写")
+            val custom = addCustom("毒舌", "用幽默简洁的方式重写")!!
+            moveToTop(custom.id)
             setEnabled("short", false)
         }
 
@@ -133,6 +134,17 @@ class SettingsPortabilityTest {
 
         assertFalse(dstStyles.findById("short")!!.enabled)
         assertTrue(dstStyles.listAll().any { it.label == "毒舌" })
+        assertEquals("毒舌", dstStyles.listAll().first().label)
+
+        // Re-importing the same bundle must stay idempotent without duplicating custom styles
+        SettingsPortability.applyImport(
+            bundle = decoded.bundle,
+            prefStore = dstPrefs,
+            extraPrefsStore = dstExtra,
+            rewriteStyleStore = dstStyles,
+        )
+        assertEquals(1, dstStyles.listAll().count { it.label == "毒舌" })
+        assertEquals("毒舌", dstStyles.listAll().first().label)
     }
 
     @Test

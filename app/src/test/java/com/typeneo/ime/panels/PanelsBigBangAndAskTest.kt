@@ -235,6 +235,7 @@ class PanelsBigBangAndAskTest {
             val onDelta: (Long, String) -> Unit,
             val onComplete: (Long, String) -> Unit,
             val onError: (Long, ProbeErrorKind, String) -> Unit,
+            val styleId: String? = null,
         )
 
         val rewriteCalls = mutableListOf<PendingCall>()
@@ -248,7 +249,7 @@ class PanelsBigBangAndAskTest {
             onComplete: (Long, String) -> Unit,
             onError: (Long, ProbeErrorKind, String) -> Unit,
         ) {
-            rewriteCalls.add(PendingCall(txn, emptyList(), onDelta, onComplete, onError))
+            rewriteCalls.add(PendingCall(txn, emptyList(), onDelta, onComplete, onError, styleId = styleId))
         }
 
         override fun streamAsk(
@@ -387,8 +388,48 @@ class PanelsBigBangAndAskTest {
         assertEquals("最近", SymbolsPanelController.CATEGORIES.keys.first())
 
         val totalEmojis = EmojiPanelController.CATEGORIES.values.sumOf { it.size }
-        assertTrue("Emoji catalog should hold >= 280 items, got $totalEmojis", totalEmojis >= 280)
-        assertEquals(8, EmojiPanelController.CATEGORIES.size)
+        assertTrue("Emoji catalog should hold >= 900 items, got $totalEmojis", totalEmojis >= 900)
+        assertEquals(10, EmojiPanelController.CATEGORIES.size)
+        val bodyGestures = EmojiPanelController.CATEGORIES["手势身体"].orEmpty()
+        assertTrue("Expected ear emoji", bodyGestures.contains("👂"))
+        assertTrue("Expected eyes emoji", bodyGestures.contains("👀") && bodyGestures.contains("👁️"))
+        assertTrue("Expected nose/mouth emojis", bodyGestures.contains("👃") && bodyGestures.contains("👄"))
+        assertTrue("Expected kaomoji category", EmojiPanelController.CATEGORIES["颜文字"].orEmpty().isNotEmpty())
+
+        // Emoji horizontal swipe gesture math + category boundary stepping
+        assertEquals(85f, EmojiSwipeMath.computeDragTranslation(100f, canMoveInDirection = true), 0.01f)
+        assertEquals(22f, EmojiSwipeMath.computeDragTranslation(100f, canMoveInDirection = false), 0.01f)
+        assertEquals(1f, EmojiSwipeMath.computeDragAlpha(120f, 1000f, canMoveInDirection = false), 0.001f)
+        assertEquals(1, EmojiSwipeMath.resolveSwipeStep(dxPx = -200f, velocityXPxPerSec = 0f, deckWidthPx = 1000f, density = 3f))
+        assertEquals(-1, EmojiSwipeMath.resolveSwipeStep(dxPx = 200f, velocityXPxPerSec = 0f, deckWidthPx = 1000f, density = 3f))
+        assertEquals(1, EmojiSwipeMath.resolveSwipeStep(dxPx = -45f, velocityXPxPerSec = -2000f, deckWidthPx = 1000f, density = 3f))
+        assertEquals(0, EmojiSwipeMath.resolveSwipeStep(dxPx = -40f, velocityXPxPerSec = -100f, deckWidthPx = 1000f, density = 3f))
+
+        val sharedRecentEmojiStore = com.typeneo.settings.RecentSymbolStore(
+            maxCount = 36,
+            prefKey = com.typeneo.settings.RecentSymbolStore.KEY_RECENT_EMOJIS,
+        )
+        val emojiCtrl = EmojiPanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = FakeDispatcher(policy = defaultPolicy()),
+            subPanelHost = FakeSubPanelHost(),
+            recentEmojiStore = sharedRecentEmojiStore,
+        )
+        assertNull(emojiCtrl.stepCategory(-1))
+        assertEquals("笑脸", emojiCtrl.stepCategory(1))
+        assertEquals("手势身体", emojiCtrl.stepCategory(1))
+        emojiCtrl.pressEmoji("👂")
+        assertEquals("笑脸", emojiCtrl.stepCategory(-1))
+
+        // Reopening Emoji panel preserves recently used emojis at the front of "最近"
+        val reopenedEmojiCtrl = EmojiPanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = FakeDispatcher(policy = defaultPolicy()),
+            subPanelHost = FakeSubPanelHost(),
+            recentEmojiStore = sharedRecentEmojiStore,
+        )
+        assertEquals("最近", reopenedEmojiCtrl.activeCategory)
+        assertEquals("👂", reopenedEmojiCtrl.itemsInActiveCategory().first())
 
         val dispatcher = FakeDispatcher(
             policy = defaultPolicy(askDefaultEmptyPrompt = false),
@@ -1604,5 +1645,37 @@ class PanelsBigBangAndAskTest {
         // Reload from SharedPreferences JSON
         val store2 = com.typeneo.settings.RecentSymbolStore(prefs = fakePrefs, maxCount = 3)
         assertEquals(listOf("δ", "γ", "β"), store2.orderedSymbols())
+    }
+
+    @Test
+    fun rewriteControllerDefaultsToFirstEnabledCustomStyleWhenMovedToTop() {
+        val styleStore = com.typeneo.settings.InMemoryRewriteStyleStore()
+        val custom = styleStore.addCustom("我的专属风", "用第一人称简洁明了地改写")!!
+        assertTrue(styleStore.moveToTop(custom.id))
+
+        val dispatcher = FakeDispatcher(hostText = "", hostSelection = Utf16Range(0, 0))
+        val ai = ScriptedAiClient()
+        val sanitizer = PrivacySanitizer()
+        val ctrl = RewritePanelController(
+            originatingTarget = InputTarget.HOST_EDITOR,
+            dispatcher = dispatcher,
+            aiClient = ai,
+            contextProvider = ContextProvider(dispatcher, sanitizer),
+            sanitizer = sanitizer,
+            systemClipboard = FakeSystemClipboard(),
+            clipboardStore = InMemoryClipboardStore(),
+            subPanelHost = FakeSubPanelHost(),
+            styleStore = styleStore,
+        )
+
+        assertTrue(ctrl.open())
+        assertEquals(custom.id, ctrl.uiState.activeStyleId)
+        assertEquals("我的专属风", ctrl.uiState.activeStyleLabel)
+        assertEquals(custom.id, ctrl.uiState.availableStyles.first().id)
+
+        // Importing external clipboard text without explicit style preserves custom activeStyleId
+        assertTrue(ctrl.rewriteExternalText("请帮我润色这句话"))
+        assertEquals(custom.id, ctrl.uiState.activeStyleId)
+        assertEquals(custom.id, ai.rewriteCalls.last().styleId)
     }
 }

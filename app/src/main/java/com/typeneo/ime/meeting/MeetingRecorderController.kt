@@ -902,8 +902,8 @@ class MeetingRecorderController(
             return
         }
         if (byokGateway.getBinding(AiScene.THINK_REWRITE_ASK) == RouteBinding.Unconfigured) {
-            updateState { it.copy(errorMessage = "请先在设置中配置对话大模型（BYOK）") }
-            mainHandler.post { Toast.makeText(appCtx, "请先在设置中配置对话大模型（BYOK）", Toast.LENGTH_SHORT).show() }
+            updateState { it.copy(errorMessage = "请先在设置中配置云端对话模型") }
+            mainHandler.post { Toast.makeText(appCtx, "请先在设置中配置云端对话模型", Toast.LENGTH_SHORT).show() }
             return
         }
         val prevTxn = activeSummaryTxnId

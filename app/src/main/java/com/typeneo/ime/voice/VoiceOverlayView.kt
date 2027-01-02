@@ -1,10 +1,22 @@
 package com.typeneo.ime.voice
 
+import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Region
+import android.graphics.Shader
+import android.graphics.SweepGradient
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.util.AttributeSet
@@ -12,16 +24,22 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.typeneo.contracts.AudioCaptureMode
 import com.typeneo.contracts.TypeNeoPrefs
 import com.typeneo.contracts.VoicePostAction
 import com.typeneo.settings.KeyboardSkinCatalog
 import com.typeneo.settings.KeyboardSkinSpec
 import com.typeneo.settings.VoiceOverlaySkinPalette
+import kotlin.math.PI
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Pure Kotlin axis-aligned rectangle `[left, top, right, bottom]` so geometry & insets
@@ -291,6 +309,423 @@ object VoiceInsetsHelper {
 }
 
 /**
+ * Pure-Kotlin perceptual curve for voice waveform metering so quiet speech moves bars cleanly
+ * while loud speech saturates smoothly without clipping.
+ */
+object VoiceWaveformMath {
+    private val BAR_WEIGHTS = floatArrayOf(0.45f, 0.72f, 0.92f, 1.0f, 0.92f, 0.72f, 0.45f)
+    const val PRISMATIC_BAR_COUNT: Int = 15
+    private val PRISMATIC_BAR_WEIGHTS = floatArrayOf(
+        0.24f, 0.36f, 0.50f, 0.65f, 0.78f, 0.88f, 0.96f, 1.0f,
+        0.96f, 0.88f, 0.78f, 0.65f, 0.50f, 0.36f, 0.24f,
+    )
+
+    fun perceptualLevel(rms: Float): Float {
+        if (!rms.isFinite() || rms <= 0f) return 0f
+        return sqrt((rms * 4.5f).toDouble()).toFloat().coerceIn(0f, 1f)
+    }
+
+    fun barTargetRatio(
+        barIndex: Int,
+        perceptualLevel: Float,
+        phaseRad: Float,
+        isSystemOwnedMic: Boolean,
+    ): Float {
+        val w = BAR_WEIGHTS[barIndex.coerceIn(0, BAR_WEIGHTS.lastIndex)]
+        val wave = 0.5f + 0.5f * sin((phaseRad + barIndex * 0.72f).toDouble()).toFloat()
+        return if (isSystemOwnedMic) {
+            (0.22f + w * (0.34f + 0.36f * wave)).coerceIn(0.18f, 0.92f)
+        } else {
+            val active = perceptualLevel.coerceIn(0f, 1f)
+            (0.18f + w * active * (0.65f + 0.35f * wave)).coerceIn(0.16f, 1.0f)
+        }
+    }
+
+    fun prismaticBarTargetRatio(
+        barIndex: Int,
+        perceptualLevel: Float,
+        phaseRad: Float,
+        isSystemOwnedMic: Boolean,
+    ): Float {
+        val w = PRISMATIC_BAR_WEIGHTS[barIndex.coerceIn(0, PRISMATIC_BAR_WEIGHTS.lastIndex)]
+        val wave = 0.5f + 0.5f * sin((phaseRad + barIndex * 0.58f).toDouble()).toFloat()
+        return if (isSystemOwnedMic) {
+            (0.18f + w * (0.32f + 0.42f * wave)).coerceIn(0.16f, 0.94f)
+        } else {
+            val active = perceptualLevel.coerceIn(0f, 1f)
+            (0.16f + w * active * (0.62f + 0.38f * wave)).coerceIn(0.14f, 1.0f)
+        }
+    }
+}
+
+/**
+ * Zero-allocation audio-reactive waveform rendered inside the Voice Overlay arch pad.
+ * Renders 7 solid bars for standard skins, or a 15-bar horizontal prismatic spectrum inside a
+ * carbon-glass capsule for Prismatic Obsidian dark mode.
+ * Animator runs strictly while visible and attached in non-compact mode.
+ */
+internal class VoiceWaveformView(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val prismaticBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val capsuleBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val capsuleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
+    }
+    private val prismaticUnitShader = LinearGradient(
+        0f, 0f, 1f, 0f,
+        KeyboardSkinCatalog.PRISMATIC_SPECTRUM_COLORS,
+        null,
+        Shader.TileMode.CLAMP,
+    )
+    private val prismaticMatrix = Matrix()
+    private val barRatios = FloatArray(7) { 0.2f }
+    private val prismaticBarRatios = FloatArray(VoiceWaveformMath.PRISMATIC_BAR_COUNT) { 0.18f }
+    private var phaseRad: Float = 0f
+    private var animator: ValueAnimator? = null
+
+    @Volatile
+    var targetLevel: Float = 0f
+
+    @Volatile
+    var isSystemOwnedMic: Boolean = false
+
+    var usePrismaticDark: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    var isCancelTint: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+
+    var barColor: Int = 0xFF2B7BF4.toInt()
+        set(value) {
+            field = value
+            barPaint.color = value
+            invalidate()
+        }
+
+    fun start() {
+        if (animator?.isRunning == true) return
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1000L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener {
+                phaseRad = (phaseRad + 0.22f) % (2f * PI.toFloat())
+                val level = targetLevel
+                val sysMic = isSystemOwnedMic
+                if (usePrismaticDark) {
+                    for (i in prismaticBarRatios.indices) {
+                        val target = VoiceWaveformMath.prismaticBarTargetRatio(i, level, phaseRad, sysMic)
+                        val smooth = if (target > prismaticBarRatios[i]) 0.40f else 0.18f
+                        prismaticBarRatios[i] += (target - prismaticBarRatios[i]) * smooth
+                    }
+                } else {
+                    for (i in barRatios.indices) {
+                        val target = VoiceWaveformMath.barTargetRatio(i, level, phaseRad, sysMic)
+                        val smooth = if (target > barRatios[i]) 0.38f else 0.18f
+                        barRatios[i] += (target - barRatios[i]) * smooth
+                    }
+                }
+                invalidate()
+            }
+        }
+        animator = anim
+        anim.start()
+    }
+
+    fun stop() {
+        animator?.cancel()
+        animator = null
+        targetLevel = 0f
+        for (i in barRatios.indices) barRatios[i] = 0.2f
+        for (i in prismaticBarRatios.indices) prismaticBarRatios[i] = 0.18f
+        invalidate()
+    }
+
+    override fun onDetachedFromWindow() {
+        stop()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        if (usePrismaticDark) {
+            drawPrismaticCapsule(canvas, w, h)
+            return
+        }
+        val barW = 3f * density
+        val gap = 4.5f * density
+        val count = barRatios.size
+        val totalW = count * barW + (count - 1) * gap
+        var x = (w - totalW) * 0.5f
+        val cy = h * 0.5f
+        val maxH = (h - 4f * density).coerceAtLeast(6f * density)
+        val r = barW * 0.5f
+        barPaint.color = barColor
+        for (i in 0 until count) {
+            val bh = (maxH * barRatios[i]).coerceAtLeast(4f * density)
+            val top = cy - bh * 0.5f
+            canvas.drawRoundRect(x, top, x + barW, top + bh, r, r, barPaint)
+            x += barW + gap
+        }
+    }
+
+    private fun drawPrismaticCapsule(canvas: Canvas, w: Float, h: Float) {
+        val inset = capsuleStrokePaint.strokeWidth * 0.5f + 0.5f
+        val radius = (h - inset * 2f) * 0.5f
+        capsuleBgPaint.color = if (isCancelTint) 0xFF281218.toInt() else 0xFF0E111A.toInt()
+        canvas.drawRoundRect(inset, inset, w - inset, h - inset, radius, radius, capsuleBgPaint)
+        if (isCancelTint) {
+            capsuleStrokePaint.shader = null
+            capsuleStrokePaint.color = (barColor and 0x00FFFFFF) or (0xA8 shl 24)
+        } else {
+            prismaticMatrix.setScale((w - inset * 2f).coerceAtLeast(1f), 1f)
+            prismaticMatrix.postTranslate(inset, 0f)
+            prismaticUnitShader.setLocalMatrix(prismaticMatrix)
+            capsuleStrokePaint.shader = prismaticUnitShader
+        }
+        canvas.drawRoundRect(inset, inset, w - inset, h - inset, radius, radius, capsuleStrokePaint)
+
+        val count = prismaticBarRatios.size
+        val barW = 2.6f * density
+        val gap = 3.2f * density
+        val totalW = count * barW + (count - 1) * gap
+        val startX = (w - totalW) * 0.5f
+        val cy = h * 0.5f
+        val maxH = (h - 10f * density).coerceAtLeast(6f * density)
+        val r = barW * 0.5f
+        val activePaint = if (isCancelTint) {
+            barPaint.color = barColor
+            barPaint
+        } else {
+            prismaticMatrix.setScale(totalW.coerceAtLeast(1f), 1f)
+            prismaticMatrix.postTranslate(startX, 0f)
+            prismaticUnitShader.setLocalMatrix(prismaticMatrix)
+            prismaticBarPaint.shader = prismaticUnitShader
+            prismaticBarPaint
+        }
+        var x = startX
+        for (i in 0 until count) {
+            val bh = (maxH * prismaticBarRatios[i]).coerceAtLeast(3f * density)
+            val top = cy - bh * 0.5f
+            canvas.drawRoundRect(x, top, x + barW, top + bh, r, r, activePaint)
+            x += barW + gap
+        }
+    }
+}
+
+/**
+ * Top-arch-only prismatic rim drawable for the Prismatic Obsidian voice release pad so the
+ * glowing hairline traces the top curve without drawing a colored bar along the screen bottom.
+ */
+private class PrismaticArchPadDrawable(
+    private val fillColor: Int,
+    private val cornerRadiusPx: Float,
+    private val strokePx: Float,
+) : Drawable() {
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = fillColor
+    }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = strokePx
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val unitShader = LinearGradient(
+        0f, 0f, 1f, 0f,
+        KeyboardSkinCatalog.PRISMATIC_SPECTRUM_COLORS,
+        null,
+        Shader.TileMode.CLAMP,
+    )
+    private val shaderMatrix = Matrix()
+    private val fillPath = Path()
+    private val archPath = Path()
+    private val rectF = RectF()
+    private val arcRect = RectF()
+    private val cornerRadii = floatArrayOf(
+        cornerRadiusPx, cornerRadiusPx,
+        cornerRadiusPx, cornerRadiusPx,
+        0f, 0f, 0f, 0f,
+    )
+
+    override fun onBoundsChange(bounds: Rect) {
+        super.onBoundsChange(bounds)
+        val w = bounds.width().toFloat()
+        val h = bounds.height().toFloat()
+        if (w <= 0f || h <= 0f) return
+        rectF.set(bounds.left.toFloat(), bounds.top.toFloat(), bounds.right.toFloat(), bounds.bottom.toFloat())
+        fillPath.reset()
+        fillPath.addRoundRect(rectF, cornerRadii, Path.Direction.CW)
+
+        val inset = strokePx * 0.5f
+        val r = cornerRadiusPx.coerceAtMost(minOf(w * 0.5f, h)).coerceAtLeast(1f)
+        archPath.reset()
+        archPath.moveTo(bounds.left + inset, bounds.top + r)
+        arcRect.set(bounds.left + inset, bounds.top + inset, bounds.left + inset + r * 2f, bounds.top + inset + r * 2f)
+        archPath.arcTo(arcRect, 180f, 90f, false)
+        archPath.lineTo(bounds.right - inset - r, bounds.top + inset)
+        arcRect.set(bounds.right - inset - r * 2f, bounds.top + inset, bounds.right - inset, bounds.top + inset + r * 2f)
+        archPath.arcTo(arcRect, 270f, 90f, false)
+
+        shaderMatrix.setScale(w.coerceAtLeast(1f), 1f)
+        shaderMatrix.postTranslate(bounds.left.toFloat(), 0f)
+        unitShader.setLocalMatrix(shaderMatrix)
+        strokePaint.shader = unitShader
+    }
+
+    override fun draw(canvas: Canvas) {
+        if (bounds.isEmpty) return
+        canvas.drawPath(fillPath, fillPaint)
+        canvas.drawPath(archPath, strokePaint)
+    }
+
+    override fun setAlpha(alpha: Int) {
+        fillPaint.alpha = alpha
+        strokePaint.alpha = alpha
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        fillPaint.colorFilter = colorFilter
+        strokePaint.colorFilter = colorFilter
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+/**
+ * Dual concentric prismatic ring + crisp white high-contrast anchor for active voice orbs
+ * (supports both circular full-arc orbs and compact split-screen rounded pills, zero onDraw allocs).
+ */
+private class PrismaticRingDrawable(
+    private val coreColor: Int,
+    private val isCompact: Boolean,
+    private val cornerRadiusPx: Float,
+    private val density: Float,
+) : Drawable() {
+    private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = coreColor
+    }
+    private val outerRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.0f * density
+    }
+    private val innerHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f * density
+        alpha = 150
+    }
+    private val linearUnitShader = LinearGradient(
+        0f, 0f, 1f, 1f,
+        KeyboardSkinCatalog.PRISMATIC_SPECTRUM_COLORS,
+        null,
+        Shader.TileMode.CLAMP,
+    )
+    private var sweepShader: SweepGradient? = null
+    private val shaderMatrix = Matrix()
+    private val rectF = RectF()
+    private var cachedCx = -1f
+    private var cachedCy = -1f
+
+    override fun onBoundsChange(bounds: Rect) {
+        super.onBoundsChange(bounds)
+        val w = bounds.width().toFloat()
+        val h = bounds.height().toFloat()
+        if (w <= 0f || h <= 0f) return
+        if (isCompact) {
+            shaderMatrix.setScale(w, h)
+            shaderMatrix.postTranslate(bounds.left.toFloat(), bounds.top.toFloat())
+            linearUnitShader.setLocalMatrix(shaderMatrix)
+            outerRingPaint.shader = linearUnitShader
+            innerHaloPaint.shader = linearUnitShader
+        } else {
+            val cx = bounds.exactCenterX()
+            val cy = bounds.exactCenterY()
+            if (sweepShader == null || cx != cachedCx || cy != cachedCy) {
+                cachedCx = cx
+                cachedCy = cy
+                sweepShader = SweepGradient(cx, cy, KeyboardSkinCatalog.PRISMATIC_SPECTRUM_CLOSED, null)
+            }
+            shaderMatrix.setRotate(-45f, cx, cy)
+            sweepShader?.setLocalMatrix(shaderMatrix)
+            outerRingPaint.shader = sweepShader
+            innerHaloPaint.shader = sweepShader
+        }
+    }
+
+    override fun draw(canvas: Canvas) {
+        if (bounds.isEmpty) return
+        if (isCompact) {
+            val outerInset = outerRingPaint.strokeWidth * 0.5f + 0.5f
+            val coreInset = 3.2f * density
+            rectF.set(
+                bounds.left + coreInset,
+                bounds.top + coreInset,
+                bounds.right - coreInset,
+                bounds.bottom - coreInset,
+            )
+            val coreR = (cornerRadiusPx - coreInset).coerceAtLeast(4f * density)
+            canvas.drawRoundRect(rectF, coreR, coreR, corePaint)
+
+            rectF.set(
+                bounds.left + outerInset,
+                bounds.top + outerInset,
+                bounds.right - outerInset,
+                bounds.bottom - outerInset,
+            )
+            canvas.drawRoundRect(rectF, cornerRadiusPx, cornerRadiusPx, outerRingPaint)
+        } else {
+            val cx = bounds.exactCenterX()
+            val cy = bounds.exactCenterY()
+            val maxR = minOf(bounds.width(), bounds.height()) * 0.5f
+            val outerR = (maxR - outerRingPaint.strokeWidth * 0.5f).coerceAtLeast(1f)
+            val innerR = (outerR - 2.6f * density).coerceAtLeast(1f)
+            val coreR = (outerR - 4.2f * density).coerceAtLeast(1f)
+            canvas.drawCircle(cx, cy, coreR, corePaint)
+            canvas.drawCircle(cx, cy, innerR, innerHaloPaint)
+            canvas.drawCircle(cx, cy, outerR, outerRingPaint)
+        }
+    }
+
+    override fun setAlpha(alpha: Int) {
+        corePaint.alpha = alpha
+        outerRingPaint.alpha = alpha
+        innerHaloPaint.alpha = (alpha * 0.6f).roundToInt()
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        corePaint.colorFilter = colorFilter
+        outerRingPaint.colorFilter = colorFilter
+        innerHaloPaint.colorFilter = colorFilter
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+/**
  * Full-screen 4-bubble symmetric arc voice overlay with automatic compact 4-button bar fallback
  * in split-screen / short-height windows.
  */
@@ -326,6 +761,7 @@ class VoiceOverlayView @JvmOverloads constructor(
 
     var onOverlayStateChanged: ((isOpen: Boolean) -> Unit)? = null
     var onActionSelected: ((action: VoiceOrbAction?) -> Unit)? = null
+    var onHoverHaptic: (() -> Unit)? = null
 
     private var currentPalette: VoiceOverlaySkinPalette = KeyboardSkinCatalog.CLOUD_MIST.voiceOverlay
     private var lastHighlightAction: VoiceOrbAction? = null
@@ -334,6 +770,7 @@ class VoiceOverlayView @JvmOverloads constructor(
 
     private val arcContainer: FrameLayout
     private val releasePad: LinearLayout
+    private val waveformView: VoiceWaveformView
     private val releasePadLabel: TextView
     private val compactBar: LinearLayout
     private val orbViews = LinkedHashMap<VoiceOrbAction, Pair<TextView, TextView>>()
@@ -368,7 +805,13 @@ class VoiceOverlayView @JvmOverloads constructor(
             },
         )
 
-        // Bottom release pad for full-screen mode
+        // Bottom release pad for full-screen mode (<= 98dp preserving VoiceOrbGeometry arch clearance)
+        waveformView = VoiceWaveformView(context).apply {
+            barColor = currentPalette.accentText
+            layoutParams = LinearLayout.LayoutParams(dp(96), dp(22)).apply {
+                bottomMargin = dp(6)
+            }
+        }
         releasePadLabel = TextView(context).apply {
             text = DEFAULT_PAD_HINT
             textSize = 12f
@@ -378,6 +821,8 @@ class VoiceOverlayView @JvmOverloads constructor(
         releasePad = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            addView(waveformView)
             addView(releasePadLabel)
         }
         addView(
@@ -477,6 +922,17 @@ class VoiceOverlayView @JvmOverloads constructor(
             }
         }
         compactBar.setBackgroundColor(palette.compactBarBg)
+        waveformView.usePrismaticDark = palette.usePrismaticDark
+        val wfLp = waveformView.layoutParams as? LinearLayout.LayoutParams
+        if (wfLp != null) {
+            val targetW = dp(if (palette.usePrismaticDark) 132 else 96)
+            val targetH = dp(if (palette.usePrismaticDark) 28 else 22)
+            if (wfLp.width != targetW || wfLp.height != targetH) {
+                wfLp.width = targetW
+                wfLp.height = targetH
+                waveformView.layoutParams = wfLp
+            }
+        }
         updateReleasePadStyle(activeAction, leftZone = lastHighlightLeftZone)
         applyHighlight(activeAction, leftZone = lastHighlightLeftZone, force = true)
     }
@@ -503,7 +959,21 @@ class VoiceOverlayView @JvmOverloads constructor(
         rebuildGeometry(w.toFloat(), h.toFloat())
     }
 
+    override fun onDetachedFromWindow() {
+        waveformView.stop()
+        super.onDetachedFromWindow()
+    }
+
+    fun setAudioCaptureMode(mode: AudioCaptureMode) {
+        waveformView.isSystemOwnedMic = (mode == AudioCaptureMode.SYSTEM_OWNED_MIC)
+    }
+
+    fun setAudioLevel(rms: Float) {
+        waveformView.targetLevel = VoiceWaveformMath.perceptualLevel(rms)
+    }
+
     fun showOverlay(minHeightPx: Int = 0, hostKeyboardHeightPx: Int = 0, hostWidthPx: Int = 0) {
+        val wasOpen = isOverlayOpen
         val targetW = hostWidthPx.takeIf { it > 0 }
             ?: width.takeIf { it > 0 }
             ?: pinnedWidthPx.takeIf { it > 0 }
@@ -525,16 +995,27 @@ class VoiceOverlayView @JvmOverloads constructor(
             layoutParams = lp
         }
         rebuildGeometry(targetW.toFloat(), targetH.toFloat())
+        if (!wasOpen) {
+            partialCharCount = 0
+            waveformView.targetLevel = 0f
+        }
         isOverlayOpen = true
         activeAction = null
         minimumHeight = 0
         visibility = View.VISIBLE
+        if (isCompactRendered) {
+            waveformView.stop()
+        } else {
+            waveformView.start()
+        }
         applyHighlight(null, leftZone = false, force = true)
         requestLayout()
         onOverlayStateChanged?.invoke(true)
     }
 
     fun hideOverlay() {
+        waveformView.stop()
+        partialCharCount = 0
         isOverlayOpen = false
         activeAction = null
         minimumHeight = 0
@@ -549,6 +1030,9 @@ class VoiceOverlayView @JvmOverloads constructor(
 
     fun updateLiveText(text: String, charCount: Int = text.length) {
         partialCharCount = charCount
+        if (isOverlayOpen && activeAction == null && !lastHighlightLeftZone) {
+            updateReleasePadStyle(null, leftZone = false)
+        }
     }
 
     /** Updates highlight using the single shared [VoiceOrbGeometry.hitTest]. */
@@ -603,6 +1087,11 @@ class VoiceOverlayView @JvmOverloads constructor(
             compactBar.visibility = compactVis
             changed = true
         }
+        if (isCompactRendered) {
+            waveformView.stop()
+        } else if (isOverlayOpen) {
+            waveformView.start()
+        }
 
         if (!isCompactRendered) {
             val arcHeightDp = VoiceOrbGeometry.DEFAULT_ARC_HEIGHT_DP.roundToInt()
@@ -656,17 +1145,25 @@ class VoiceOverlayView @JvmOverloads constructor(
         if (!force && !highlightDirty && action == lastHighlightAction && leftZone == lastHighlightLeftZone) {
             return
         }
+        val prevAction = lastHighlightAction
+        val prevLeftZone = lastHighlightLeftZone
         lastHighlightAction = action
         lastHighlightLeftZone = leftZone
         highlightDirty = false
 
+        if (!force && isOverlayOpen && (action != prevAction || leftZone != prevLeftZone) &&
+            (action != null || leftZone)
+        ) {
+            onHoverHaptic?.invoke()
+        }
+
         if (force) {
-            applyOrbSetHighlight(orbContainers, orbViews, action, isCompact = false)
-            applyOrbSetHighlight(compactOrbContainers, compactOrbViews, action, isCompact = true)
+            applyOrbSetHighlight(orbContainers, orbViews, action, isCompact = false, animate = false)
+            applyOrbSetHighlight(compactOrbContainers, compactOrbViews, action, isCompact = true, animate = false)
         } else if (isCompactRendered) {
-            applyOrbSetHighlight(compactOrbContainers, compactOrbViews, action, isCompact = true)
+            applyOrbSetHighlight(compactOrbContainers, compactOrbViews, action, isCompact = true, animate = true)
         } else {
-            applyOrbSetHighlight(orbContainers, orbViews, action, isCompact = false)
+            applyOrbSetHighlight(orbContainers, orbViews, action, isCompact = false, animate = true)
         }
         updateReleasePadStyle(action, leftZone)
     }
@@ -676,15 +1173,39 @@ class VoiceOverlayView @JvmOverloads constructor(
         textMap: Map<VoiceOrbAction, Pair<TextView, TextView>>,
         action: VoiceOrbAction?,
         isCompact: Boolean,
+        animate: Boolean,
     ) {
         val palette = currentPalette
+        val anyHot = action != null && containers.containsKey(action)
         for ((orbAction, container) in containers) {
             val isHot = orbAction == action
             val isCancel = orbAction == VoiceOrbAction.CANCEL
             container.background = orbDrawable(isCancel = isCancel, isHot = isHot, isCompact = isCompact)
-            container.scaleX = if (isHot) 1.18f else 1.0f
-            container.scaleY = if (isHot) 1.18f else 1.0f
-            container.elevation = if (isHot) dp(7).toFloat() else dp(3).toFloat()
+            val targetScale = when {
+                isHot -> if (isCompact) 1.06f else 1.20f
+                anyHot -> if (isCompact) 0.96f else 0.90f
+                else -> 1.0f
+            }
+            val targetAlpha = if (anyHot && !isHot) 0.65f else 1.0f
+            container.animate().cancel()
+            if (animate) {
+                container.animate()
+                    .scaleX(targetScale)
+                    .scaleY(targetScale)
+                    .alpha(targetAlpha)
+                    .setDuration(150L)
+                    .setInterpolator(DecelerateInterpolator(2f))
+                    .start()
+            } else {
+                container.scaleX = targetScale
+                container.scaleY = targetScale
+                container.alpha = targetAlpha
+            }
+            container.elevation = when {
+                isHot -> dp(9).toFloat()
+                anyHot -> dp(2).toFloat()
+                else -> dp(3).toFloat()
+            }
             val (mainTv, subTv) = textMap[orbAction] ?: continue
             val mainColor = when {
                 isHot && isCancel -> Color.WHITE
@@ -706,14 +1227,24 @@ class VoiceOverlayView @JvmOverloads constructor(
         val isCancelZone = leftZone || action == VoiceOrbAction.CANCEL
         val fillColor = if (isCancelZone) palette.cancelPadBg else palette.releasePadBg
         val borderColor = if (isCancelZone) palette.cancelPadBorder else palette.releasePadBorder
-        releasePad.background = GradientDrawable().apply {
-            setColor(fillColor)
-            setStroke(dp(1), borderColor)
-            cornerRadii = floatArrayOf(
-                dp(34).toFloat(), dp(34).toFloat(),
-                dp(34).toFloat(), dp(34).toFloat(),
-                0f, 0f, 0f, 0f,
+        waveformView.isCancelTint = isCancelZone
+        waveformView.barColor = if (isCancelZone) palette.cancelPadText else palette.accentText
+        releasePad.background = if (palette.usePrismaticDark && !isCancelZone) {
+            PrismaticArchPadDrawable(
+                fillColor = fillColor,
+                cornerRadiusPx = dp(34).toFloat(),
+                strokePx = 1.25f * density,
             )
+        } else {
+            GradientDrawable().apply {
+                setColor(fillColor)
+                setStroke(dp(1), borderColor)
+                cornerRadii = floatArrayOf(
+                    dp(34).toFloat(), dp(34).toFloat(),
+                    dp(34).toFloat(), dp(34).toFloat(),
+                    0f, 0f, 0f, 0f,
+                )
+            }
         }
         val (hintText, hintColor) = when {
             isCancelZone -> "松手取消语音输入" to palette.cancelPadText
@@ -722,6 +1253,8 @@ class VoiceOverlayView @JvmOverloads constructor(
                 "松手执行「${VoiceLanguageMeta.resolve(leftLang).subLabel}」" to palette.accentText
             action == VoiceOrbAction.TRANSLATE_RIGHT ->
                 "松手执行「${VoiceLanguageMeta.resolve(rightLang).subLabel}」" to palette.accentText
+            partialCharCount > 0 ->
+                "已识别 $partialCharCount 字 · 松手上屏（离开操作区取消）" to palette.releasePadText
             else -> DEFAULT_PAD_HINT to palette.releasePadText
         }
         releasePadLabel.text = hintText
@@ -761,8 +1294,16 @@ class VoiceOverlayView @JvmOverloads constructor(
         isCancel: Boolean,
         isHot: Boolean,
         isCompact: Boolean = false,
-    ): GradientDrawable {
+    ): Drawable {
         val palette = currentPalette
+        if (palette.usePrismaticDark && isHot && !isCancel) {
+            return PrismaticRingDrawable(
+                coreColor = palette.orbActiveBg,
+                isCompact = isCompact,
+                cornerRadiusPx = dp(22).toFloat(),
+                density = density,
+            )
+        }
         val strokePx = (1.5f * density).roundToInt().coerceAtLeast(1)
         val drawable = if (!isCancel && isHot && palette.orbActiveBg != palette.orbActiveBgEnd) {
             GradientDrawable(

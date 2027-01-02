@@ -295,6 +295,27 @@ interface ClipboardStorePort {
     fun moveBucket(id: Long, targetBucket: ClipboardBucket)
     fun delete(id: Long)
     fun clearBucket(bucket: ClipboardBucket)
+
+    /**
+     * Restores a previously deleted [ClipboardRecord] snapshot directly into its original bucket,
+     * preserving timestamp and ordering without pruning unrelated buckets.
+     */
+    fun restoreRecord(record: ClipboardRecord, policy: InputCapabilityPolicy) {
+        if (record.text.isEmpty()) return
+        val allowPolicy = policy.copy(allowClipHistoryWrite = true)
+        if (record.bucket == ClipboardBucket.RECENT) {
+            recordCopy(record.text, record.isSensitive, allowPolicy)
+            return
+        }
+        val beforeIds = listByBucket(ClipboardBucket.RECENT, 200).mapTo(HashSet()) { it.id }
+        recordCopy(record.text, record.isSensitive, allowPolicy)
+        val recentNow = listByBucket(ClipboardBucket.RECENT, 200)
+        val inserted = recentNow.firstOrNull { it.id !in beforeIds && it.text == record.text }
+            ?: recentNow.firstOrNull { it.text == record.text }
+        if (inserted != null) {
+            moveBucket(inserted.id, record.bucket)
+        }
+    }
 }
 
 interface PhraseStorePort {

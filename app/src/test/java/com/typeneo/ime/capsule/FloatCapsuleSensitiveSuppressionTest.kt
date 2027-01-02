@@ -177,4 +177,55 @@ class FloatCapsuleSensitiveSuppressionTest {
         assertEquals(456, controller.posY)
         assertEquals(0, updateCalls)
     }
+
+    @Test
+    fun floatSnapEdgeInheritsFlingVelocityAndSpringEvaluatesCleanly() {
+        val density = 3f
+        val screenW = 1080
+        // Strong fling right from left half docks to right edge
+        assertTrue(
+            AndroidFloatOverlayHost.resolveFloatSnapRight(
+                centerX = 200f,
+                screenW = screenW,
+                velocityXPxPerSec = 1800f,
+                density = density,
+            ),
+        )
+        // Strong fling left from right half docks to left edge
+        assertFalse(
+            AndroidFloatOverlayHost.resolveFloatSnapRight(
+                centerX = 900f,
+                screenW = screenW,
+                velocityXPxPerSec = -1800f,
+                density = density,
+            ),
+        )
+        // Slow drag resolves by screen half
+        assertFalse(
+            AndroidFloatOverlayHost.resolveFloatSnapRight(
+                centerX = 300f,
+                screenW = screenW,
+                velocityXPxPerSec = 100f,
+                density = density,
+            ),
+        )
+        assertTrue(
+            AndroidFloatOverlayHost.resolveFloatSnapRight(
+                centerX = 780f,
+                screenW = screenW,
+                velocityXPxPerSec = -100f,
+                density = density,
+            ),
+        )
+
+        // Damped spring progress boundaries & NaN safety
+        assertEquals(0f, AndroidFloatOverlayHost.evalDampedSpringProgress(0f), 1e-4f)
+        assertEquals(1f, AndroidFloatOverlayHost.evalDampedSpringProgress(1f), 1e-4f)
+        assertEquals(0f, AndroidFloatOverlayHost.evalDampedSpringProgress(Float.NaN), 1e-4f)
+        val mid = AndroidFloatOverlayHost.evalDampedSpringProgress(0.5f, initialVelocityRatio = 1.2f)
+        assertTrue("Expected mid progress in (0.7, 1.04], got $mid", mid > 0.7f && mid <= 1.04f)
+        // Negative initial velocity (slow drag away from nearest edge) preserves C1 smooth dip instead of stalling at 0f
+        val earlyNeg = AndroidFloatOverlayHost.evalDampedSpringProgress(0.05f, initialVelocityRatio = -1.5f)
+        assertTrue("Expected smooth negative dip in [-0.12, 0), got $earlyNeg", earlyNeg >= -0.12f && earlyNeg < 0f)
+    }
 }

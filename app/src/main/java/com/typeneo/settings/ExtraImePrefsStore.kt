@@ -17,6 +17,7 @@ import java.io.File
 class RecentSymbolStore(
     private val prefs: SharedPreferences? = null,
     private val maxCount: Int = 48,
+    private val prefKey: String = KEY_RECENT_SYMBOLS,
 ) {
     private data class Entry(var count: Int, var lastUsedMs: Long)
 
@@ -67,7 +68,7 @@ class RecentSymbolStore(
     }
 
     private fun loadFromPrefs() {
-        val raw = prefs?.getString(KEY_RECENT_SYMBOLS, null) ?: return
+        val raw = prefs?.getString(prefKey, null) ?: return
         runCatching {
             val obj = JSONObject(raw)
             val keys = obj.keys()
@@ -96,22 +97,23 @@ class RecentSymbolStore(
                         .put("t", entry.lastUsedMs),
                 )
             }
-            sp.edit().putString(KEY_RECENT_SYMBOLS, obj.toString()).apply()
+            sp.edit().putString(prefKey, obj.toString()).apply()
         }
     }
 
     companion object {
         const val KEY_RECENT_SYMBOLS = "recent_symbols_v1"
+        const val KEY_RECENT_EMOJIS = "recent_emojis_v1"
     }
 }
 
 /**
  * Display placement for the composing pinyin strip.
- * - [FIXED_SLOT]: reserves a constant 28dp slot at the top edge so the IME never jumps height.
- * - [INLINE_TOPBAR]: collapses the top slot permanently and embeds composing pinyin inside the 42dp TopBar.
+ * - [FIXED_SLOT]: floats as a transparent overlay above TopBar via IME insets (flush with host editor, zero jump).
+ * - [INLINE_TOPBAR]: collapses the floating zone and embeds composing pinyin inside the 42dp TopBar.
  */
 enum class PinyinBarStyle(val label: String) {
-    FIXED_SLOT("固定留白（防跳动）"),
+    FIXED_SLOT("悬浮透明（贴合防跳动）"),
     INLINE_TOPBAR("内嵌进顶栏（省空间）"),
 }
 
@@ -339,6 +341,11 @@ class ExtraImePrefsStore(
     val customFloatIconRevision: StateFlow<Long> = _customFloatIconRevision.asStateFlow()
 
     val recentSymbolStore: RecentSymbolStore = RecentSymbolStore(prefs)
+    val recentEmojiStore: RecentSymbolStore = RecentSymbolStore(
+        prefs = prefs,
+        maxCount = 36,
+        prefKey = RecentSymbolStore.KEY_RECENT_EMOJIS,
+    )
 
     init {
         // Ensure default fuzzy_pinyin.json exists on disk for Rust core on first run.

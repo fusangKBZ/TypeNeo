@@ -306,6 +306,9 @@ struct SlotOption {
     touch_ln: f64,
 }
 
+const SCENE_BONUS_SENTENCE_CAP_LN: f64 = 0.45;
+const SINGLE_KEY_CTX_BOOST_CAP_LN: f64 = 0.75;
+
 #[derive(Debug, Clone)]
 struct LatticeEdge {
     start_slot: usize,
@@ -318,6 +321,7 @@ struct LatticeEdge {
     #[allow(dead_code)]
     base_log_prob_ln: f64,
     ext_bonus_ln: f64,
+    scene_bonus_ln: f64,
     source_flags: u32,
     allowed_flows: u32,
 }
@@ -344,6 +348,7 @@ struct BeamState {
     raw_bigram_ln: f64,
     raw_penalty: f64,
     raw_ext_ln: f64,
+    raw_scene_ln: f64,
     source_flags: u32,
     allowed_flows: u32,
     #[allow(dead_code)]
@@ -355,7 +360,8 @@ impl BeamState {
     fn breakdown(&self, w: &ScoringWeights) -> ScoreBreakdown {
         let user_bigram_ln = w.user_bigram_sentence_cap_b_max.min(self.raw_bigram_ln);
         let penalty_ln = w.penalty_scale_c * w.penalty_cap_p_max.min(self.raw_penalty);
-        let ext_bonus_ln = w.ext_bonus_sentence_cap.min(self.raw_ext_ln);
+        let ext_bonus_ln = w.ext_bonus_sentence_cap.min(self.raw_ext_ln)
+            + SCENE_BONUS_SENTENCE_CAP_LN.min(self.raw_scene_ln.max(0.0));
         let mut bd = ScoreBreakdown {
             touch_ln: self.touch_ln,
             ngram_ln: self.ngram_ln,
@@ -642,6 +648,15 @@ pub fn decode_beam_with_fuzzy(
             let pb = touch_model.touch_log_prob_f64(scene, k0, b);
             pb.total_cmp(&pa)
         });
+        let prev_text_opt = prev_word.filter(|s| !s.is_empty());
+        let allow_core_bi = (config.readable_source_mask & crate::engine::SOURCE_CORE) != 0;
+        let allow_user_bi = config.allow_personal_rank
+            && (config.readable_source_mask & crate::engine::SOURCE_USER) != 0;
+        let prev_core_wid = if allow_core_bi {
+            prev_text_opt.and_then(|pw| overlay.core_word_id(pw))
+        } else {
+            None
+        };
         let mut scored: Vec<(String, String, f64)> = Vec::new();
         let mut seen = HashSet::new();
         for (l_idx, letter) in letters.iter().enumerate() {
@@ -660,8 +675,29 @@ pub fn decode_beam_with_fuzzy(
                 } else {
                     0.0
                 };
+                let mut ctx_boost = 0.0;
+                if let Some(pw) = prev_text_opt {
+                    if let (Some(p_wid), Some(c_wid)) = (prev_core_wid, overlay.core_word_id(ch_str)) {
+                        if let Some(rec) = lm.lookup_record(&[p_wid, c_wid]) {
+                            let lift = (rec.prob_ln as f64) - lm.unigram_ln(c_wid);
+                            if lift > 0.0 {
+                                ctx_boost += (lift * 0.25).min(0.45);
+                            }
+                        }
+                    }
+                    if allow_user_bi {
+                        let f_bi = personal.bigram_freq(pw, ch_str);
+                        if f_bi > 0.0 {
+                            ctx_boost += 0.55 * (1.0 + f_bi).ln();
+                        }
+                    }
+                }
+                if allow_user_bi && config.allow_learn {
+                    ctx_boost += personal.topic_bonus_ln(ch_str).clamp(0.0, 0.35);
+                }
+                let ctx_boost = ctx_boost.clamp(0.0, SINGLE_KEY_CTX_BOOST_CAP_LN);
                 // Prioritize the touched letter's top frequency rank smoothly.
-                let score = base_lp - (l_idx as f64) * 0.15 - (rank as f64) * 0.12 + p_boost;
+                let score = base_lp - (l_idx as f64) * 0.15 - (rank as f64) * 0.12 + p_boost + ctx_boost;
                 scored.push((ch_str.to_string(), letter.to_string(), score));
             }
         }
@@ -870,6 +906,7 @@ pub fn decode_beam_with_fuzzy(
                                 };
                                 let s = e.base_log_prob_ln as f64
                                     + e.ext_bonus_ln as f64
+                                    + e.scene_bonus_ln as f64
                                     + user_unigram_bonus_ln(span_len as u8, num_slots, u, weights);
                                 scored_entries.push((e, s));
                             }
@@ -895,6 +932,7 @@ pub fn decode_beam_with_fuzzy(
                                         touch_ln: new_touch,
                                         base_log_prob_ln: e.base_log_prob_ln as f64,
                                         ext_bonus_ln: e.ext_bonus_ln as f64,
+                                        scene_bonus_ln: e.scene_bonus_ln as f64,
                                         source_flags: e.source_flags,
                                         allowed_flows: e.allowed_flows,
                                     });
@@ -972,6 +1010,7 @@ pub fn decode_beam_with_fuzzy(
             raw_bigram_ln: 0.0,
             raw_penalty: 0.0,
             raw_ext_ln: 0.0,
+            raw_scene_ln: 0.0,
             source_flags: 0,
             allowed_flows: 0x0F,
             total_score: 0.0,
@@ -991,6 +1030,7 @@ pub fn decode_beam_with_fuzzy(
         edge_long_bonus: f64,
         edge_pen: f64,
         edge_ext_pos: f64,
+        edge_scene_pos: f64,
         #[allow(dead_code)]
     total_score: f64,
         next_word_count: usize,
@@ -1058,6 +1098,7 @@ pub fn decode_beam_with_fuzzy(
                 0.0
             };
             let edge_ext_pos = edge.ext_bonus_ln.max(0.0) + topic_b;
+            let edge_scene_pos = edge.scene_bonus_ln.max(0.0);
 
             let bucket = &mut pending_by_pos[next_pos];
             for st_idx in 0..beam_len {
@@ -1090,10 +1131,12 @@ pub fn decode_beam_with_fuzzy(
                 let raw_bigram_ln = st.raw_bigram_ln + step_bi;
                 let raw_penalty = st.raw_penalty + edge_pen;
                 let raw_ext_ln = st.raw_ext_ln + edge_ext_pos;
+                let raw_scene_ln = st.raw_scene_ln + edge_scene_pos;
 
                 let user_bi_capped = weights.user_bigram_sentence_cap_b_max.min(raw_bigram_ln);
                 let pen_capped = weights.penalty_scale_c * weights.penalty_cap_p_max.min(raw_penalty);
-                let ext_capped = weights.ext_bonus_sentence_cap.min(raw_ext_ln);
+                let ext_capped = weights.ext_bonus_sentence_cap.min(raw_ext_ln)
+                    + SCENE_BONUS_SENTENCE_CAP_LN.min(raw_scene_ln);
                 let total_score = weights.alpha_touch * touch_ln
                     + weights.beta_ngram * ngram_ln
                     + user_unigram_ln
@@ -1112,6 +1155,7 @@ pub fn decode_beam_with_fuzzy(
                     edge_long_bonus,
                     edge_pen,
                     edge_ext_pos,
+                    edge_scene_pos,
                     total_score,
                     next_word_count: st.words.len() + 1,
                 });
@@ -1201,6 +1245,7 @@ pub fn decode_beam_with_fuzzy(
                     raw_bigram_ln: st.raw_bigram_ln + tr.step_bi,
                     raw_penalty: st.raw_penalty + tr.edge_pen,
                     raw_ext_ln: st.raw_ext_ln + tr.edge_ext_pos,
+                    raw_scene_ln: st.raw_scene_ln + tr.edge_scene_pos,
                     source_flags: sf,
                     allowed_flows: af,
                     total_score: tr.total_score,
@@ -1370,6 +1415,7 @@ pub fn decode_beam_with_fuzzy(
             };
             let sa = a.base_log_prob_ln as f64
                 + a.ext_bonus_ln as f64
+                + a.scene_bonus_ln as f64
                 + if ua > 0.0 {
                     (1.0 + ua).ln() * weights.user_unigram_scale_a
                 } else {
@@ -1377,6 +1423,7 @@ pub fn decode_beam_with_fuzzy(
                 };
             let sb = b.base_log_prob_ln as f64
                 + b.ext_bonus_ln as f64
+                + b.scene_bonus_ln as f64
                 + if ub > 0.0 {
                     (1.0 + ub).ln() * weights.user_unigram_scale_a
                 } else {
@@ -1413,7 +1460,8 @@ pub fn decode_beam_with_fuzzy(
             } else {
                 0.0
             };
-            let score = (e.base_log_prob_ln as f64 + e.ext_bonus_ln as f64 + personal_bonus) as f32;
+            let scene_b = SCENE_BONUS_SENTENCE_CAP_LN.min((e.scene_bonus_ln as f64).max(0.0));
+            let score = (e.base_log_prob_ln as f64 + e.ext_bonus_ln as f64 + scene_b + personal_bonus) as f32;
             let item = CandidateItem {
                 candidate_id: cid,
                 text: e.text.clone(),
@@ -1449,7 +1497,7 @@ pub fn decode_beam_with_fuzzy(
                 cid,
                 ScoreBreakdown {
                     ngram_ln: e.base_log_prob_ln as f64,
-                    ext_bonus_ln: e.ext_bonus_ln as f64,
+                    ext_bonus_ln: e.ext_bonus_ln as f64 + scene_b,
                     user_unigram_ln: personal_bonus,
                     total_score: score as f64,
                     ..ScoreBreakdown::default()
@@ -1949,7 +1997,8 @@ pub(crate) fn apply_odd_tail_initial_lookahead(
                         user_bonus_ln: 0.0,
                         ext_bonus_ln: weights
                             .ext_bonus_sentence_cap
-                            .min(entry.ext_bonus_ln.max(0.0) as f64 + topic_b),
+                            .min(entry.ext_bonus_ln.max(0.0) as f64 + topic_b)
+                            + SCENE_BONUS_SENTENCE_CAP_LN.min((entry.scene_bonus_ln as f64).max(0.0)),
                         total_score: 0.0,
                     };
                     bd.recompute_total(weights);
@@ -2070,6 +2119,13 @@ pub(crate) fn apply_odd_tail_initial_lookahead(
                         } else {
                             0.0
                         };
+                        let base_ext = base_bd.ext_bonus_ln.min(weights.ext_bonus_sentence_cap);
+                        let base_scene = (base_bd.ext_bonus_ln - base_ext).max(0.0);
+                        let combined_ext = weights
+                            .ext_bonus_sentence_cap
+                            .min(base_ext + entry.ext_bonus_ln.max(0.0) as f64 + topic_b)
+                            + SCENE_BONUS_SENTENCE_CAP_LN
+                                .min(base_scene + (entry.scene_bonus_ln as f64).max(0.0));
                         let mut bd = ScoreBreakdown {
                             touch_ln: base_bd.touch_ln + tail_touch_ln,
                             ngram_ln: base_bd.ngram_ln + step_lm_ln,
@@ -2083,9 +2139,7 @@ pub(crate) fn apply_odd_tail_initial_lookahead(
                                 .penalty_cap_p_max
                                 .min(base_bd.penalty_ln + weights.penalty_scale_c * pen_raw),
                             user_bonus_ln: 0.0,
-                            ext_bonus_ln: weights
-                                .ext_bonus_sentence_cap
-                                .min(base_bd.ext_bonus_ln + entry.ext_bonus_ln.max(0.0) as f64 + topic_b),
+                            ext_bonus_ln: combined_ext,
                             total_score: 0.0,
                         };
                         bd.recompute_total(weights);
@@ -4074,5 +4128,294 @@ mod tests {
         assert_eq!(edge_items.len(), 11);
         let top8_edge: Vec<&str> = edge_items.iter().take(8).map(|c| c.text.as_str()).collect();
         assert!(!top8_edge.contains(&"低分异词"), "low-score diverse item must not enter Top-8 ahead of deferred high-score picks: {top8_edge:?}");
+    }
+
+    #[test]
+    fn scene_bonus_breaks_saturated_ext_shard_tie_and_single_key_bigram_respects_touch_cap() {
+        use crate::binary_format::{
+            hash_ngram_key, CommonHeader, TndatWordEntry, TngmFile, TngmNgramRecord,
+            TngmQuantMode, TngmUnigram, TnshdEntry, TnshdFile, FORMAT_VERSION_V1, MAGIC_TNGM1,
+            TNGM1_HEADER_SIZE,
+        };
+        use crate::overlay_trie::{
+            CoreDict, OverlayShard, SCENE_ID_CHAT, SCENE_ID_DOC_FORMAL, SCENE_ID_GENERAL,
+        };
+        use crate::xiaohe_table::xiaohe_table_sha256;
+        use crate::{FLOW_ALL, SOURCE_EXT};
+        use std::collections::BTreeMap;
+
+        let special = vec![
+            TndatWordEntry { word_id: 0, text: "<unk>".into(), syllable_count: 0, base_log_prob_ln: -10.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 1, text: "<bos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+            TndatWordEntry { word_id: 2, text: "<eos>".into(), syllable_count: 0, base_log_prob_ln: 0.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_LOCAL_DECODE },
+        ];
+        // word_id 3="你好", 4="大", 5="发", 6="的"
+        // On Standard14, key "DF" covers 'd' (left, rank-0 quick char "的") and 'f' (right, rank-0 quick char "发").
+        let words = vec![
+            ("nihc".into(), TndatWordEntry { word_id: 3, text: "你好".into(), syllable_count: 2, base_log_prob_ln: -2.0, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL }),
+            ("da".into(), TndatWordEntry { word_id: 4, text: "大".into(), syllable_count: 1, base_log_prob_ln: -1.5, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL }),
+            ("fa".into(), TndatWordEntry { word_id: 5, text: "发".into(), syllable_count: 1, base_log_prob_ln: -1.8, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL }),
+            ("de".into(), TndatWordEntry { word_id: 6, text: "的".into(), syllable_count: 1, base_log_prob_ln: -1.6, source_flags: SOURCE_CORE, allowed_flows: FLOW_ALL }),
+        ];
+        let tndat = CoreDict::build_tndat_file(special, words);
+        let core = CoreDict::from_bytes(&tndat.encode()).unwrap();
+        let mut overlay = OverlayTrie::new(core, None);
+
+        // Two builtin shards with freq_score_ln = 2.8 (saturates ext_bonus_sentence_cap = 2.0!).
+        let mk_shard = |id: &str, word: &str| {
+            OverlayShard::from_file(
+                id.into(),
+                id.into(),
+                TnshdFile {
+                    common: CommonHeader {
+                        magic: "TNSHD1".into(),
+                        format_version: FORMAT_VERSION_V1,
+                        header_size: 112,
+                        flags: 0,
+                        payload_size: 0,
+                        xiaohe_table_sha256: xiaohe_table_sha256(),
+                    },
+                    shard_id_hash: 0x77,
+                    default_source_flags: SOURCE_EXT,
+                    default_allowed_flows: FLOW_ALL,
+                    entries: vec![TnshdEntry {
+                        code: "uuli".into(),
+                        word: word.into(),
+                        freq_score_ln: 2.8,
+                        source_flags: SOURCE_EXT,
+                        allowed_flows: FLOW_ALL,
+                    }],
+                },
+            )
+        };
+        overlay.mount_shard(mk_shard("builtin_daily_colloquial.tnshd1", "顺溜"));
+        overlay.mount_shard(mk_shard("builtin_gov_admin.tnshd1", "受理"));
+
+        // Build LM with strong core bigram: "你好"(3) -> "发"(5) = -0.3 vs unigram -1.8 (+1.5 lift -> +0.375 boost).
+        let unigrams = vec![
+            TngmUnigram { prob_ln: -10.0, bow_ln: 0.0 },
+            TngmUnigram { prob_ln: 0.0, bow_ln: 0.0 },
+            TngmUnigram { prob_ln: 0.0, bow_ln: 0.0 },
+            TngmUnigram { prob_ln: -2.0, bow_ln: 0.0 },
+            TngmUnigram { prob_ln: -1.5, bow_ln: 0.0 },
+            TngmUnigram { prob_ln: -1.8, bow_ln: 0.0 },
+            TngmUnigram { prob_ln: -1.6, bow_ln: 0.0 },
+        ];
+        let bg_key = hash_ngram_key(&[3, 5]);
+        let lm = TngmLm::from_file(TngmFile {
+            common: CommonHeader {
+                magic: MAGIC_TNGM1.into(),
+                format_version: FORMAT_VERSION_V1,
+                header_size: TNGM1_HEADER_SIZE as u32,
+                flags: 0,
+                payload_size: 0,
+                xiaohe_table_sha256: xiaohe_table_sha256(),
+            },
+            order: 2,
+            vocab_size: unigrams.len() as u32,
+            unk_word_id: 0,
+            bos_word_id: 1,
+            eos_word_id: 2,
+            quant_mode: TngmQuantMode::F32Ln,
+            quant_params: vec![],
+            unigrams,
+            higher_orders: vec![vec![TngmNgramRecord {
+                key: bg_key,
+                prob_ln: -0.3,
+                bow_ln: 0.0,
+            }]],
+            higher_order_counts: vec![1],
+            higher_order_slot_counts: vec![1],
+        });
+        let touch = TouchModel::default();
+        let weights = ScoringWeights::default();
+        let config = SessionConfig::default();
+
+        struct NoPersonal;
+        impl PersonalLookup for NoPersonal {
+            fn unigram_freq(&self, _: &str) -> f64 { 0.0 }
+            fn bigram_freq(&self, _: &str, _: &str) -> f64 { 0.0 }
+            fn penalty_count(&self, _: &str) -> f64 { 0.0 }
+            fn user_words_for_code(&self, _: &str) -> Vec<(String, f32, u32, u32)> { Vec::new() }
+            fn has_user_prefix(&self, _: &str) -> bool { false }
+        }
+
+        // 1. Scene bonus breaks saturated ext_bonus_sentence_cap (2.0) tie cleanly.
+        let keys_uuli = [
+            KeyInput::PhysicalKey { ch: "u".into(), monotonic_ts_ms: 1 },
+            KeyInput::PhysicalKey { ch: "u".into(), monotonic_ts_ms: 2 },
+            KeyInput::PhysicalKey { ch: "l".into(), monotonic_ts_ms: 3 },
+            KeyInput::PhysicalKey { ch: "i".into(), monotonic_ts_ms: 4 },
+        ];
+        overlay.set_active_scene(SCENE_ID_CHAT);
+        let out_chat = decode_beam(
+            &keys_uuli, &config, &BTreeMap::new(), &BTreeMap::new(), None,
+            &overlay, &lm, &touch, &NoPersonal, &weights,
+        );
+        assert_eq!(out_chat.items[0].text, "顺溜", "CHAT scene must rank colloquial shard Top-1");
+
+        overlay.set_active_scene(SCENE_ID_DOC_FORMAL);
+        let out_doc = decode_beam(
+            &keys_uuli, &config, &BTreeMap::new(), &BTreeMap::new(), None,
+            &overlay, &lm, &touch, &NoPersonal, &weights,
+        );
+        assert_eq!(out_doc.items[0].text, "受理", "DOC_FORMAL scene must rank office shard Top-1");
+        overlay.set_active_scene(SCENE_ID_GENERAL);
+
+        // 2. Single-key (total_keys == 1) core bigram lift promotes "发" after "你好" on neutral center touch,
+        //    while moderate/strong left touches are NEVER flipped even when personal bigram + topic saturate the 0.75 cap!
+        let center_df = [KeyInput::SoftKeyTouch { key_id: "DF".into(), norm_x: 0.5, norm_y: 0.5, monotonic_ts_ms: 1 }];
+        let out_no_ctx = decode_beam(
+            &center_df, &config, &BTreeMap::new(), &BTreeMap::new(), None,
+            &overlay, &lm, &touch, &NoPersonal, &weights,
+        );
+        assert_eq!(out_no_ctx.items[0].text, "的", "without prev_word, 'd' rank-0 quick char '的' wins on center DF touch");
+
+        let out_with_ctx = decode_beam(
+            &center_df, &config, &BTreeMap::new(), &BTreeMap::new(), Some("你好"),
+            &overlay, &lm, &touch, &NoPersonal, &weights,
+        );
+        assert_eq!(out_with_ctx.items[0].text, "发", "core bigram lift must promote '发' after '你好' on center touch");
+
+        struct HeavyPersonal;
+        impl PersonalLookup for HeavyPersonal {
+            fn unigram_freq(&self, _: &str) -> f64 { 0.0 }
+            fn bigram_freq(&self, prev: &str, word: &str) -> f64 {
+                if prev == "你好" && word == "发" { 10_000.0 } else { 0.0 }
+            }
+            fn penalty_count(&self, _: &str) -> f64 { 0.0 }
+            fn user_words_for_code(&self, _: &str) -> Vec<(String, f32, u32, u32)> { Vec::new() }
+            fn has_user_prefix(&self, _: &str) -> bool { false }
+            fn topic_bonus_ln(&self, word: &str) -> f64 {
+                if word == "发" { 1.0 } else { 0.0 }
+            }
+        }
+
+        let mod_left_df = [KeyInput::SoftKeyTouch { key_id: "DF".into(), norm_x: 0.38, norm_y: 0.5, monotonic_ts_ms: 1 }];
+        let out_mod_base = decode_beam(
+            &mod_left_df, &config, &BTreeMap::new(), &BTreeMap::new(), None,
+            &overlay, &lm, &touch, &NoPersonal, &weights,
+        );
+        let out_mod_heavy = decode_beam(
+            &mod_left_df, &config, &BTreeMap::new(), &BTreeMap::new(), Some("你好"),
+            &overlay, &lm, &touch, &HeavyPersonal, &weights,
+        );
+        assert_eq!(out_mod_heavy.items[0].text, "的", "capped 0.75 single-key boost must never override moderate left touch");
+        let fa_base = out_mod_base.items.iter().find(|c| c.text == "发").unwrap().score;
+        let fa_heavy = out_mod_heavy.items.iter().find(|c| c.text == "发").unwrap().score;
+        assert!(
+            ((fa_heavy - fa_base) as f64 - SINGLE_KEY_CTX_BOOST_CAP_LN).abs() < 1e-4,
+            "expected exact saturation at SINGLE_KEY_CTX_BOOST_CAP_LN (0.75), got delta={:.5}",
+            fa_heavy - fa_base
+        );
+
+        let strong_left_df = [KeyInput::SoftKeyTouch { key_id: "DF".into(), norm_x: 0.08, norm_y: 0.5, monotonic_ts_ms: 1 }];
+        let out_left = decode_beam(
+            &strong_left_df, &config, &BTreeMap::new(), &BTreeMap::new(), Some("你好"),
+            &overlay, &lm, &touch, &HeavyPersonal, &weights,
+        );
+        assert_eq!(out_left.items[0].text, "的", "capped single-key context boost must never override strong left touch");
+    }
+
+    #[test]
+    fn real_core_assets_colloquial_four_char_idioms_rank_top1_on_14key() {
+        use crate::dict_importer::{import_dict_to_tnshd, ImportCancellationToken, ImportLimits};
+        use crate::engine::{DictImportFormat, InputTarget, SessionConfig, TypeNeoCore, FLOW_ALL, SOURCE_EXT};
+        use crate::xiaohe_table::LayoutId;
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let manifest = root.join("app/src/main/assets/core_assets/asset_manifest.json");
+        let col_txt = root.join("app/src/main/assets/builtin_dicts/builtin_daily_colloquial.txt");
+        if !manifest.is_file() || !col_txt.is_file() {
+            return;
+        }
+        let tmp_shard = std::env::temp_dir().join("typeneo_test_colloquial_idioms.tnshd1");
+        let _ = std::fs::remove_file(&tmp_shard);
+        let cancel = ImportCancellationToken::new();
+        import_dict_to_tnshd(
+            &col_txt,
+            DictImportFormat::PlainTxt,
+            &tmp_shard,
+            SOURCE_EXT,
+            FLOW_ALL,
+            ImportLimits::default(),
+            Some(&cancel),
+            None,
+        )
+        .expect("import builtin_daily_colloquial.txt");
+
+        let core = TypeNeoCore::new(
+            String::new(),
+            manifest.to_string_lossy().into_owned(),
+            None,
+        )
+        .expect("load core_assets");
+        core.mount_shard(tmp_shard.to_string_lossy().into_owned(), SOURCE_EXT, FLOW_ALL)
+            .expect("mount colloquial shard");
+        let _ = std::fs::remove_file(&tmp_shard);
+
+        let std14: HashMap<char, &str> = [
+            ('q',"QW"),('w',"QW"),('e',"ER"),('r',"ER"),('t',"TY"),('y',"TY"),('u',"UI"),('i',"UI"),('o',"OP"),('p',"OP"),
+            ('a',"AS"),('s',"AS"),('d',"DF"),('f',"DF"),('g',"GH"),('h',"GH"),('j',"JK"),('k',"JK"),('l',"L"),
+            ('z',"ZX"),('x',"ZX"),('c',"CV"),('v',"CV"),('b',"BN"),('n',"BN"),('m',"M"),
+        ].into_iter().collect();
+        let lc14: HashMap<char, &str> = [
+            ('q',"QW"),('w',"QW"),('e',"ER"),('r',"ER"),('t',"TY"),('y',"TY"),('u',"UI"),('i',"UI"),('o',"OP"),('p',"OP"),
+            ('a',"AS"),('s',"AS"),('d',"DG"),('g',"DG"),('f',"FH"),('h',"FH"),('j',"JK"),('k',"JK"),('l',"L"),
+            ('z',"ZX"),('x',"ZX"),('c',"CV"),('v',"CV"),('b',"BN"),('n',"BN"),('m',"M"),
+        ].into_iter().collect();
+
+        let run_soft = |layout: LayoutId, map: &HashMap<char, &str>, code: &str| -> String {
+            let mut cfg = SessionConfig::default();
+            cfg.layout_id = layout;
+            let s = core.open_session(InputTarget::HostEditor, 1, cfg).unwrap();
+            let mut last = None;
+            for (i, ch) in code.chars().enumerate() {
+                last = Some(
+                    s.push_key(
+                        KeyInput::SoftKeyTouch {
+                            key_id: map[&ch].into(),
+                            norm_x: 0.5,
+                            norm_y: 0.5,
+                            monotonic_ts_ms: i as u64 + 1,
+                        },
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                );
+            }
+            last.unwrap().items.first().map(|c| c.text.clone()).unwrap_or_default()
+        };
+
+        // Newly added 4-char colloquial idioms MUST rank Top-1 on both Standard14 & LowConflict14 center touch
+        for (word, code) in [
+            ("一把好牌", "yibahcpd"),
+            ("打得稀烂", "dadexilj"),
+            ("逆风翻盘", "nifgfjpj"),
+            ("离了大谱", "liledapu"),
+            ("头都大了", "tzdzdale"),
+            ("原地起飞", "yrdiqifw"),
+            ("彻底摆烂", "iedibdlj"),
+            ("提桶跑路", "titspclu"),
+            ("带飞全场", "ddfwqrih"),
+        ] {
+            assert_eq!(run_soft(LayoutId::Standard14, &std14, code), word, "Standard14 {code} must rank {word} Top-1");
+            assert_eq!(run_soft(LayoutId::LowConflict14, &lc14, code), word, "LowConflict14 {code} must rank {word} Top-1");
+        }
+
+        // Physical yibahcpd must also rank 一把好牌 Top-1
+        let s_phys = core.open_session(InputTarget::HostEditor, 2, SessionConfig::default()).unwrap();
+        let mut bp = None;
+        for (i, ch) in "yibahcpd".chars().enumerate() {
+            bp = Some(s_phys.push_key(KeyInput::PhysicalKey { ch: ch.to_string(), monotonic_ts_ms: i as u64 + 1 }, None, None).unwrap());
+        }
+        assert_eq!(bp.unwrap().items[0].text, "一把好牌");
+
+        // Guard against collateral hijack on adjacent/existing common 4-char phrases
+        assert_eq!(run_soft(LayoutId::Standard14, &std14, "jbtmtmqi"), "今天天气");
+        assert_eq!(run_soft(LayoutId::Standard14, &std14, "rfgsving"), "人工智能");
     }
 }

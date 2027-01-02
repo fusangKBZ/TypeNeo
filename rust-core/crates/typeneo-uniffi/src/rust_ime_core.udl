@@ -338,6 +338,7 @@ interface TypeNeoCore {
     [Throws=ImeCoreError]
     void load_rerank_model(string rerank_manifest_path);
     void unload_rerank_model();
+    void set_active_scene(u8 scene_id);
     void on_memory_pressure(u8 level);
 
     // 词库分片热挂载、独立卸载与可取消限流转换器（按 import_id 精准取消防串任务）

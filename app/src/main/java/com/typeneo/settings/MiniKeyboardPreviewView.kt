@@ -104,6 +104,16 @@ class MiniKeyboardPreviewView(context: Context) : View(context) {
     private val sparkleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val sparkleLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val matrix = Matrix()
+    private val prismaticShader = LinearGradient(
+        0f, 0f, 1f, 1f,
+        KeyboardSkinCatalog.PRISMATIC_SPECTRUM_COLORS,
+        null,
+        Shader.TileMode.CLAMP,
+    )
+    private val prismaticStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        shader = prismaticShader
+    }
 
     init {
         loadPresetBitmaps()
@@ -152,13 +162,26 @@ class MiniKeyboardPreviewView(context: Context) : View(context) {
         setMeasuredDimension(w, h)
     }
 
+    var cornerRadiusDp: Float = KeyboardSkinCatalog.computeConcentricRadiusDp(
+        outerRadiusDp = ZeroClipDefaults.MODERN_CARD_RADIUS_DP.toFloat(),
+        borderWidthDp = 0.5f,
+        paddingDp = 8f,
+        minRadiusDp = 8f,
+    )
+        set(value) {
+            if (field != value) {
+                field = value.coerceAtLeast(4f)
+                invalidate()
+            }
+        }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val cornerR = 14f * density
+        val cornerR = cornerRadiusDp * density
         val topBarH = 26f * density
 
         // Clip rounded miniature keyboard card
@@ -279,16 +302,29 @@ class MiniKeyboardPreviewView(context: Context) : View(context) {
             val kw = usableBW * (wt / totalW)
             rect.set(bx, by, bx + kw, by + rowH)
             if (lbl == "确认") {
-                val endCol = if (customBgEnabled) accentColor else skin.accentEnd
-                if (endCol != accentColor) {
-                    keyPaint.shader = LinearGradient(rect.left, rect.top, rect.right, rect.bottom, accentColor, endCol, Shader.TileMode.CLAMP)
-                } else {
+                val isObsidian = !customBgEnabled && skin.id == KeyboardSkinCatalog.ID_OBSIDIAN_NIGHT
+                if (isObsidian) {
                     keyPaint.shader = null
-                    keyPaint.color = accentColor
+                    keyPaint.color = 0xFF181C28.toInt()
+                    canvas.drawRoundRect(rect, keyR, keyR, keyPaint)
+                    matrix.setScale(rect.width().coerceAtLeast(1f), rect.height().coerceAtLeast(1f))
+                    matrix.postTranslate(rect.left, rect.top)
+                    prismaticShader.setLocalMatrix(matrix)
+                    prismaticStrokePaint.strokeWidth = 1.15f * density
+                    canvas.drawRoundRect(rect, keyR, keyR, prismaticStrokePaint)
+                    textPaint.color = 0xFFF4F6FA.toInt()
+                } else {
+                    val endCol = if (customBgEnabled) accentColor else skin.accentEnd
+                    if (endCol != accentColor) {
+                        keyPaint.shader = LinearGradient(rect.left, rect.top, rect.right, rect.bottom, accentColor, endCol, Shader.TileMode.CLAMP)
+                    } else {
+                        keyPaint.shader = null
+                        keyPaint.color = accentColor
+                    }
+                    canvas.drawRoundRect(rect, keyR, keyR, keyPaint)
+                    keyPaint.shader = null
+                    textPaint.color = Color.WHITE
                 }
-                canvas.drawRoundRect(rect, keyR, keyR, keyPaint)
-                keyPaint.shader = null
-                textPaint.color = Color.WHITE
                 textPaint.textSize = 10.5f * density
                 canvas.drawText("确认", rect.centerX(), rect.centerY() + 3.6f * density, textPaint)
                 if (!customBgEnabled && skin.enterSparkleKind != 0) {

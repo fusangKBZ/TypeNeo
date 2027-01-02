@@ -290,6 +290,22 @@ class FileClipboardStore(
         }
     }
 
+    @Synchronized
+    override fun restoreRecord(record: ClipboardRecord, policy: InputCapabilityPolicy) {
+        if (record.text.isEmpty()) return
+        val idToUse = if (record.id > 0L && records.none { it.id == record.id }) {
+            if (record.id >= nextId) nextId = record.id + 1L
+            record.id
+        } else {
+            nextId++
+        }
+        records.add(record.copy(id = idToUse))
+        if (record.bucket == ClipboardBucket.RECENT) {
+            pruneRecentLocked()
+        }
+        persistLocked()
+    }
+
     private fun pruneRecentLocked() {
         val recentIndices = records.withIndex()
             .filter { it.value.bucket == ClipboardBucket.RECENT }

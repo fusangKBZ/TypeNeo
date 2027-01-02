@@ -20,6 +20,8 @@ use tract_onnx::prelude::{
 
 pub const DEFAULT_LATENCY_GUARD_MS: f64 = 50.0;
 pub const MAX_RERANK_CACHE_ENTRIES: usize = 256;
+pub const MAX_CHAR_LM_UNCOND_CACHE_ENTRIES: usize = 192;
+pub const MAX_CHAR_LM_COND_CACHE_ENTRIES: usize = 128;
 pub const DEFAULT_RERANK_INPUT_DIM: usize = 5;
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 64;
 pub const DEFAULT_MAX_PREV_CTX_CHARS: usize = 8;
@@ -1089,10 +1091,75 @@ impl RerankBackend for OnnxRerankBackend {
 /// - Output: `seq_logprob_ln: float32[batch]`
 type EncodedSeq = (Vec<i64>, Vec<i64>);
 
+/// Dual-bucket bounded LRU score cache separating static unconditional (`prev_word = None`)
+/// priors from transient context-conditioned scores so conditional churn never wipes out
+/// reusable Pass-2 PMI priors. Evicts only the least-recently-used entry per bucket.
+#[derive(Default)]
+struct DualLruScoreCache {
+    uncond: HashMap<EncodedSeq, (f64, u64)>,
+    cond: HashMap<EncodedSeq, (f64, u64)>,
+    tick: u64,
+}
+
+impl DualLruScoreCache {
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get_and_touch(&mut self, key: &EncodedSeq, is_cond: bool) -> Option<f64> {
+        let t = self.next_tick();
+        let map = if is_cond { &mut self.cond } else { &mut self.uncond };
+        if let Some(slot) = map.get_mut(key) {
+            slot.1 = t;
+            Some(slot.0)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: EncodedSeq, score: f64, is_cond: bool) {
+        let t = self.next_tick();
+        let (map, cap) = if is_cond {
+            (&mut self.cond, MAX_CHAR_LM_COND_CACHE_ENTRIES)
+        } else {
+            (&mut self.uncond, MAX_CHAR_LM_UNCOND_CACHE_ENTRIES)
+        };
+        if let Some(slot) = map.get_mut(&key) {
+            slot.0 = score;
+            slot.1 = t;
+            return;
+        }
+        if map.len() >= cap {
+            if let Some(lru_key) = map
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&lru_key);
+            }
+        }
+        map.insert(key, (score, t));
+    }
+
+    fn len(&self) -> usize {
+        self.uncond.len() + self.cond.len()
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.uncond.clear();
+        self.uncond.shrink_to_fit();
+        self.cond.clear();
+        self.cond.shrink_to_fit();
+        self.tick = 0;
+    }
+}
+
 pub struct CharLmOnnxBackend {
     runnable: Arc<TypedRunnableModel>,
     vocab: Arc<CharVocab>,
-    score_cache: Mutex<HashMap<EncodedSeq, f64>>,
+    score_cache: Mutex<DualLruScoreCache>,
 }
 
 impl CharLmOnnxBackend {
@@ -1118,7 +1185,7 @@ impl CharLmOnnxBackend {
         Ok(Self {
             runnable,
             vocab,
-            score_cache: Mutex::new(HashMap::new()),
+            score_cache: Mutex::new(DualLruScoreCache::default()),
         })
     }
 
@@ -1131,7 +1198,7 @@ impl CharLmOnnxBackend {
         Ok(Self {
             runnable,
             vocab,
-            score_cache: Mutex::new(HashMap::new()),
+            score_cache: Mutex::new(DualLruScoreCache::default()),
         })
     }
 
@@ -1193,21 +1260,19 @@ impl CharLmOnnxBackend {
         Ok(out)
     }
 
-    /// Scores a single `(text, prev_word)` pair via the bounded cache.
+    /// Scores a single `(text, prev_word)` pair via the dual-bucket bounded LRU cache.
     pub fn score_text(&self, text: &str, prev_word: Option<&str>) -> Result<f64, ImeCoreError> {
+        let is_cond = prev_word.is_some_and(|s| !s.is_empty());
         let enc = self.vocab.encode_candidate(text, prev_word);
-        if let Ok(cache) = self.score_cache.lock() {
-            if let Some(&cached) = cache.get(&enc) {
+        if let Ok(mut cache) = self.score_cache.lock() {
+            if let Some(cached) = cache.get_and_touch(&enc, is_cond) {
                 return Ok(cached);
             }
         }
         let key = enc.clone();
         let score = self.run_encoded_batch_uncached(&[enc])?[0];
         if let Ok(mut cache) = self.score_cache.lock() {
-            if cache.len() >= MAX_RERANK_CACHE_ENTRIES && !cache.contains_key(&key) {
-                cache.clear();
-            }
-            cache.insert(key, score);
+            cache.insert(key, score, is_cond);
         }
         Ok(score)
     }
@@ -1218,14 +1283,15 @@ impl CharLmOnnxBackend {
         texts: &[&str],
         prev_word: Option<&str>,
     ) -> Vec<Option<f64>> {
-        let Ok(cache) = self.score_cache.lock() else {
+        let is_cond = prev_word.is_some_and(|s| !s.is_empty());
+        let Ok(mut cache) = self.score_cache.lock() else {
             return vec![None; texts.len()];
         };
         texts
             .iter()
             .map(|&t| {
                 let enc = self.vocab.encode_candidate_masked_ctx(t, prev_word);
-                cache.get(&enc).copied()
+                cache.get_and_touch(&enc, is_cond)
             })
             .collect()
     }
@@ -1240,16 +1306,20 @@ impl CharLmOnnxBackend {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        let is_cond = prev_word.is_some_and(|s| !s.is_empty());
         let mut results = vec![0.0_f64; texts.len()];
         let mut misses_enc: Vec<(Vec<i64>, Vec<i64>)> = Vec::new();
         let mut miss_index_by_key: HashMap<(Vec<i64>, Vec<i64>), usize> = HashMap::new();
         let mut target_miss_idx: Vec<Option<usize>> = Vec::with_capacity(texts.len());
 
         {
-            let cache_guard = self.score_cache.lock().ok();
+            let mut cache_guard = self.score_cache.lock().ok();
             for (idx, &text) in texts.iter().enumerate() {
                 let enc = self.vocab.encode_candidate_masked_ctx(text, prev_word);
-                if let Some(score) = cache_guard.as_ref().and_then(|c| c.get(&enc).copied()) {
+                if let Some(score) = cache_guard
+                    .as_mut()
+                    .and_then(|c| c.get_and_touch(&enc, is_cond))
+                {
                     results[idx] = score;
                     target_miss_idx.push(None);
                 } else if let Some(&mi) = miss_index_by_key.get(&enc) {
@@ -1270,10 +1340,7 @@ impl CharLmOnnxBackend {
         let miss_scores = self.run_encoded_batch_uncached(&misses_enc)?;
         if let Ok(mut cache) = self.score_cache.lock() {
             for (enc, &score) in misses_enc.iter().zip(miss_scores.iter()) {
-                if cache.len() >= MAX_RERANK_CACHE_ENTRIES && !cache.contains_key(enc) {
-                    cache.clear();
-                }
-                cache.insert(enc.clone(), score);
+                cache.insert(enc.clone(), score, is_cond);
             }
         }
         for (idx, maybe_mi) in target_miss_idx.into_iter().enumerate() {
@@ -1320,14 +1387,15 @@ impl RerankBackend for CharLmOnnxBackend {
         if pool.is_empty() {
             return out;
         }
+        let is_cond = prev_word.is_some_and(|s| !s.is_empty());
         let mut misses: Vec<(u64, EncodedSeq)> = Vec::new();
         {
-            let cache_guard = self.score_cache.lock().ok();
+            let mut cache_guard = self.score_cache.lock().ok();
             for cand in pool {
                 let enc = self.vocab.encode_candidate(&cand.text, prev_word);
                 if let Some(score) = cache_guard
-                    .as_ref()
-                    .and_then(|c| c.get(&enc).copied())
+                    .as_mut()
+                    .and_then(|c| c.get_and_touch(&enc, is_cond))
                 {
                     out.insert(cand.candidate_id, score);
                 } else {
@@ -1345,10 +1413,7 @@ impl RerankBackend for CharLmOnnxBackend {
         };
         if let Ok(mut cache) = self.score_cache.lock() {
             for ((cand_id, enc), score) in misses.into_iter().zip(scores) {
-                if cache.len() >= MAX_RERANK_CACHE_ENTRIES && !cache.contains_key(&enc) {
-                    cache.clear();
-                }
-                cache.insert(enc, score);
+                cache.insert(enc, score, is_cond);
                 out.insert(cand_id, score);
             }
         } else {
@@ -1361,8 +1426,7 @@ impl RerankBackend for CharLmOnnxBackend {
 
     fn release_cache(&self) {
         if let Ok(mut cache) = self.score_cache.lock() {
-            cache.clear();
-            cache.shrink_to_fit();
+            cache.clear_and_shrink();
         }
     }
 }
@@ -2712,5 +2776,49 @@ mod tests {
         assert_eq!(sched.stats_snapshot().applied, 1);
         sched.set_latency_guard_override_ms(Some(250.0));
         assert_eq!(sched.char_lm_backend().unwrap().1, 250.0);
+    }
+
+    #[test]
+    fn dual_lru_score_cache_isolates_uncond_bucket_and_evicts_lru_only() {
+        let mut cache = DualLruScoreCache::default();
+        let mk = |id: i64| -> EncodedSeq { (vec![id, id + 1], vec![1, 1]) };
+
+        // Populate 4 unconditional entries and touch #0 so #1 becomes the true LRU.
+        for i in 0..4i64 {
+            cache.insert(mk(i), -(i as f64) - 1.0, false);
+        }
+        assert_eq!(cache.get_and_touch(&mk(0), false), Some(-1.0));
+
+        // Churn conditional bucket far past its capacity (128): uncond bucket must stay intact!
+        for j in 0..(MAX_CHAR_LM_COND_CACHE_ENTRIES as i64 + 40) {
+            cache.insert(mk(10_000 + j), -2.5, true);
+        }
+        assert_eq!(cache.cond.len(), MAX_CHAR_LM_COND_CACHE_ENTRIES);
+        assert_eq!(cache.uncond.len(), 4);
+        assert_eq!(cache.get_and_touch(&mk(0), false), Some(-1.0));
+        assert_eq!(cache.get_and_touch(&mk(1), false), Some(-2.0));
+        // Oldest conditional entry (10_000) was evicted; newest survived.
+        assert_eq!(cache.get_and_touch(&mk(10_000), true), None);
+        assert_eq!(
+            cache.get_and_touch(&mk(10_000 + MAX_CHAR_LM_COND_CACHE_ENTRIES as i64 + 39), true),
+            Some(-2.5)
+        );
+
+        // Fill uncond bucket past its cap (192) after touching mk(0): mk(0) survives, mk(2) is evicted.
+        cache.get_and_touch(&mk(0), false);
+        cache.get_and_touch(&mk(1), false);
+        for i in 4..(MAX_CHAR_LM_UNCOND_CACHE_ENTRIES as i64 + 1) {
+            cache.insert(mk(i), -3.0, false);
+        }
+        assert_eq!(cache.uncond.len(), MAX_CHAR_LM_UNCOND_CACHE_ENTRIES);
+        assert_eq!(cache.get_and_touch(&mk(0), false), Some(-1.0));
+        assert_eq!(cache.get_and_touch(&mk(2), false), None);
+
+        // Empty prev_word Some("") maps to uncond bucket (is_cond == false).
+        assert!(!Some("").is_some_and(|s| !s.is_empty()));
+        assert!(Some("你好").is_some_and(|s| !s.is_empty()));
+
+        cache.clear_and_shrink();
+        assert_eq!(cache.len(), 0);
     }
 }

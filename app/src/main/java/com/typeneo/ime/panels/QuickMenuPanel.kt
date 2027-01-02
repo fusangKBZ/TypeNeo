@@ -30,7 +30,9 @@ import android.widget.GridLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.SeekBar
+import com.typeneo.settings.CapsuleSliderView
+import com.typeneo.settings.JellySwitchView
+import com.typeneo.settings.SpringSegmentedControl
 import android.widget.TextView
 import com.typeneo.contracts.HandModePref
 import com.typeneo.contracts.InputActionDispatcher
@@ -55,7 +57,7 @@ enum class QuickMenuItemId(val label: String) {
     TOOLBAR("定制工具栏"),
     SWITCH_IME("切换输入法"),
     VOICE_CFG("语音设置"),
-    BYOK("BYOK 网关"),
+    BYOK("AI 模型配置"),
     MODE("模式切换"),
     SETTINGS("设置"),
     CAPSULE("悬浮胶囊"),
@@ -487,6 +489,9 @@ class QuickMenuController(
         }
 
     // ---- Phrase store integration ----
+    private var lastDeletedPhrase: String? = null
+    private var lastDeletedPhraseIndex: Int = -1
+
     fun listPhrases(): List<String> = phraseStore.listPhrases()
 
     fun addPhrase(text: String) {
@@ -501,7 +506,30 @@ class QuickMenuController(
     }
 
     fun deletePhrase(text: String) {
+        val before = phraseStore.listPhrases()
+        val idx = before.indexOf(text)
         phraseStore.deletePhrase(text)
+        if (idx >= 0) {
+            lastDeletedPhrase = text
+            lastDeletedPhraseIndex = idx
+        }
+    }
+
+    fun hasPendingDeletedPhraseUndo(): Boolean = lastDeletedPhrase != null
+
+    fun pendingDeletedPhrasePreview(): String? = lastDeletedPhrase
+
+    fun undoLastDeletedPhrase(): Boolean {
+        val phrase = lastDeletedPhrase ?: return false
+        lastDeletedPhrase = null
+        lastDeletedPhraseIndex = -1
+        phraseStore.addPhrase(phrase)
+        return true
+    }
+
+    fun clearDeletedPhraseUndo() {
+        lastDeletedPhrase = null
+        lastDeletedPhraseIndex = -1
     }
 
     fun commitPhrase(text: String) {
@@ -750,11 +778,14 @@ class QuickMenuPanelView(
             val tile = LinearLayout(context).apply {
                 orientation = VERTICAL
                 gravity = Gravity.CENTER
-                background = if (item.isActive) {
-                    PanelTheme.roundedBg(PanelTheme.accentSoft(tokens), 10f, d)
-                } else {
-                    null
-                }
+                isClickable = true
+                isFocusable = true
+                background = PanelTheme.pressableRoundedBg(
+                    color = if (item.isActive) PanelTheme.accentSoft(tokens) else 0x00000000,
+                    radiusDp = 10f,
+                    density = d,
+                    rippleColor = if (tokens.isDark) 0x2BFFFFFF else 0x1F000000,
+                )
                 setPadding(PanelTheme.dp(2, d), PanelTheme.dp(4, d), PanelTheme.dp(2, d), PanelTheme.dp(4, d))
                 setOnClickListener {
                     controller.onTileClick(item.id)
@@ -815,6 +846,38 @@ class QuickPhrasesSubPanelView(
     private val listContainer = LinearLayout(context).apply { orientation = VERTICAL }
     private val addClipBtn: Button
     private val addDraftBtn: Button
+    private val undoBanner: LinearLayout
+    private val undoLabel: TextView
+    private val undoActionBtn: TextView
+    private var undoExpireRunnable: Runnable? = null
+
+    override fun onDetachedFromWindow() {
+        clearUndoBanner(clearControllerState = false)
+        super.onDetachedFromWindow()
+    }
+
+    private fun clearUndoBanner(clearControllerState: Boolean = true) {
+        undoExpireRunnable?.let { removeCallbacks(it) }
+        undoExpireRunnable = null
+        if (clearControllerState) {
+            controller.clearDeletedPhraseUndo()
+        }
+        undoBanner.visibility = View.GONE
+    }
+
+    private fun showUndoBanner(deletedPhrase: String) {
+        undoExpireRunnable?.let { removeCallbacks(it) }
+        val snippet = if (deletedPhrase.length > 14) deletedPhrase.take(14) + "…" else deletedPhrase
+        undoLabel.text = "已删除「$snippet」"
+        undoBanner.visibility = View.VISIBLE
+        val r = Runnable {
+            undoExpireRunnable = null
+            controller.clearDeletedPhraseUndo()
+            undoBanner.visibility = View.GONE
+        }
+        undoExpireRunnable = r
+        postDelayed(r, 5000L)
+    }
 
     init {
         val d = resources.displayMetrics.density
@@ -831,12 +894,12 @@ class QuickPhrasesSubPanelView(
         }
         addClipBtn = PanelTheme.flatButton(
             context = context,
-            label = "+ 从剪贴板添加",
+            label = "+ 存剪贴板",
             textColor = PanelTheme.accent(tokens),
             bgColor = PanelTheme.accentSoft(tokens),
-            radiusDp = 8f,
+            radiusDp = 10f,
             density = d,
-            textSizeSp = 11.5f,
+            textSizeSp = 12f,
             padHDp = 8,
         ) {
             val clip = systemClipboardProvider?.invoke()?.trim().orEmpty()
@@ -848,21 +911,21 @@ class QuickPhrasesSubPanelView(
                 render()
             }
         }.apply {
-            layoutParams = LayoutParams(0, PanelTheme.dp(32, d), 1f).apply {
+            layoutParams = LayoutParams(0, PanelTheme.dp(34, d), 1f).apply {
                 marginEnd = PanelTheme.dp(6, d)
             }
         }
         addRow.addView(addClipBtn)
         addDraftBtn = PanelTheme.flatButton(
             context = context,
-            label = "+ 从当前输入添加",
+            label = "+ 存当前输入",
             textColor = PanelTheme.text(tokens),
             bgColor = PanelTheme.surface(tokens),
-            radiusDp = 8f,
+            radiusDp = 10f,
             density = d,
-            textSizeSp = 11.5f,
+            textSizeSp = 12f,
             strokeColor = PanelTheme.border(tokens),
-            strokeWidthDp = 0.75f,
+            strokeWidthDp = 0.5f,
             padHDp = 8,
         ) {
             val current = currentInputTextProvider?.invoke()?.trim().orEmpty()
@@ -874,10 +937,55 @@ class QuickPhrasesSubPanelView(
                 render()
             }
         }.apply {
-            layoutParams = LayoutParams(0, PanelTheme.dp(32, d), 1f)
+            layoutParams = LayoutParams(0, PanelTheme.dp(34, d), 1f)
         }
         addRow.addView(addDraftBtn)
         addView(addRow)
+
+        undoLabel = TextView(context).apply {
+            textSize = 12f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextColor(PanelTheme.text(tokens))
+            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = PanelTheme.dp(8, d)
+            }
+        }
+        undoActionBtn = TextView(context).apply {
+            text = "撤销"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(PanelTheme.accent(tokens))
+            setPadding(PanelTheme.dp(10, d), PanelTheme.dp(4, d), PanelTheme.dp(10, d), PanelTheme.dp(4, d))
+            background = PanelTheme.pressableRoundedBg(PanelTheme.accentSoft(tokens), 999f, d)
+            setOnClickListener {
+                if (controller.undoLastDeletedPhrase()) {
+                    clearUndoBanner(clearControllerState = false)
+                    controller.showToast("已恢复短语")
+                    render()
+                }
+            }
+        }
+        undoBanner = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            background = PanelTheme.roundedBg(
+                PanelTheme.surface(tokens),
+                12f,
+                d,
+                strokeColor = PanelTheme.accent(tokens),
+                strokeWidthDp = 0.75f,
+            )
+            setPadding(PanelTheme.dp(10, d), PanelTheme.dp(6, d), PanelTheme.dp(8, d), PanelTheme.dp(6, d))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = PanelTheme.dp(6, d)
+            }
+            addView(undoLabel)
+            addView(undoActionBtn)
+        }
+        addView(undoBanner)
 
         val scroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
@@ -894,18 +1002,28 @@ class QuickPhrasesSubPanelView(
         background = PanelTheme.panelBackground(tokens)
         addClipBtn.apply {
             setTextColor(PanelTheme.accent(tokens))
-            background = PanelTheme.roundedBg(PanelTheme.accentSoft(tokens), 8f, d)
+            background = PanelTheme.pressableRoundedBg(PanelTheme.accentSoft(tokens), 10f, d)
         }
         addDraftBtn.apply {
             setTextColor(PanelTheme.text(tokens))
-            background = PanelTheme.roundedBg(
+            background = PanelTheme.pressableRoundedBg(
                 PanelTheme.surface(tokens),
-                8f,
+                10f,
                 d,
                 strokeColor = PanelTheme.border(tokens),
-                strokeWidthDp = 0.75f,
+                strokeWidthDp = 0.5f,
             )
         }
+        undoBanner.background = PanelTheme.roundedBg(
+            PanelTheme.surface(tokens),
+            12f,
+            d,
+            strokeColor = PanelTheme.accent(tokens),
+            strokeWidthDp = 0.75f,
+        )
+        undoLabel.setTextColor(PanelTheme.text(tokens))
+        undoActionBtn.setTextColor(PanelTheme.accent(tokens))
+        undoActionBtn.background = PanelTheme.pressableRoundedBg(PanelTheme.accentSoft(tokens), 999f, d)
         render()
     }
 
@@ -927,14 +1045,16 @@ class QuickPhrasesSubPanelView(
             val card = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = PanelTheme.roundedBg(
+                isClickable = true
+                isFocusable = true
+                background = PanelTheme.pressableRoundedBg(
                     PanelTheme.surface(tokens),
-                    10f,
+                    14f,
                     d,
                     strokeColor = PanelTheme.border(tokens),
-                    strokeWidthDp = 0.6f,
+                    strokeWidthDp = 0.5f,
                 )
-                setPadding(PanelTheme.dp(10, d), PanelTheme.dp(8, d), PanelTheme.dp(10, d), PanelTheme.dp(8, d))
+                setPadding(PanelTheme.dp(12, d), PanelTheme.dp(9, d), PanelTheme.dp(10, d), PanelTheme.dp(9, d))
                 layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = PanelTheme.dp(6, d)
                 }
@@ -942,27 +1062,32 @@ class QuickPhrasesSubPanelView(
             }
             card.addView(TextView(context).apply {
                 text = phrase
-                textSize = 12.5f
+                textSize = 13.5f
+                setLineSpacing(0f, 1.32f)
                 maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
                 setTextColor(PanelTheme.text(tokens))
                 layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = PanelTheme.dp(6, d)
+                    marginEnd = PanelTheme.dp(8, d)
                 }
             })
             card.addView(PanelTheme.flatButton(
                 context = context,
-                label = "删",
+                label = "删除",
                 textColor = PanelTheme.sub(tokens),
                 bgColor = PanelTheme.bg(tokens),
-                radiusDp = 6f,
+                radiusDp = 8f,
                 density = d,
                 textSizeSp = 11f,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.5f,
                 padHDp = 8,
             ) {
                 controller.deletePhrase(phrase)
+                showUndoBanner(phrase)
                 render()
             }.apply {
-                layoutParams = LayoutParams(PanelTheme.dp(40, d), PanelTheme.dp(26, d))
+                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d))
             })
             listContainer.addView(card)
         }
@@ -1028,11 +1153,11 @@ class QuickSubPanelView(
             accentSoft = PanelTheme.accentSoft(t),
         )
 
-    private var activeSoundSlider: SeekBar? = null
+    private var activeSoundSlider: CapsuleSliderView? = null
     private var activeSoundValueView: TextView? = null
-    private var activeHapticSlider: SeekBar? = null
+    private var activeHapticSlider: CapsuleSliderView? = null
     private var activeHapticValueView: TextView? = null
-    private var activeFontSlider: SeekBar? = null
+    private var activeFontSlider: CapsuleSliderView? = null
     private var activeFontValueView: TextView? = null
     private var lastSliderThemeKey: SliderThemeKey? = null
 
@@ -1128,7 +1253,9 @@ class QuickSubPanelView(
                     val card = LinearLayout(context).apply {
                         orientation = VERTICAL
                         gravity = Gravity.CENTER_HORIZONTAL
-                        background = PanelTheme.roundedBg(
+                        isClickable = true
+                        isFocusable = true
+                        background = PanelTheme.pressableRoundedBg(
                             if (isCurrent) PanelTheme.accentSoft(tokens) else PanelTheme.surface(tokens),
                             11f,
                             d,
@@ -1192,7 +1319,14 @@ class QuickSubPanelView(
                     }
                     keyRow.addView(
                         View(context).apply {
-                            background = PanelTheme.roundedBg(spec.accent, 3f, d)
+                            val isObsidian = spec.id == KeyboardSkinCatalog.ID_OBSIDIAN_NIGHT
+                            background = PanelTheme.roundedBg(
+                                color = if (isObsidian) 0xFF181C28.toInt() else spec.accent,
+                                radiusDp = 3f,
+                                density = d,
+                                strokeColor = if (isObsidian) spec.accent else null,
+                                strokeWidthDp = if (isObsidian) 0.8f else 0f,
+                            )
                             layoutParams = LinearLayout.LayoutParams(0, PanelTheme.dp(13, d), 1.15f)
                         },
                     )
@@ -1205,7 +1339,7 @@ class QuickSubPanelView(
                                 textSize = 9f
                                 typeface = Typeface.DEFAULT_BOLD
                                 gravity = Gravity.CENTER
-                                setTextColor(0xFFFFFFFF.toInt())
+                                setTextColor(PanelTheme.onAccent(tokens))
                                 background = android.graphics.drawable.GradientDrawable().apply {
                                     shape = android.graphics.drawable.GradientDrawable.OVAL
                                     setColor(accentColor)
@@ -1263,7 +1397,9 @@ class QuickSubPanelView(
                 val customCard = LinearLayout(context).apply {
                     orientation = VERTICAL
                     gravity = Gravity.CENTER_HORIZONTAL
-                    background = PanelTheme.roundedBg(
+                    isClickable = true
+                    isFocusable = true
+                    background = PanelTheme.pressableRoundedBg(
                         PanelTheme.accentSoft(tokens),
                         11f,
                         d,
@@ -1344,7 +1480,6 @@ class QuickSubPanelView(
                         d,
                     ) {
                         controller.updateHeightTier(it)
-                        render()
                     },
                     d,
                 )
@@ -1358,7 +1493,6 @@ class QuickSubPanelView(
                     ) {
                         controller.updateOpacity(it)
                         onKeyOpacityChanged?.invoke(it)
-                        render()
                     },
                     d,
                 )
@@ -1370,7 +1504,6 @@ class QuickSubPanelView(
                         d,
                     ) {
                         controller.updateHandMode(it)
-                        render()
                     },
                     d,
                 )
@@ -1401,12 +1534,11 @@ class QuickSubPanelView(
                     hBar != null && hVal != null &&
                     fBar != null && fVal != null
                 ) {
-                    if (sBar.progress != targetSoundPct) sBar.progress = targetSoundPct
+                    if (sBar.value != targetSoundPct) sBar.value = targetSoundPct
                     sVal.text = if (targetSoundPct == 0) "关闭" else "${targetSoundPct}%"
-                    if (hBar.progress != targetHapticPct) hBar.progress = targetHapticPct
+                    if (hBar.value != targetHapticPct) hBar.value = targetHapticPct
                     hVal.text = if (targetHapticPct == 0) "关闭" else "${targetHapticPct}%"
-                    val fontProgress = targetFontPct - 80
-                    if (fBar.progress != fontProgress) fBar.progress = fontProgress
+                    if (fBar.value != targetFontPct) fBar.value = targetFontPct
                     fVal.text = fontFormatter(targetFontPct)
                     return
                 }
@@ -1415,6 +1547,7 @@ class QuickSubPanelView(
                     title = "按键声音大小",
                     initialValue = targetSoundPct,
                     d = d,
+                    defaultValue = 55,
                     onProgressChanged = { pct ->
                         onSoundVolumeChanged(pct / 100f)
                         val desiredOn = pct > 0
@@ -1434,6 +1567,7 @@ class QuickSubPanelView(
                     title = "震动强度",
                     initialValue = targetHapticPct,
                     d = d,
+                    defaultValue = 32,
                     onProgressChanged = { pct ->
                         onHapticStrengthChanged(pct / 100f)
                         val desiredOn = pct > 0
@@ -1456,6 +1590,7 @@ class QuickSubPanelView(
                     d = d,
                     minValue = 80,
                     maxValue = 130,
+                    defaultValue = 100,
                     valueFormatter = fontFormatter,
                     onProgressChanged = { pct ->
                         controller.updateKeyFontScale(pct / 100f)
@@ -1524,7 +1659,9 @@ class QuickSubPanelView(
                     val contentAlpha = if (enabled) 1f else 0.75f
 
                     val tile = FrameLayout(context).apply {
-                        background = PanelTheme.roundedBg(
+                        isClickable = true
+                        isFocusable = true
+                        background = PanelTheme.pressableRoundedBg(
                             if (enabled) PanelTheme.accentSoft(tokens) else PanelTheme.surface(tokens),
                             10f,
                             d,
@@ -1544,7 +1681,7 @@ class QuickSubPanelView(
                             textSize = 8.5f
                             typeface = Typeface.DEFAULT_BOLD
                             gravity = Gravity.CENTER
-                            setTextColor(0xFFFFFFFF.toInt())
+                            setTextColor(PanelTheme.onAccent(tokens))
                             background = android.graphics.drawable.GradientDrawable().apply {
                                 shape = android.graphics.drawable.GradientDrawable.OVAL
                                 setColor(accentColor)
@@ -1671,13 +1808,11 @@ class QuickSubPanelView(
             QuickMenuItemId.VOICE_CFG -> {
                 addCard("原地松手默认口语顺句", makeSwitch(prefs.voiceDefaultPolishOn, d) {
                     controller.updateVoiceDefaultPolish(it)
-                    render()
                 }, d)
                 addCard(
                     "左滑直译语言",
                     makeSegmented(listOf("EN" to "EN", "KR" to "KR", "FR" to "FR"), prefs.voiceLeftLang, d) {
                         controller.updateVoiceLeftLang(it)
-                        render()
                     },
                     d,
                 )
@@ -1685,7 +1820,6 @@ class QuickSubPanelView(
                     "右滑直译语言",
                     makeSegmented(listOf("JA" to "日", "EN" to "EN", "KR" to "KR"), prefs.voiceRightLang, d) {
                         controller.updateVoiceRightLang(it)
-                        render()
                     },
                     d,
                 )
@@ -1694,13 +1828,13 @@ class QuickSubPanelView(
             QuickMenuItemId.BYOK -> {
                 val activeLabel = activeThinkLabelProvider()
                 addCard(
-                    "推理生效：$activeLabel",
+                    "当前模型：$activeLabel",
                     PanelTheme.flatButton(
                         context = context,
-                        label = "配置 Key & ASR ›",
-                        textColor = 0xFFFFFFFF.toInt(),
+                        label = "前往 AI 服务配置 ›",
+                        textColor = PanelTheme.onAccent(tokens),
                         bgColor = PanelTheme.accent(tokens),
-                        radiusDp = 8f,
+                        radiusDp = 10f,
                         density = d,
                         textSizeSp = 11.5f,
                         padHDp = 10,
@@ -1712,7 +1846,7 @@ class QuickSubPanelView(
                 val options = configuredByokProviders()
                 if (options.isEmpty()) {
                     addCard(
-                        "暂无已配置供应商，点击上方按钮添加 API Key",
+                        "尚未配置推理服务商，点击上方按钮添加密钥",
                         View(context),
                         d,
                     )
@@ -1728,6 +1862,8 @@ class QuickSubPanelView(
                                 radiusDp = 8f,
                                 density = d,
                                 textSizeSp = 11.5f,
+                                strokeColor = if (opt.isActiveThink) null else PanelTheme.border(tokens),
+                                strokeWidthDp = 0.5f,
                                 padHDp = 10,
                             ) {
                                 onSelectThinkProvider(opt.id)
@@ -1751,7 +1887,6 @@ class QuickSubPanelView(
                         d,
                     ) {
                         controller.updateHandMode(it)
-                        render()
                     },
                     d,
                 )
@@ -1763,7 +1898,6 @@ class QuickSubPanelView(
                         d,
                     ) {
                         controller.updateLayout(it)
-                        render()
                     },
                     d,
                 )
@@ -1771,7 +1905,6 @@ class QuickSubPanelView(
                     "键面显示声母/韵母辅助",
                     makeSwitch(extraStore.showShuangpinHints.value, d) {
                         extraStore.setShowShuangpinHints(it)
-                        render()
                     },
                     d,
                 )
@@ -1815,17 +1948,18 @@ class QuickSubPanelView(
         d: Float,
         minValue: Int = 0,
         maxValue: Int = 100,
+        defaultValue: Int? = null,
         valueFormatter: (Int) -> String = { if (it == 0) "关闭" else "${it}%" },
         onProgressChanged: (Int) -> Unit,
         onStopTracking: (Int) -> Unit = {},
-    ): Triple<LinearLayout, SeekBar, TextView> {
+    ): Triple<LinearLayout, CapsuleSliderView, TextView> {
         val safeMax = maxValue.coerceAtLeast(minValue + 1)
         val clampedInitial = initialValue.coerceIn(minValue, safeMax)
         val card = LinearLayout(context).apply {
             orientation = VERTICAL
             background = PanelTheme.roundedBg(
                 PanelTheme.surface(tokens),
-                10f,
+                12f,
                 d,
                 strokeColor = PanelTheme.border(tokens),
                 strokeWidthDp = 0.6f,
@@ -1845,6 +1979,7 @@ class QuickSubPanelView(
         val valueView = TextView(context).apply {
             text = valueFormatter(clampedInitial)
             textSize = 12f
+            fontFeatureSettings = "tnum"
             gravity = Gravity.END
             setTextColor(PanelTheme.accent(tokens))
             layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
@@ -1860,58 +1995,41 @@ class QuickSubPanelView(
         header.addView(valueView)
         card.addView(header)
 
-        val accentTint = ColorStateList.valueOf(PanelTheme.accent(tokens))
-        val trackTint = ColorStateList.valueOf(PanelTheme.border(tokens))
-        val seekBar = SeekBar(context).apply {
-            max = safeMax - minValue
-            progress = clampedInitial - minValue
-            progressTintList = accentTint
-            thumbTintList = accentTint
-            progressBackgroundTintList = trackTint
-            setPadding(PanelTheme.dp(6, d), PanelTheme.dp(2, d), PanelTheme.dp(6, d), PanelTheme.dp(2, d))
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, PanelTheme.dp(28, d))
-            setOnSeekBarChangeListener(
-                object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                        val value = (minValue + progress).coerceIn(minValue, safeMax)
-                        valueView.text = valueFormatter(value)
-                        if (fromUser) {
-                            onProgressChanged(value)
-                        }
-                    }
-
-                    override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                        isDraggingSlider = true
-                    }
-
-                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                        isDraggingSlider = false
-                        val value = (minValue + (seekBar?.progress ?: 0)).coerceIn(minValue, safeMax)
-                        onStopTracking(value)
-                    }
-                },
-            )
+        val slider = CapsuleSliderView(
+            context = context,
+            minValue = minValue,
+            maxValue = safeMax,
+            initialValue = clampedInitial,
+            activeColor = PanelTheme.accent(tokens),
+            trackColor = PanelTheme.border(tokens),
+            defaultValue = defaultValue,
+            compact = true,
+            onStartTracking = { isDraggingSlider = true },
+            onValueChanged = { value ->
+                valueView.text = valueFormatter(value)
+                onProgressChanged(value)
+            },
+            onStopTracking = { value ->
+                isDraggingSlider = false
+                onStopTracking(value)
+            },
+        ).apply {
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         }
-        card.addView(seekBar)
-        return Triple(card, seekBar, valueView)
+        card.addView(slider)
+        return Triple(card, slider, valueView)
     }
 
-    private fun makeSwitch(checked: Boolean, d: Float, onToggle: (Boolean) -> Unit): Button =
-        PanelTheme.flatButton(
+    private fun makeSwitch(checked: Boolean, d: Float, onToggle: (Boolean) -> Unit): View =
+        JellySwitchView(
             context = context,
-            label = if (checked) "开" else "关",
-            textColor = if (checked) 0xFFFFFFFF.toInt() else PanelTheme.sub(tokens),
-            bgColor = if (checked) PanelTheme.accent(tokens) else PanelTheme.bg(tokens),
-            radiusDp = 999f,
-            density = d,
-            textSizeSp = 11.5f,
-            strokeColor = if (checked) null else PanelTheme.border(tokens),
-            strokeWidthDp = 0.75f,
-            padHDp = 12,
-        ) {
-            onToggle(!checked)
-        }.apply {
-            layoutParams = LayoutParams(PanelTheme.dp(46, d), PanelTheme.dp(26, d))
+            initialChecked = checked,
+            activeColor = PanelTheme.accent(tokens),
+            inactiveColor = PanelTheme.border(tokens),
+            compact = true,
+            onCheckedChanged = { next -> onToggle(next) },
+        ).apply {
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
         }
 
     private fun <T> makeSegmented(
@@ -1919,24 +2037,28 @@ class QuickSubPanelView(
         selected: T,
         d: Float,
         onSelect: (T) -> Unit,
-    ): LinearLayout = LinearLayout(context).apply {
-        orientation = HORIZONTAL
-        background = PanelTheme.roundedBg(PanelTheme.bg(tokens), 8f, d)
-        setPadding(PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d))
-        options.forEach { (value, label) ->
-            val active = value == selected
-            addView(PanelTheme.flatButton(
-                context = context,
-                label = label,
-                textColor = if (active) PanelTheme.accent(tokens) else PanelTheme.sub(tokens),
-                bgColor = if (active) PanelTheme.surface(tokens) else 0x00000000,
-                radiusDp = 6f,
-                density = d,
-                textSizeSp = 11.5f,
-                padHDp = 8,
-            ) { onSelect(value) }.apply {
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(26, d))
-            })
+    ): SpringSegmentedControl {
+        val keys = options.mapIndexed { idx, (_, label) -> idx.toString() to label }
+        val selectedIdx = options.indexOfFirst { it.first == selected }.coerceAtLeast(0)
+        return SpringSegmentedControl(
+            context = context,
+            options = keys,
+            initialSelectedKey = selectedIdx.toString(),
+            trackBgColor = PanelTheme.bg(tokens),
+            thumbBgColor = PanelTheme.surface(tokens),
+            activeTextColor = PanelTheme.accent(tokens),
+            inactiveTextColor = PanelTheme.sub(tokens),
+            thumbStrokeColor = PanelTheme.border(tokens),
+            compact = true,
+            onSelected = { key ->
+                val idx = key.toIntOrNull()
+                if (idx != null && idx in options.indices) {
+                    onSelect(options[idx].first)
+                }
+            },
+        ).apply {
+            val widthDp = if (options.size >= 3) 174 else 148
+            layoutParams = LayoutParams(PanelTheme.dp(widthDp, d), LayoutParams.WRAP_CONTENT)
         }
     }
 }

@@ -76,6 +76,7 @@ interface EngineSessionBridge {
  */
 interface ImeCoreEngineBridge {
     fun openSession(target: InputTarget, sessionId: Long, config: SessionConfig): EngineSessionBridge
+    fun setActiveScene(sceneId: Byte) = Unit
     fun onMemoryPressure(level: Byte)
     fun exportHotwords(scope: AsrEngineScope, limit: Int): List<String>
     fun close()
@@ -193,6 +194,10 @@ class UniffiImeCoreEngineBridge(
         return UniffiEngineSessionBridge(session)
     }
 
+    override fun setActiveScene(sceneId: Byte) {
+        core.setActiveScene(sceneId.toUByte())
+    }
+
     override fun onMemoryPressure(level: Byte) {
         core.onMemoryPressure(level.toUByte())
     }
@@ -279,6 +284,7 @@ class NoOpImeCoreEngineBridge : ImeCoreEngineBridge {
             override fun endSession(monotonicTsMs: Long) = Unit
         }
 
+    override fun setActiveScene(sceneId: Byte) = Unit
     override fun onMemoryPressure(level: Byte) = Unit
     override fun exportHotwords(scope: AsrEngineScope, limit: Int): List<String> = emptyList()
     override fun close() = Unit
@@ -350,6 +356,10 @@ class RustImeEngineAdapter(
         askSession = null
         hostSession?.session?.endSession(monotonicTsMs)
         hostSession = null
+    }
+
+    fun setActiveScene(sceneId: Byte) {
+        engine.setActiveScene(sceneId)
     }
 
     fun onMemoryPressure(level: Byte) {

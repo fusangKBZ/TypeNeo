@@ -1,5 +1,8 @@
 package com.typeneo.ime.capsule
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.res.Configuration
@@ -12,11 +15,21 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Shader
+import android.graphics.SweepGradient
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import com.typeneo.contracts.PermissionProxyPort
 import com.typeneo.contracts.PrefStorePort
 import com.typeneo.contracts.RuntimePermissionKind
@@ -211,10 +224,16 @@ internal fun computeEdgeDockedPosition(
  * dragging or recording, `#DCE3EE` stroke / `#1B5FE6` when recording, cobalt-blue 3-bar voice
  * wave matching the TypeNeo logo; zero text).
  */
-class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPort {
+class AndroidFloatOverlayHost(
+    private val context: Context,
+    private val onTapHaptic: (() -> Unit)? = null,
+    private val initialSkinProvider: (() -> KeyboardSkinSpec)? = null,
+) : FloatOverlayHostPort {
     private val windowManager: WindowManager? =
         context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
 
+    private val appearanceLock = Any()
+    private var appearanceSynced: Boolean = false
     private var capsuleView: FloatingIconView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var isRecording: Boolean = false
@@ -222,10 +241,13 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
     private var dockedRight: Boolean = true
     private var dockedYFraction: Float = 0.38f
     private var lastOnDragTo: ((Int, Int) -> Unit)? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var componentCallbacks: ComponentCallbacks? = null
     private var pendingImmediateRunnable: Runnable? = null
     private var pendingReanchorRunnable: Runnable? = null
     private var pendingRetuckRunnable: Runnable? = null
+    private var edgeSnapAnimator: ValueAnimator? = null
+    private var velocityTracker: VelocityTracker? = null
     private var currentSkin: KeyboardSkinSpec = KeyboardSkinCatalog.CLOUD_MIST
     private var customIconBitmap: Bitmap? = null
     private var cachedIdleAvatarName: String? = null
@@ -244,25 +266,34 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
     }
 
     override fun updateAppearance(skin: KeyboardSkinSpec, customIconBitmap: Bitmap?) {
-        currentSkin = skin
-        this.customIconBitmap = customIconBitmap
         val idleName = skin.floatIcon.idleAvatarResName
-        if (idleName != cachedIdleAvatarName) {
-            cachedIdleAvatarName = idleName
-            cachedIdleAvatarBmp = decodeRes(idleName)
-        }
         val recName = skin.floatIcon.recordingAvatarResName
-        if (recName != cachedRecAvatarName) {
-            cachedRecAvatarName = recName
-            cachedRecAvatarBmp = decodeRes(recName)
+        val targetView: FloatingIconView?
+        val idleBmpSnapshot: Bitmap?
+        val recBmpSnapshot: Bitmap?
+        synchronized(appearanceLock) {
+            currentSkin = skin
+            this.customIconBitmap = customIconBitmap
+            appearanceSynced = true
+            if (idleName != cachedIdleAvatarName) {
+                cachedIdleAvatarName = idleName
+                cachedIdleAvatarBmp = decodeRes(idleName)
+            }
+            if (recName != cachedRecAvatarName) {
+                cachedRecAvatarName = recName
+                cachedRecAvatarBmp = decodeRes(recName)
+            }
+            targetView = capsuleView
+            idleBmpSnapshot = cachedIdleAvatarBmp
+            recBmpSnapshot = cachedRecAvatarBmp
         }
-        capsuleView?.let { v ->
+        targetView?.let { v ->
             v.post {
                 v.applyAppearance(
-                    skin = currentSkin,
-                    customBmp = this.customIconBitmap,
-                    idleBmp = cachedIdleAvatarBmp,
-                    recBmp = cachedRecAvatarBmp,
+                    skin = skin,
+                    customBmp = customIconBitmap,
+                    idleBmp = idleBmpSnapshot,
+                    recBmp = recBmpSnapshot,
                 )
             }
         }
@@ -342,10 +373,21 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         view.postDelayed(delayed, 150L)
     }
 
-    private fun cancelPendingRetuck(view: View?) {
+    private fun cancelPendingRetuck(view: View? = null) {
         val r = pendingRetuckRunnable ?: return
         pendingRetuckRunnable = null
+        mainHandler.removeCallbacks(r)
         view?.removeCallbacks(r)
+    }
+
+    private fun cancelEdgeSnapAnimator() {
+        edgeSnapAnimator?.cancel()
+        edgeSnapAnimator = null
+    }
+
+    private fun recycleVelocityTracker() {
+        velocityTracker?.recycle()
+        velocityTracker = null
     }
 
     private fun scheduleAutoRetuck(view: FloatingIconView) {
@@ -353,11 +395,11 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         val r = Runnable {
             pendingRetuckRunnable = null
             if (capsuleView === view && !view.dragging) {
-                view.tucked = true
+                view.setTucked(true, animate = true)
             }
         }
         pendingRetuckRunnable = r
-        view.postDelayed(r, AUTO_RETUCK_DELAY_MS)
+        mainHandler.postDelayed(r, AUTO_RETUCK_DELAY_MS)
     }
 
     private fun reanchorToEdgeForCurrentScreen() {
@@ -367,7 +409,7 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         val wm = windowManager ?: return
         val (curW, curH) = resolveScreenBounds()
         val d = context.resources.displayMetrics.density
-        val sizePx = params.width.takeIf { it > 0 } ?: (36 * d).toInt()
+        val sizePx = params.width.takeIf { it > 0 } ?: (WINDOW_SIZE_DP * d).roundToInt()
         val (snapX, snapY) = computeEdgeDockedPosition(
             screenW = curW,
             screenH = curH,
@@ -376,6 +418,7 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             dockedRight = dockedRight,
             yFraction = dockedYFraction,
         )
+        cancelEdgeSnapAnimator()
         cancelPendingRetuck(view)
         view.dockedRight = dockedRight
         view.dragging = false
@@ -407,7 +450,8 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         }
         val d = context.resources.displayMetrics.density
         val (screenW, screenH) = resolveScreenBounds()
-        val sizePx = (36 * d).toInt()
+        val sizePx = (WINDOW_SIZE_DP * d).roundToInt()
+        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.coerceAtLeast((6f * d).roundToInt())
         if (!hasUserPositioned) {
             dockedRight = true
         }
@@ -420,6 +464,34 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             yFraction = dockedYFraction,
         )
 
+        // Synchronously resolve the active skin & avatar before Frame 1 so the floating capsule
+        // never flashes default CLOUD_MIST before the async appearance Flow emits.
+        val initSkinSnapshot: KeyboardSkinSpec
+        val initCustomBmpSnapshot: Bitmap?
+        val initIdleBmpSnapshot: Bitmap?
+        val initRecBmpSnapshot: Bitmap?
+        synchronized(appearanceLock) {
+            if (!appearanceSynced && initialSkinProvider != null) {
+                val resolvedSkin = initialSkinProvider.invoke()
+                currentSkin = resolvedSkin
+                val idleName = resolvedSkin.floatIcon.idleAvatarResName
+                if (idleName != cachedIdleAvatarName) {
+                    cachedIdleAvatarName = idleName
+                    cachedIdleAvatarBmp = decodeRes(idleName)
+                }
+                val recName = resolvedSkin.floatIcon.recordingAvatarResName
+                if (recName != cachedRecAvatarName) {
+                    cachedRecAvatarName = recName
+                    cachedRecAvatarBmp = decodeRes(recName)
+                }
+                appearanceSynced = true
+            }
+            initSkinSnapshot = currentSkin
+            initCustomBmpSnapshot = customIconBitmap
+            initIdleBmpSnapshot = cachedIdleAvatarBmp
+            initRecBmpSnapshot = cachedRecAvatarBmp
+        }
+
         val view = FloatingIconView(context).apply {
             recording = isRecording
             dragging = false
@@ -428,10 +500,10 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             elevation = 6f * d
             contentDescription = "TypeNeo 会议实录悬浮图标"
             applyAppearance(
-                skin = currentSkin,
-                customBmp = customIconBitmap,
-                idleBmp = cachedIdleAvatarBmp,
-                recBmp = cachedRecAvatarBmp,
+                skin = initSkinSnapshot,
+                customBmp = initCustomBmpSnapshot,
+                idleBmp = initIdleBmpSnapshot,
+                recBmp = initRecBmpSnapshot,
             )
         }
 
@@ -440,7 +512,8 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             sizePx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -457,10 +530,25 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         var startX = initX
         var startY = initY
         var moved = false
-        val snapToNearestEdge = {
+
+        fun addRawVelocitySample(ev: MotionEvent) {
+            val vt = velocityTracker ?: return
+            val screenEv = MotionEvent.obtain(ev)
+            screenEv.setLocation(ev.rawX, ev.rawY)
+            vt.addMovement(screenEv)
+            screenEv.recycle()
+        }
+
+        val snapToNearestEdge: (Float, Float) -> Unit = { velocityX, velocityY ->
+            cancelEdgeSnapAnimator()
             val (curW, curH) = resolveScreenBounds()
-            val curD = context.resources.displayMetrics.density
-            val snapRight = (params.x + sizePx / 2) >= (curW / 2)
+            val curD = context.resources.displayMetrics.density.coerceAtLeast(1f)
+            val snapRight = resolveFloatSnapRight(
+                centerX = params.x + sizePx * 0.5f,
+                screenW = curW,
+                velocityXPxPerSec = velocityX,
+                density = curD,
+            )
             val (_, curMinY) = computeEdgeDockedPosition(curW, curH, sizePx, curD, snapRight, 0f)
             val (_, curMaxY) = computeEdgeDockedPosition(curW, curH, sizePx, curD, snapRight, 1f)
             val snapX = if (snapRight) {
@@ -468,31 +556,100 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             } else {
                 0
             }
-            val snapY = params.y.coerceIn(curMinY, curMaxY)
+            val projectedY = params.y + (velocityY * 0.055f).roundToInt()
+            val snapY = projectedY.coerceIn(curMinY, curMaxY)
             hasUserPositioned = true
             dockedRight = snapRight
             dockedYFraction = (snapY.toFloat() / curH.coerceAtLeast(1)).coerceIn(0f, 1f)
             cancelPendingRetuck(view)
             view.dockedRight = snapRight
             view.dragging = false
-            view.tucked = true
-            onDragTo(snapX, snapY)
+
+            val fromX = params.x
+            val fromY = params.y
+            val dx = (snapX - fromX).toFloat()
+            val dy = (snapY - fromY).toFloat()
+            val distPx = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (distPx < 2f) {
+                view.setTucked(true, animate = true)
+                onDragTo(snapX, snapY)
+            } else {
+                val speed = abs(velocityX)
+                val durationMs = ((260f - (speed / (curD * 18f)).coerceIn(0f, 80f)) +
+                    (distPx / (curD * 22f)).coerceIn(0f, 50f))
+                    .roundToLong()
+                    .coerceIn(170L, 300L)
+                val velocityRatio = if (abs(dx) > 1f) {
+                    (velocityX / dx * (durationMs / 1000f)).coerceIn(-1.5f, 3.0f)
+                } else {
+                    0f
+                }
+                var wasCancelled = false
+                val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = durationMs
+                    interpolator = LinearInterpolator()
+                    val maxX = (curW - sizePx).coerceAtLeast(0)
+                    addUpdateListener { anim ->
+                        if (capsuleView !== view) {
+                            anim.cancel()
+                            return@addUpdateListener
+                        }
+                        val t = anim.animatedValue as Float
+                        val p = evalDampedSpringProgress(t, velocityRatio)
+                        val curX = (fromX + dx * p).roundToInt().coerceIn(0, maxX)
+                        val curY = (fromY + dy * p).roundToInt().coerceIn(curMinY, curMaxY)
+                        onDragTo(curX, curY)
+                    }
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationCancel(animation: Animator) {
+                            wasCancelled = true
+                        }
+
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (edgeSnapAnimator === animation) {
+                                edgeSnapAnimator = null
+                            }
+                            if (!wasCancelled && capsuleView === view && !view.dragging) {
+                                onDragTo(snapX, snapY)
+                                view.setTucked(true, animate = true)
+                            }
+                        }
+                    })
+                }
+                edgeSnapAnimator = animator
+                animator.start()
+            }
         }
         view.setOnTouchListener { _, event ->
             when (event.actionMasked) {
+                MotionEvent.ACTION_OUTSIDE -> {
+                    if (!view.dragging && !view.tucked) {
+                        cancelPendingRetuck(view)
+                        view.setTucked(true, animate = true)
+                    }
+                    false
+                }
+
                 MotionEvent.ACTION_DOWN -> {
+                    cancelEdgeSnapAnimator()
+                    cancelPendingRetuck(view)
+                    recycleVelocityTracker()
+                    velocityTracker = VelocityTracker.obtain()
+                    addRawVelocitySample(event)
                     downRawX = event.rawX
                     downRawY = event.rawY
                     startX = params.x
                     startY = params.y
                     moved = false
+                    view.setPressedVisual(true)
                     true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
+                    addRawVelocitySample(event)
                     val dx = (event.rawX - downRawX).toInt()
                     val dy = (event.rawY - downRawY).toInt()
-                    if (!moved && (kotlin.math.abs(dx) > 6 || kotlin.math.abs(dy) > 6)) {
+                    if (!moved && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         cancelPendingRetuck(view)
                         moved = true
                         view.dragging = true
@@ -504,18 +661,29 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
                 }
 
                 MotionEvent.ACTION_UP -> {
+                    view.setPressedVisual(false)
+                    addRawVelocitySample(event)
+                    var vx = 0f
+                    var vy = 0f
+                    velocityTracker?.let { vt ->
+                        vt.computeCurrentVelocity(1000)
+                        vx = vt.xVelocity
+                        vy = vt.yVelocity
+                    }
+                    recycleVelocityTracker()
                     if (moved) {
-                        snapToNearestEdge()
+                        snapToNearestEdge(vx, vy)
                     } else {
                         view.dragging = false
+                        onTapHaptic?.invoke()
                         when (resolveFloatIconTapAction(view.tucked)) {
                             FloatIconTapAction.EXPAND_FROM_EDGE -> {
-                                view.tucked = false
+                                view.setTucked(false, animate = true)
                                 scheduleAutoRetuck(view)
                             }
                             FloatIconTapAction.OPEN_PANEL -> {
                                 cancelPendingRetuck(view)
-                                view.tucked = true
+                                view.setTucked(true, animate = true)
                                 onClick()
                             }
                         }
@@ -524,10 +692,15 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
+                    view.setPressedVisual(false)
+                    recycleVelocityTracker()
                     if (moved) {
-                        snapToNearestEdge()
+                        snapToNearestEdge(0f, 0f)
                     } else {
                         view.dragging = false
+                        if (!view.tucked) {
+                            scheduleAutoRetuck(view)
+                        }
                     }
                     true
                 }
@@ -538,13 +711,31 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
 
         try {
             wm.addView(view, params)
-            capsuleView = view
-            layoutParams = params
+            val latestSkin: KeyboardSkinSpec
+            val latestCustom: Bitmap?
+            val latestIdle: Bitmap?
+            val latestRec: Bitmap?
+            synchronized(appearanceLock) {
+                capsuleView = view
+                layoutParams = params
+                latestSkin = currentSkin
+                latestCustom = customIconBitmap
+                latestIdle = cachedIdleAvatarBmp
+                latestRec = cachedRecAvatarBmp
+            }
+            view.applyAppearance(
+                skin = latestSkin,
+                customBmp = latestCustom,
+                idleBmp = latestIdle,
+                recBmp = latestRec,
+            )
             registerComponentCallbacks()
             onDragTo(initX, initY)
         } catch (_: Throwable) {
-            capsuleView = null
-            layoutParams = null
+            synchronized(appearanceLock) {
+                capsuleView = null
+                layoutParams = null
+            }
         }
     }
 
@@ -563,10 +754,18 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
     }
 
     override fun hide() {
+        cancelEdgeSnapAnimator()
+        recycleVelocityTracker()
         unregisterComponentCallbacks()
         val wm = windowManager
-        val view = capsuleView
+        val view: FloatingIconView?
+        synchronized(appearanceLock) {
+            view = capsuleView
+            capsuleView = null
+            layoutParams = null
+        }
         if (view != null) {
+            view.stopAllAnimators()
             pendingImmediateRunnable?.let { view.removeCallbacks(it) }
             pendingReanchorRunnable?.let { view.removeCallbacks(it) }
             cancelPendingRetuck(view)
@@ -576,17 +775,12 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         pendingRetuckRunnable = null
         lastOnDragTo = null
         if (wm == null || view == null) {
-            capsuleView = null
-            layoutParams = null
             return
         }
         try {
             wm.removeView(view)
         } catch (_: Throwable) {
             // Ignore if already removed.
-        } finally {
-            capsuleView = null
-            layoutParams = null
         }
     }
 
@@ -595,6 +789,7 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             set(value) {
                 if (field != value) {
                     field = value
+                    syncPulseAnimator()
                     invalidate()
                 }
             }
@@ -603,6 +798,12 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             set(value) {
                 if (field != value) {
                     field = value
+                    if (value) {
+                        tuckAnimator?.cancel()
+                        tuckAnimator = null
+                        tuckProgress = 0f
+                        tuckedBacking = false
+                    }
                     invalidate()
                 }
             }
@@ -615,15 +816,139 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
                 }
             }
 
-        var tucked: Boolean = true
+        private var tuckedBacking: Boolean = true
+
+        var tucked: Boolean
+            get() = tuckedBacking
             set(value) {
-                if (field != value) {
-                    field = value
+                setTucked(value, animate = true)
+            }
+
+        fun setTucked(value: Boolean, animate: Boolean = true) {
+            val target = if (value && !dragging) 1f else 0f
+            val changed = tuckedBacking != value
+            tuckedBacking = value
+            if (changed || abs(tuckProgress - target) > 0.001f) {
+                if (animate) {
+                    animateTuckTo(target)
+                } else {
+                    tuckAnimator?.cancel()
+                    tuckAnimator = null
+                    tuckProgress = target
                     invalidate()
                 }
             }
+        }
 
         var onConfigChangedCallback: (() -> Unit)? = null
+
+        private var tuckProgress: Float = 1f
+        private var pressScale: Float = 1f
+        private var pulsePhase: Float = 0f
+        private var tuckAnimator: ValueAnimator? = null
+        private var pressAnimator: ValueAnimator? = null
+        private var pulseAnimator: ValueAnimator? = null
+
+        fun setPressedVisual(pressed: Boolean) {
+            val target = if (pressed) 0.92f else 1.0f
+            pressAnimator?.cancel()
+            pressAnimator = ValueAnimator.ofFloat(pressScale, target).apply {
+                duration = 95L
+                interpolator = LinearInterpolator()
+                addUpdateListener { anim ->
+                    pressScale = anim.animatedValue as Float
+                    invalidate()
+                }
+            }.also { it.start() }
+        }
+
+        private fun animateTuckTo(target: Float) {
+            tuckAnimator?.cancel()
+            val animatorsEnabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ValueAnimator.areAnimatorsEnabled()
+            } else {
+                true
+            }
+            if (!isAttachedToWindow || !animatorsEnabled) {
+                tuckProgress = target
+                invalidate()
+                return
+            }
+            val start = tuckProgress
+            var cancelled = false
+            tuckAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 200L
+                interpolator = LinearInterpolator()
+                addUpdateListener { anim ->
+                    val t = anim.animatedValue as Float
+                    val p = evalDampedSpringProgress(t, 0f).coerceIn(0f, 1.04f)
+                    tuckProgress = (start + (target - start) * p).coerceIn(0f, 1f)
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: Animator) {
+                        cancelled = true
+                    }
+
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (tuckAnimator === animation) {
+                            tuckAnimator = null
+                        }
+                        if (!cancelled) {
+                            tuckProgress = target
+                            invalidate()
+                        }
+                    }
+                })
+            }.also { it.start() }
+        }
+
+        private fun syncPulseAnimator() {
+            val shouldRun = recording && isAttachedToWindow && windowVisibility == View.VISIBLE
+            if (shouldRun) {
+                if (pulseAnimator?.isRunning != true) {
+                    pulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                        duration = 1400L
+                        repeatCount = ValueAnimator.INFINITE
+                        interpolator = LinearInterpolator()
+                        addUpdateListener { anim ->
+                            pulsePhase = anim.animatedValue as Float
+                            invalidate()
+                        }
+                    }.also { it.start() }
+                }
+            } else {
+                pulseAnimator?.cancel()
+                pulseAnimator = null
+                pulsePhase = 0f
+            }
+        }
+
+        fun stopAllAnimators() {
+            tuckAnimator?.cancel()
+            tuckAnimator = null
+            pressAnimator?.cancel()
+            pressAnimator = null
+            pulseAnimator?.cancel()
+            pulseAnimator = null
+            pressScale = 1f
+            pulsePhase = 0f
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            syncPulseAnimator()
+        }
+
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            syncPulseAnimator()
+        }
+
+        override fun onDetachedFromWindow() {
+            stopAllAnimators()
+            super.onDetachedFromWindow()
+        }
 
         override fun onConfigurationChanged(newConfig: Configuration?) {
             super.onConfigurationChanged(newConfig)
@@ -642,6 +967,9 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
         }
+        private val pulsePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
         private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = 0xFF1B5FE6.toInt()
@@ -654,9 +982,21 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
         private val sparklePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val sparkleLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
         private val shaderMatrix = Matrix()
+        private val prismaticSweepMatrix = Matrix()
+        private val prismaticSweepShader = SweepGradient(
+            0f, 0f,
+            KeyboardSkinCatalog.PRISMATIC_SPECTRUM_CLOSED,
+            null,
+        )
+        private val prismaticRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            shader = prismaticSweepShader
+        }
         private var cachedShaderBmp: Bitmap? = null
         private var cachedShader: BitmapShader? = null
-        private var cachedGradKey: String? = null
+        private var cachedGradSkinId: String? = null
+        private var cachedGradActive: Boolean = false
+        private var cachedGradRadius: Float = -1f
         private var cachedGradShader: LinearGradient? = null
 
         fun applyAppearance(
@@ -669,7 +1009,7 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             this.customBitmap = customBmp
             this.idleAvatarBitmap = idleBmp
             this.recAvatarBitmap = recBmp
-            cachedGradKey = null
+            cachedGradSkinId = null
             invalidate()
         }
 
@@ -679,21 +1019,76 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
             val w = width.toFloat()
             val h = height.toFloat()
             val expanded = dragging || !tucked
-            val tuckX = computeFloatingIconTuckOffsetPx(width, dockedRight, dragging, tucked)
+            val maxTuckX = computeFloatingIconTuckOffsetPx(width, dockedRight, dragging = false, tucked = true)
+            val tuckX = if (dragging) 0f else maxTuckX * tuckProgress
             val cx = w * 0.5f + tuckX
             val cy = h * 0.5f
             val fp = skin.floatIcon
-            val strokeW = if (recording) 1.8f * d else 1.3f * d
-            val radius = (minOf(w, h) * 0.5f) - strokeW * 0.5f - 1f * d
+            val strokeW = if (recording) 1.8f * d else 1.2f * d
+            val visualDiameter = VISUAL_DIAMETER_DP * d
+            val radius = (minOf(w, h, visualDiameter) * 0.5f) - strokeW * 0.5f
 
-            // Circular fill (gradient for Aurora, solid for others)
+            canvas.save()
+            canvas.translate(cx, cy)
+            if (pressScale != 1f) {
+                canvas.scale(pressScale, pressScale)
+            }
+
+            val isObsidianPrismaticRec = recording && fp.style == FloatIconStyle.WAVE_DARK && customBitmap == null
+            if (isObsidianPrismaticRec) {
+                // Video Control 01: dual rotating concentric prismatic rings + crisp white core + dark stop glyph,
+                // strictly bounded within WINDOW_SIZE_DP (48dp -> half 24dp) so WindowManager never clips edges.
+                prismaticSweepMatrix.setRotate(pulsePhase * 360f, 0f, 0f)
+                prismaticSweepShader.setLocalMatrix(prismaticSweepMatrix)
+
+                fillPaint.shader = null
+                fillPaint.color = 0xF5090B10.toInt()
+                canvas.drawCircle(0f, 0f, radius, fillPaint)
+
+                // Outer breathing prismatic ring (max radius <= ~20.6dp < 24dp)
+                val outerR = radius * (1.00f + 0.13f * pulsePhase)
+                prismaticRingPaint.strokeWidth = 1.25f * d
+                prismaticRingPaint.alpha = (180 - (pulsePhase * 95f).roundToInt()).coerceIn(65, 190)
+                canvas.drawCircle(0f, 0f, outerR, prismaticRingPaint)
+
+                // Inner primary prismatic ring
+                val midR = radius * 0.84f
+                prismaticRingPaint.strokeWidth = 1.65f * d
+                prismaticRingPaint.alpha = 245
+                canvas.drawCircle(0f, 0f, midR, prismaticRingPaint)
+
+                // Crisp high-contrast white circular core + dark rounded-square stop glyph (17:1 contrast)
+                val coreR = radius * 0.62f
+                fillPaint.color = 0xFFF4F6FA.toInt()
+                canvas.drawCircle(0f, 0f, coreR, fillPaint)
+
+                val stopHalf = 4.6f * d
+                barPaint.color = 0xFF090B10.toInt()
+                canvas.drawRoundRect(-stopHalf, -stopHalf, stopHalf, stopHalf, 2.2f * d, 2.2f * d, barPaint)
+
+                canvas.restore()
+                return
+            }
+
+            // Subtle breathing halo when recording
+            if (recording && pulsePhase > 0f) {
+                val pulseR = radius + 4.5f * d * pulsePhase
+                val pulseAlpha = ((1f - pulsePhase) * 110f).roundToInt().coerceIn(0, 110)
+                pulsePaint.color = (fp.strokeRecordingColor and 0x00FFFFFF) or (pulseAlpha shl 24)
+                pulsePaint.strokeWidth = 1.6f * d
+                canvas.drawCircle(0f, 0f, pulseR, pulsePaint)
+            }
+
+            // Origin-centered circular fill (zero per-frame String or LinearGradient allocations)
             if (fp.style == FloatIconStyle.WAVE_AURORA && customBitmap == null) {
-                val gKey = "${skin.id}:${recording || expanded}:$cx:$cy:$radius"
-                if (gKey != cachedGradKey || cachedGradShader == null) {
-                    cachedGradKey = gKey
+                val activeFlag = expanded || recording
+                if (cachedGradSkinId != skin.id || cachedGradActive != activeFlag || abs(cachedGradRadius - radius) > 0.5f || cachedGradShader == null) {
+                    cachedGradSkinId = skin.id
+                    cachedGradActive = activeFlag
+                    cachedGradRadius = radius
                     cachedGradShader = LinearGradient(
-                        cx - radius, cy - radius, cx + radius, cy + radius,
-                        if (expanded || recording) fp.bgActiveColor else fp.bgColor,
+                        -radius, -radius, radius, radius,
+                        if (activeFlag) fp.bgActiveColor else fp.bgColor,
                         fp.bgGradientEnd,
                         Shader.TileMode.CLAMP,
                     )
@@ -703,7 +1098,7 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
                 fillPaint.shader = null
                 fillPaint.color = if (expanded || recording) fp.bgActiveColor else fp.bgColor
             }
-            canvas.drawCircle(cx, cy, radius, fillPaint)
+            canvas.drawCircle(0f, 0f, radius, fillPaint)
             fillPaint.shader = null
 
             val drawBmp: Bitmap? = when {
@@ -725,10 +1120,10 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
                 val scale = (innerR * 2f) / side
                 shaderMatrix.reset()
                 shaderMatrix.setScale(scale, scale)
-                shaderMatrix.postTranslate(cx - drawBmp.width * scale * 0.5f, cy - drawBmp.height * scale * 0.5f)
+                shaderMatrix.postTranslate(-drawBmp.width * scale * 0.5f, -drawBmp.height * scale * 0.5f)
                 cachedShader?.setLocalMatrix(shaderMatrix)
                 bitmapPaint.shader = cachedShader
-                canvas.drawCircle(cx, cy, innerR, bitmapPaint)
+                canvas.drawCircle(0f, 0f, innerR, bitmapPaint)
                 bitmapPaint.shader = null
             } else {
                 val barW = 2.4f * d
@@ -737,23 +1132,23 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
                 val hCenter = 13f * d
                 val r = barW * 0.5f
                 barPaint.color = fp.waveOrAccentColor
-                val lx = cx - gap - barW * 1.5f
-                canvas.drawRoundRect(lx, cy - hSide * 0.5f, lx + barW, cy + hSide * 0.5f, r, r, barPaint)
-                val mx = cx - barW * 0.5f
-                canvas.drawRoundRect(mx, cy - hCenter * 0.5f, mx + barW, cy + hCenter * 0.5f, r, r, barPaint)
-                val rx = cx + gap + barW * 0.5f
-                canvas.drawRoundRect(rx, cy - hSide * 0.5f, rx + barW, cy + hSide * 0.5f, r, r, barPaint)
+                val lx = -gap - barW * 1.5f
+                canvas.drawRoundRect(lx, -hSide * 0.5f, lx + barW, hSide * 0.5f, r, r, barPaint)
+                val mx = -barW * 0.5f
+                canvas.drawRoundRect(mx, -hCenter * 0.5f, mx + barW, hCenter * 0.5f, r, r, barPaint)
+                val rx = gap + barW * 0.5f
+                canvas.drawRoundRect(rx, -hSide * 0.5f, rx + barW, hSide * 0.5f, r, r, barPaint)
             }
 
             // Rim ring
             strokePaint.strokeWidth = strokeW
             strokePaint.color = if (recording) fp.strokeRecordingColor else fp.strokeColor
-            canvas.drawCircle(cx, cy, radius, strokePaint)
+            canvas.drawCircle(0f, 0f, radius, strokePaint)
 
             // Tiny skin sparkle when idle character avatar is visible
             if (!recording && customBitmap == null && fp.sparkleColor != 0 && fp.sparkleKind != 0) {
-                val spX = if (dockedRight && !expanded) cx - radius * 0.62f else cx + radius * 0.62f
-                val spY = cy - radius * 0.58f
+                val spX = if (dockedRight && !expanded) -radius * 0.62f else radius * 0.62f
+                val spY = -radius * 0.58f
                 if (fp.sparkleKind == 1) {
                     SkinSparkleDrawer.drawEightRayStarburst(
                         canvas, spX, spY, 3.0f * d, fp.sparkleColor, sparklePaint, sparkleLinePaint,
@@ -767,21 +1162,54 @@ class AndroidFloatOverlayHost(private val context: Context) : FloatOverlayHostPo
 
             if (recording) {
                 val dotX = if (expanded) {
-                    cx + radius * 0.68f
+                    radius * 0.68f
                 } else if (dockedRight) {
-                    cx - radius * 0.58f
+                    -radius * 0.58f
                 } else {
-                    cx + radius * 0.58f
+                    radius * 0.58f
                 }
-                val dotY = cy - radius * 0.55f
+                val dotY = -radius * 0.55f
                 fillPaint.color = 0xFFFFFFFF.toInt()
                 canvas.drawCircle(dotX, dotY, 4.4f * d, fillPaint)
                 canvas.drawCircle(dotX, dotY, 3.0f * d, dotPaint)
             }
+
+            canvas.restore()
         }
     }
 
     companion object {
-        internal const val AUTO_RETUCK_DELAY_MS = 4_000L
+        internal const val WINDOW_SIZE_DP = 48
+        internal const val VISUAL_DIAMETER_DP = 38f
+        internal const val AUTO_RETUCK_DELAY_MS = 2_500L
+        internal const val FLING_EDGE_THRESHOLD_DP_PER_SEC = 420f
+
+        internal fun resolveFloatSnapRight(
+            centerX: Float,
+            screenW: Int,
+            velocityXPxPerSec: Float,
+            density: Float,
+        ): Boolean {
+            val safeD = if (density.isFinite() && density > 0f) density else 1f
+            val threshold = FLING_EDGE_THRESHOLD_DP_PER_SEC * safeD
+            if (velocityXPxPerSec.isFinite() && abs(velocityXPxPerSec) >= threshold) {
+                return velocityXPxPerSec > 0f
+            }
+            return centerX >= screenW * 0.5f
+        }
+
+        internal fun evalDampedSpringProgress(
+            t: Float,
+            initialVelocityRatio: Float = 0f,
+        ): Float {
+            if (!t.isFinite() || t <= 0f) return 0f
+            if (t >= 1f) return 1f
+            val k = 6.5f
+            val v0 = if (initialVelocityRatio.isFinite()) initialVelocityRatio.coerceIn(-1.5f, 3.0f) else 0f
+            val raw = 1f - exp((-k * t).toDouble()).toFloat() * (1f + k * t - v0 * t)
+            val endVal = 1f - exp((-k).toDouble()).toFloat() * (1f + k - v0)
+            if (abs(endVal) < 1e-4f) return t
+            return (raw / endVal).coerceIn(-0.12f, 1.04f)
+        }
     }
 }

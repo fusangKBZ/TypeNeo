@@ -189,4 +189,48 @@ class RewriteStyleStoreTest {
         val systemMsg = payload.getJSONArray("messages").getJSONObject(0).getString("content")
         assertTrue("Expected custom instruction in system prompt: $systemMsg", systemMsg.contains("用三条编号短句总结核心要点"))
     }
+
+    @Test
+    fun supportsMoveByMoveToTopReorderAndPersistsOrderAcrossReload() {
+        val dir = Files.createTempDirectory("typeneo_style_order_test").toFile()
+        try {
+            val file = File(dir, "rewrite_styles.json")
+            val store = FileRewriteStyleStore(file)
+            val custom = store.addCustom("职场精炼", "用简洁干练的职场表达重写")!!
+
+            // Boundary checks
+            assertFalse(store.moveBy("polish", -1))
+            assertFalse(store.moveToTop("polish"))
+            assertFalse(store.moveBy(custom.id, +1))
+            assertFalse(store.moveBy(custom.id, 0))
+
+            // Move custom style to #1 (top)
+            assertTrue(store.moveToTop(custom.id))
+            assertEquals(custom.id, store.listAll().first().id)
+            assertEquals(custom.id, store.listEnabled().first().id)
+
+            // Move down by 1 -> index 1
+            assertTrue(store.moveBy(custom.id, +1))
+            assertEquals(listOf("polish", custom.id), store.listAll().take(2).map { it.id })
+
+            // Move back up by 1 -> index 0
+            assertTrue(store.moveBy(custom.id, -1))
+            assertEquals(custom.id, store.listAll().first().id)
+
+            // Reload from disk preserves exact order
+            val reloaded = FileRewriteStyleStore(file)
+            assertEquals(store.listAll().map { it.id }, reloaded.listAll().map { it.id })
+
+            // Explicit reorder places listed IDs first and preserves remaining relative order
+            assertTrue(reloaded.reorder(listOf("en", custom.id)))
+            assertEquals(
+                listOf("en", custom.id, "polish", "short", "formal", "eq", "cont"),
+                reloaded.listAll().map { it.id },
+            )
+            // Idempotent reorder returns false
+            assertFalse(reloaded.reorder(listOf("en", custom.id, "polish", "short", "formal", "eq", "cont")))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

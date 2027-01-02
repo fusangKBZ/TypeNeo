@@ -297,6 +297,7 @@ class ImePcmRecorder(
     private val skipStartupMs: Long = 0L,
     private val whisperModeProvider: () -> Boolean = { false },
     private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val onAudioLevel: ((Float) -> Unit)? = null,
 ) {
     private val active = AtomicBoolean(false)
     private val stopping = AtomicBoolean(false)
@@ -512,11 +513,20 @@ class ImePcmRecorder(
         try {
             source.startRecording()
             val captureStartMs = monotonicClockMs()
+            var lastLevelEmitMs = captureStartMs - LEVEL_METERING_INTERVAL_MS
             while (active.get() && !stopping.get() && !pipeBroken.get()) {
                 val read = source.read(temp, 0, temp.size)
                 if (read > 0) {
-                    if (skipStartupMs > 0L && (monotonicClockMs() - captureStartMs) < skipStartupMs) {
+                    val levelCallback = onAudioLevel
+                    val needsClock = skipStartupMs > 0L || levelCallback != null
+                    val nowMs = if (needsClock) monotonicClockMs() else 0L
+                    if (skipStartupMs > 0L && (nowMs - captureStartMs) < skipStartupMs) {
                         continue
+                    }
+                    if (levelCallback != null && (nowMs - lastLevelEmitMs) >= LEVEL_METERING_INTERVAL_MS) {
+                        lastLevelEmitMs = nowMs
+                        val rms = PcmAudioPreProcessor.computeNormalizedRms(temp, read)
+                        runCatching { levelCallback(rms) }
                     }
                     val droppedNow = if (whisperModeProvider()) {
                         val boosted = PcmAudioPreProcessor.boostLivePcm16Le(temp, 0, read)
@@ -609,5 +619,6 @@ class ImePcmRecorder(
         const val RING_BUFFER_CAPACITY_BYTES: Int = SAMPLE_RATE_HZ * BYTES_PER_FRAME * RING_BUFFER_SECONDS // 64,000 bytes
         const val DEFAULT_CHUNK_BYTES: Int = 1_280 // 40ms @ 16kHz 16-bit mono
         const val DEFAULT_JOIN_TIMEOUT_MS: Long = 500L
+        internal const val LEVEL_METERING_INTERVAL_MS: Long = 45L
     }
 }

@@ -4,11 +4,14 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -42,6 +45,9 @@ data class ZeroClipTheme(
     val mutedBg: Int,
     val bgColors: IntArray = intArrayOf(bg),
     val headerBg: Int = surface,
+    val primaryBtnBg: Int = accent,
+    val primaryBtnText: Int = Color.WHITE,
+    val useObsidianHairline: Boolean = false,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -62,7 +68,10 @@ data class ZeroClipTheme(
             dangerSoft == other.dangerSoft &&
             mutedBg == other.mutedBg &&
             bgColors.contentEquals(other.bgColors) &&
-            headerBg == other.headerBg
+            headerBg == other.headerBg &&
+            primaryBtnBg == other.primaryBtnBg &&
+            primaryBtnText == other.primaryBtnText &&
+            useObsidianHairline == other.useObsidianHairline
     }
 
     override fun hashCode(): Int {
@@ -83,6 +92,9 @@ data class ZeroClipTheme(
         result = 31 * result + mutedBg
         result = 31 * result + bgColors.contentHashCode()
         result = 31 * result + headerBg
+        result = 31 * result + primaryBtnBg
+        result = 31 * result + primaryBtnText
+        result = 31 * result + useObsidianHairline.hashCode()
         return result
     }
 
@@ -90,20 +102,24 @@ data class ZeroClipTheme(
         fun of(isDark: Boolean): ZeroClipTheme = if (isDark) {
             ZeroClipTheme(
                 isDark = true,
-                bg = 0xFF111317.toInt(),
-                surface = 0xFF1A1E25.toInt(),
-                border = 0xFF2A303B.toInt(),
-                text = 0xFFF1F5F9.toInt(),
-                subText = 0xFF9AA4B2.toInt(),
-                accent = 0xFF60A5FA.toInt(),
-                accentSoft = 0xFF1E2C42.toInt(),
+                bg = 0xFF07080C.toInt(),
+                headerBg = 0xFF0C0E14.toInt(),
+                surface = 0xFF11141C.toInt(),
+                border = 0xFF232838.toInt(),
+                text = 0xFFF4F6FA.toInt(),
+                subText = 0xFF8E98AB.toInt(),
+                accent = 0xFF8E9CFF.toInt(),
+                accentSoft = 0xFF1C2036.toInt(),
                 success = 0xFF34D399.toInt(),
-                successSoft = 0xFF132A23.toInt(),
+                successSoft = 0xFF102822.toInt(),
                 warning = 0xFFFBBF24.toInt(),
-                warningSoft = 0xFF332712.toInt(),
+                warningSoft = 0xFF2C2210.toInt(),
                 danger = 0xFFF87171.toInt(),
-                dangerSoft = 0xFF361B1D.toInt(),
-                mutedBg = 0xFF252B35.toInt(),
+                dangerSoft = 0xFF2E1419.toInt(),
+                mutedBg = 0xFF191E2A.toInt(),
+                primaryBtnBg = 0xFFF4F6FA.toInt(),
+                primaryBtnText = 0xFF090B10.toInt(),
+                useObsidianHairline = true,
             )
         } else {
             ZeroClipTheme(
@@ -153,22 +169,25 @@ data class ZeroClipTheme(
                 )
                 KeyboardSkinCatalog.ID_OBSIDIAN_NIGHT -> ZeroClipTheme(
                     isDark = true,
-                    bg = 0xFF11141A.toInt(),
-                    bgColors = intArrayOf(0xFF11141A.toInt()),
-                    headerBg = 0xFF181C24.toInt(),
-                    surface = 0xFF1B202A.toInt(),
-                    border = 0xFF2C3444.toInt(),
-                    text = 0xFFF1F5FA.toInt(),
-                    subText = 0xFF9AA4B2.toInt(),
-                    accent = 0xFF4C94FF.toInt(),
-                    accentSoft = 0xFF1E2C42.toInt(),
+                    bg = 0xFF07080C.toInt(),
+                    bgColors = intArrayOf(0xFF07080C.toInt()),
+                    headerBg = 0xFF0C0E14.toInt(),
+                    surface = 0xFF11141C.toInt(),
+                    border = 0xFF232838.toInt(),
+                    text = 0xFFF4F6FA.toInt(),
+                    subText = 0xFF8E98AB.toInt(),
+                    accent = 0xFF8E9CFF.toInt(),
+                    accentSoft = 0xFF1C2036.toInt(),
                     success = 0xFF34D399.toInt(),
-                    successSoft = 0xFF132A23.toInt(),
+                    successSoft = 0xFF102822.toInt(),
                     warning = 0xFFFBBF24.toInt(),
-                    warningSoft = 0xFF332712.toInt(),
+                    warningSoft = 0xFF2C2210.toInt(),
                     danger = 0xFFF87171.toInt(),
-                    dangerSoft = 0xFF361B1D.toInt(),
-                    mutedBg = 0xFF252B35.toInt(),
+                    dangerSoft = 0xFF2E1419.toInt(),
+                    mutedBg = 0xFF191E2A.toInt(),
+                    primaryBtnBg = 0xFFF4F6FA.toInt(),
+                    primaryBtnText = 0xFF090B10.toInt(),
+                    useObsidianHairline = true,
                 )
                 KeyboardSkinCatalog.ID_MIDNIGHT_AURORA -> ZeroClipTheme(
                     isDark = true,
@@ -272,15 +291,16 @@ object ZeroClipDefaults {
 
     const val DEFAULT_AUDIT_FONT_SCALE = 1.3f
 
-    const val PAGE_HORIZONTAL_PADDING_DP = 14
-    const val PAGE_TOP_PADDING_DP = 14
-    const val ROW_HORIZONTAL_PADDING_DP = 15
-    const val ROW_VERTICAL_PADDING_DP = 13
+    const val PAGE_HORIZONTAL_PADDING_DP = 16
+    const val PAGE_TOP_PADDING_DP = 12
+    const val ROW_HORIZONTAL_PADDING_DP = 16
+    const val ROW_VERTICAL_PADDING_DP = 14
     const val CARD_RADIUS_DP = 14
-    const val INPUT_RADIUS_DP = 10
-    const val BUTTON_RADIUS_DP = 11
+    const val MODERN_CARD_RADIUS_DP = 20
+    const val INPUT_RADIUS_DP = 12
+    const val BUTTON_RADIUS_DP = 14
 
-    const val HEADER_TITLE_SP = 16f
+    const val HEADER_TITLE_SP = 17.5f
     const val SECTION_TITLE_SP = 12.5f
     const val ROW_TITLE_SP = 14.5f
     const val ROW_SUB_SP = 12f
@@ -1002,6 +1022,61 @@ object ZeroClipComponents {
             }
         }
 
+    fun defaultRippleColor(theme: ZeroClipTheme, isPrimaryFilled: Boolean = false): Int = when {
+        isPrimaryFilled -> {
+            val r = (theme.primaryBtnBg ushr 16) and 0xFF
+            val g = (theme.primaryBtnBg ushr 8) and 0xFF
+            val b = theme.primaryBtnBg and 0xFF
+            val luma = (299 * r + 587 * g + 114 * b) / 1000
+            if (luma >= 180) 0x22000000 else 0x38FFFFFF
+        }
+        theme.isDark -> 0x29FFFFFF
+        else -> 0x1F000000
+    }
+
+    fun pressableRoundedBg(
+        fillColor: Int,
+        radiusPx: Float,
+        strokeColor: Int? = null,
+        strokeWidthPx: Int = 0,
+        rippleColor: Int = 0x24000000,
+    ): Drawable {
+        val base = roundedBg(fillColor, radiusPx, strokeColor, strokeWidthPx)
+        val mask = roundedBg(Color.WHITE, radiusPx)
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), base, mask)
+    }
+
+    fun attachPressScale(
+        view: View,
+        pressedScale: Float = 0.98f,
+        durationMs: Long = 60L,
+    ) {
+        view.setOnTouchListener { v, event ->
+            if (!v.isEnabled) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().cancel()
+                    v.animate()
+                        .scaleX(pressedScale)
+                        .scaleY(pressedScale)
+                        .setDuration(durationMs)
+                        .start()
+                }
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_CANCEL,
+                -> {
+                    v.animate().cancel()
+                    v.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(durationMs)
+                        .start()
+                }
+            }
+            false
+        }
+    }
+
     fun applyMultiLineStyle(
         textView: TextView,
         fontSizeSp: Float,
@@ -1023,17 +1098,44 @@ object ZeroClipComponents {
         textView.setLineSpacing(0f, clampedMult)
     }
 
+    private const val ROW_SUBTITLE_TAG = "typeneo_row_subtitle"
+
+    fun softHairlineColor(theme: ZeroClipTheme): Int {
+        if (theme.useObsidianHairline) return 0x22FFFFFF
+        val alpha = if (theme.isDark) 0x24 else 0x18
+        return (theme.border and 0x00FFFFFF) or (alpha shl 24)
+    }
+
+    fun softDividerColor(theme: ZeroClipTheme): Int {
+        if (theme.useObsidianHairline) return 0x16FFFFFF
+        val alpha = if (theme.isDark) 0x1E else 0x14
+        return (theme.border and 0x00FFFFFF) or (alpha shl 24)
+    }
+
+    fun hairlineStrokePx(context: Context): Int =
+        dpF(context, 0.5f).toInt().coerceAtLeast(1)
+
+    fun updateRowSubtitle(row: View, newSubtitle: String): Boolean {
+        val tv = row.findViewWithTag<TextView>(ROW_SUBTITLE_TAG) ?: return false
+        tv.text = newSubtitle
+        return true
+    }
+
+    fun applyPageRootBackground(root: View, theme: ZeroClipTheme) {
+        if (theme.bgColors.size >= 2) {
+            root.background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                theme.bgColors.copyOf(),
+            )
+        } else {
+            root.setBackgroundColor(theme.bg)
+        }
+    }
+
     fun createPageRoot(context: Context, theme: ZeroClipTheme): LinearLayout =
         LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            if (theme.bgColors.size >= 2) {
-                background = GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    theme.bgColors.copyOf(),
-                )
-            } else {
-                setBackgroundColor(theme.bg)
-            }
+            applyPageRootBackground(this, theme)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1044,9 +1146,10 @@ object ZeroClipComponents {
 
     data class HeaderViews(
         val container: LinearLayout,
-        val backButton: Button,
+        val backButton: View,
         val titleView: TextView,
         val rightView: TextView,
+        val backIconDrawable: SettingsIconDrawable,
     )
 
     fun createHeader(
@@ -1061,40 +1164,46 @@ object ZeroClipComponents {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(theme.headerBg)
-            elevation = dp(context, 2).toFloat()
+            elevation = 0f
             minimumHeight = dp(context, ZeroClipDefaults.MIN_HEADER_HEIGHT_DP)
-            setPadding(dp(context, 12), dp(context, 10), dp(context, 14), dp(context, 10))
+            setPadding(dp(context, 8), dp(context, 8), dp(context, 16), dp(context, 8))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
 
-        val backBtn = Button(context).apply {
-            stateListAnimator = null
-            elevation = 0f
-            text = "←"
-            gravity = Gravity.CENTER
-            isAllCaps = false
-            includeFontPadding = false
-            minWidth = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
-            minHeight = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
+        val d = context.resources.displayMetrics.density
+        val backDrawable = SettingsIconDrawable(SettingsIconKind.CHEVRON_LEFT, theme.text, d, strokeWidthDp = 2.1f)
+        val backBtn = android.widget.FrameLayout(context).apply {
             minimumWidth = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
             minimumHeight = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
-            setPadding(0, 0, 0, 0)
-            background = roundedBg(
-                fillColor = theme.mutedBg,
-                radiusPx = dpF(context, 10f),
-                strokeColor = theme.border,
-                strokeWidthPx = dp(context, 1).coerceAtLeast(1),
+            isClickable = true
+            isFocusable = true
+            contentDescription = "返回"
+            background = pressableRoundedBg(
+                fillColor = Color.TRANSPARENT,
+                radiusPx = dpF(context, 999f),
+                rippleColor = defaultRippleColor(theme),
             )
-            applyMultiLineStyle(this, ZeroClipDefaults.HEADER_TITLE_SP, ZeroClipDefaults.TITLE_LINE_HEIGHT_MULT, theme.text, bold = true)
+            addView(
+                android.widget.ImageView(context).apply {
+                    setImageDrawable(backDrawable)
+                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                    layoutParams = android.widget.FrameLayout.LayoutParams(
+                        dp(context, 22),
+                        dp(context, 22),
+                        Gravity.CENTER,
+                    )
+                },
+            )
             visibility = if (showBack) View.VISIBLE else View.GONE
+            attachPressScale(this, pressedScale = 0.92f)
             setOnClickListener { onBack() }
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { rightMargin = dp(context, 10) }
+                dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP),
+                dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP),
+            ).apply { rightMargin = dp(context, 6) }
         }
 
         val titleView = TextView(context).apply {
@@ -1108,6 +1217,7 @@ object ZeroClipComponents {
         val rightView = TextView(context).apply {
             text = rightText
             gravity = Gravity.END
+            fontFeatureSettings = "tnum"
             applyMultiLineStyle(this, ZeroClipDefaults.ROW_SUB_SP, ZeroClipDefaults.TITLE_LINE_HEIGHT_MULT, theme.subText, bold = false)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1118,14 +1228,14 @@ object ZeroClipComponents {
         container.addView(backBtn)
         container.addView(titleView)
         container.addView(rightView)
-        return HeaderViews(container, backBtn, titleView, rightView)
+        return HeaderViews(container, backBtn, titleView, rightView, backDrawable)
     }
 
     fun createScrollBody(context: Context, theme: ZeroClipTheme): Pair<ScrollView, LinearLayout> {
         val scroll = ScrollView(context).apply {
             setBackgroundColor(Color.TRANSPARENT)
             isFillViewport = false
-            clipToPadding = true
+            clipToPadding = false
             clipChildren = true
             isVerticalScrollBarEnabled = true
             layoutParams = LinearLayout.LayoutParams(
@@ -1136,8 +1246,8 @@ object ZeroClipComponents {
         }
         val content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            clipToPadding = true
-            clipChildren = true
+            clipToPadding = false
+            clipChildren = false
             setPadding(
                 dp(context, ZeroClipDefaults.PAGE_HORIZONTAL_PADDING_DP),
                 dp(context, ZeroClipDefaults.PAGE_TOP_PADDING_DP),
@@ -1163,7 +1273,7 @@ object ZeroClipComponents {
                 theme.subText,
                 bold = true,
             )
-            setPadding(dp(context, 4), dp(context, 16), dp(context, 4), dp(context, 8))
+            setPadding(dp(context, 6), dp(context, 16), dp(context, 6), dp(context, 8))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1175,11 +1285,12 @@ object ZeroClipComponents {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
+            elevation = dpF(context, if (theme.isDark) 1.0f else 1.5f)
             background = roundedBg(
                 fillColor = theme.surface,
-                radiusPx = dpF(context, ZeroClipDefaults.CARD_RADIUS_DP.toFloat()),
-                strokeColor = theme.border,
-                strokeWidthPx = dp(context, 1).coerceAtLeast(1),
+                radiusPx = dpF(context, ZeroClipDefaults.MODERN_CARD_RADIUS_DP.toFloat()),
+                strokeColor = softHairlineColor(theme),
+                strokeWidthPx = hairlineStrokePx(context),
             )
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1189,14 +1300,33 @@ object ZeroClipComponents {
             }
         }
 
-    fun createDivider(context: Context, theme: ZeroClipTheme): View =
+    fun createFullDivider(context: Context, theme: ZeroClipTheme): View =
         View(context).apply {
-            setBackgroundColor(theme.border)
+            setBackgroundColor(softDividerColor(theme))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(context, 1).coerceAtLeast(1),
+                hairlineStrokePx(context),
             )
         }
+
+    fun createInsetDivider(
+        context: Context,
+        theme: ZeroClipTheme,
+        startInsetDp: Int = 16,
+        endInsetDp: Int = 16,
+    ): View = View(context).apply {
+        setBackgroundColor(softDividerColor(theme))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            hairlineStrokePx(context),
+        ).apply {
+            marginStart = dp(context, startInsetDp)
+            marginEnd = dp(context, endInsetDp)
+        }
+    }
+
+    fun createDivider(context: Context, theme: ZeroClipTheme): View =
+        createInsetDivider(context, theme, startInsetDp = 16, endInsetDp = 16)
 
     fun createRow(
         context: Context,
@@ -1205,6 +1335,11 @@ object ZeroClipComponents {
         subtitle: String? = null,
         trailing: View? = null,
         onClick: (() -> Unit)? = null,
+        leadingIcon: SettingsIconKind? = null,
+        leadingTint: Int? = null,
+        leadingBg: Int? = null,
+        trailingText: String? = null,
+        showChevron: Boolean = false,
     ): LinearLayout {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1225,10 +1360,31 @@ object ZeroClipComponents {
             if (onClick != null) {
                 isClickable = true
                 isFocusable = true
+                background = pressableRoundedBg(
+                    fillColor = Color.TRANSPARENT,
+                    radiusPx = dpF(context, ZeroClipDefaults.MODERN_CARD_RADIUS_DP.toFloat()),
+                    rippleColor = defaultRippleColor(theme),
+                )
+                attachPressScale(this, pressedScale = 0.99f)
                 setOnClickListener { onClick() }
             }
         }
 
+        if (leadingIcon != null) {
+            val badge = SettingsIconDrawable.createBadge(
+                context = context,
+                kind = leadingIcon,
+                iconColor = leadingTint ?: theme.accent,
+                bgColor = leadingBg ?: theme.accentSoft,
+            ).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(context, 34), dp(context, 34)).apply {
+                    marginEnd = dp(context, 12)
+                }
+            }
+            row.addView(badge)
+        }
+
+        val hasRightSlot = trailing != null || !trailingText.isNullOrBlank() || showChevron
         val textCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -1236,7 +1392,7 @@ object ZeroClipComponents {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 1f,
             ).apply {
-                if (trailing != null) rightMargin = dp(context, 12)
+                if (hasRightSlot) rightMargin = dp(context, 10)
             }
         }
 
@@ -1258,6 +1414,7 @@ object ZeroClipComponents {
 
         if (!subtitle.isNullOrEmpty()) {
             val subView = TextView(context).apply {
+                tag = ROW_SUBTITLE_TAG
                 text = subtitle
                 applyMultiLineStyle(
                     this,
@@ -1269,7 +1426,7 @@ object ZeroClipComponents {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(context, 3) }
+                ).apply { topMargin = dp(context, 2) }
             }
             textCol.addView(subView)
         }
@@ -1277,9 +1434,175 @@ object ZeroClipComponents {
         row.addView(textCol)
         if (trailing != null) {
             row.addView(trailing)
+        } else if (!trailingText.isNullOrBlank() || showChevron) {
+            val rightBox = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
+            }
+            if (!trailingText.isNullOrBlank()) {
+                rightBox.addView(
+                    TextView(context).apply {
+                        text = trailingText
+                        fontFeatureSettings = "tnum"
+                        gravity = Gravity.END
+                        applyMultiLineStyle(
+                            this,
+                            ZeroClipDefaults.ROW_SUB_SP,
+                            ZeroClipDefaults.TITLE_LINE_HEIGHT_MULT,
+                            theme.subText,
+                            bold = false,
+                        )
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply {
+                            if (showChevron) marginEnd = dp(context, 4)
+                        }
+                    },
+                )
+            }
+            if (showChevron) {
+                val d = context.resources.displayMetrics.density
+                rightBox.addView(
+                    android.widget.ImageView(context).apply {
+                        setImageDrawable(
+                            SettingsIconDrawable(
+                                SettingsIconKind.CHEVRON_RIGHT,
+                                (theme.subText and 0x00FFFFFF) or (0xA8 shl 24),
+                                d,
+                                strokeWidthDp = 2.0f,
+                            ),
+                        )
+                        scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                        layoutParams = LinearLayout.LayoutParams(dp(context, 15), dp(context, 15))
+                    },
+                )
+            }
+            row.addView(rightBox)
         }
         return row
     }
+
+    fun createBentoCard(
+        context: Context,
+        theme: ZeroClipTheme,
+        icon: SettingsIconKind,
+        iconColor: Int,
+        iconBg: Int,
+        title: String,
+        subtitle: String,
+        badgeText: String? = null,
+        badgeTone: BadgeTone = BadgeTone.BLUE,
+        onClick: (() -> Unit)? = null,
+    ): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        clipChildren = false
+        clipToPadding = false
+        minimumHeight = dp(context, ZeroClipDefaults.MIN_ROW_HEIGHT_DP)
+        setPadding(dp(context, 14), dp(context, 14), dp(context, 14), dp(context, 14))
+        elevation = dpF(context, if (theme.isDark) 1.0f else 1.5f)
+        background = if (onClick != null) {
+            pressableRoundedBg(
+                fillColor = theme.surface,
+                radiusPx = dpF(context, ZeroClipDefaults.MODERN_CARD_RADIUS_DP.toFloat()),
+                strokeColor = softHairlineColor(theme),
+                strokeWidthPx = hairlineStrokePx(context),
+                rippleColor = defaultRippleColor(theme),
+            )
+        } else {
+            roundedBg(
+                fillColor = theme.surface,
+                radiusPx = dpF(context, ZeroClipDefaults.MODERN_CARD_RADIUS_DP.toFloat()),
+                strokeColor = softHairlineColor(theme),
+                strokeWidthPx = hairlineStrokePx(context),
+            )
+        }
+        if (onClick != null) {
+            isClickable = true
+            isFocusable = true
+            attachPressScale(this, pressedScale = 0.98f)
+            setOnClickListener { onClick() }
+        }
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        topRow.addView(
+            SettingsIconDrawable.createBadge(context, icon, iconColor, iconBg).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(context, 34), dp(context, 34))
+            },
+        )
+        topRow.addView(
+            View(context).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            },
+        )
+        if (!badgeText.isNullOrBlank()) {
+            topRow.addView(createBadge(context, theme, badgeText, badgeTone))
+        }
+        addView(topRow)
+
+        addView(
+            TextView(context).apply {
+                text = title
+                fontFeatureSettings = "tnum"
+                applyMultiLineStyle(
+                    this,
+                    15.5f,
+                    ZeroClipDefaults.TITLE_LINE_HEIGHT_MULT,
+                    theme.text,
+                    bold = true,
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(context, 12) }
+            },
+        )
+        addView(
+            TextView(context).apply {
+                text = subtitle
+                applyMultiLineStyle(
+                    this,
+                    11.5f,
+                    ZeroClipDefaults.BODY_LINE_HEIGHT_MULT,
+                    theme.subText,
+                    bold = false,
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(context, 2) }
+            },
+        )
+    }
+
+    fun createBentoRow(context: Context, left: LinearLayout, right: LinearLayout): LinearLayout =
+        LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(context, 12) }
+            left.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                marginEnd = dp(context, 6)
+            }
+            right.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                marginStart = dp(context, 6)
+            }
+            addView(left)
+            addView(right)
+        }
 
     fun createVerticalBlock(context: Context): LinearLayout =
         LinearLayout(context).apply {
@@ -1329,6 +1652,7 @@ object ZeroClipComponents {
             val valueView = TextView(context).apply {
                 text = item.value
                 gravity = Gravity.CENTER
+                fontFeatureSettings = "tnum"
                 applyMultiLineStyle(
                     this,
                     ZeroClipDefaults.STAT_VALUE_SP,
@@ -1401,33 +1725,24 @@ object ZeroClipComponents {
         enabled: Boolean = true,
         theme: ZeroClipTheme? = null,
         onChanged: (Boolean) -> Unit,
-    ): SwitchCompat = SwitchCompat(context).apply {
-        val checkedAccent = theme?.accent ?: Color.parseColor("#2B7BF4")
-        val checkedTrack = Color.argb(
-            0x78,
-            Color.red(checkedAccent),
-            Color.green(checkedAccent),
-            Color.blue(checkedAccent),
-        )
-        val uncheckedThumb = if (theme?.isDark == true) Color.parseColor("#CBD5E1") else Color.parseColor("#FFFFFF")
-        val uncheckedTrack = if (theme?.isDark == true) Color.parseColor("#3B4252") else Color.parseColor("#C5CBD4")
-        val states = arrayOf(
-            intArrayOf(android.R.attr.state_checked),
-            intArrayOf(-android.R.attr.state_checked),
-        )
-        thumbTintList = ColorStateList(states, intArrayOf(checkedAccent, uncheckedThumb))
-        trackTintList = ColorStateList(states, intArrayOf(checkedTrack, uncheckedTrack))
-        isChecked = checked
-        isEnabled = enabled
-        minimumHeight = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
-        minimumWidth = dp(context, 48)
-        setOnCheckedChangeListener { _, isChecked ->
-            onChanged(isChecked)
+    ): JellySwitchView {
+        val activeColor = theme?.accent ?: Color.parseColor("#2B7BF4")
+        val inactiveColor = theme?.mutedBg ?: if (theme?.isDark == true) Color.parseColor("#303846") else Color.parseColor("#D8DEE8")
+        return JellySwitchView(
+            context = context,
+            initialChecked = checked,
+            activeColor = activeColor,
+            inactiveColor = inactiveColor,
+            thumbColor = Color.WHITE,
+            compact = false,
+            onCheckedChanged = onChanged,
+        ).apply {
+            isEnabled = enabled
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
         }
-        layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        )
     }
 
     fun createButton(
@@ -1439,8 +1754,8 @@ object ZeroClipComponents {
         onClick: () -> Unit,
     ): Button {
         val (bg, fg, stroke) = when (style) {
-            ButtonStyle.PRIMARY -> Triple(theme.accent, Color.WHITE, theme.accent)
-            ButtonStyle.SECONDARY -> Triple(theme.surface, theme.text, theme.border)
+            ButtonStyle.PRIMARY -> Triple(theme.primaryBtnBg, theme.primaryBtnText, theme.primaryBtnBg)
+            ButtonStyle.SECONDARY -> Triple(theme.surface, theme.text, if (theme.useObsidianHairline) 0x2AFFFFFF else theme.border)
             ButtonStyle.DANGER -> Triple(theme.dangerSoft, theme.danger, theme.danger)
         }
         return Button(context).apply {
@@ -1452,11 +1767,12 @@ object ZeroClipComponents {
             alpha = if (enabled) 1f else 0.55f
             minimumHeight = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
             setPadding(dp(context, 14), dp(context, 10), dp(context, 14), dp(context, 10))
-            background = roundedBg(
+            background = pressableRoundedBg(
                 fillColor = bg,
                 radiusPx = dpF(context, ZeroClipDefaults.BUTTON_RADIUS_DP.toFloat()),
                 strokeColor = stroke,
                 strokeWidthPx = dp(context, 1).coerceAtLeast(1),
+                rippleColor = defaultRippleColor(theme, isPrimaryFilled = style == ButtonStyle.PRIMARY),
             )
             applyMultiLineStyle(
                 this,
@@ -1466,6 +1782,7 @@ object ZeroClipComponents {
                 bold = true,
             )
             gravity = Gravity.CENTER
+            attachPressScale(this)
             setOnClickListener { onClick() }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1510,9 +1827,17 @@ object ZeroClipComponents {
         background = roundedBg(
             fillColor = theme.bg,
             radiusPx = dpF(context, ZeroClipDefaults.INPUT_RADIUS_DP.toFloat()),
-            strokeColor = theme.border,
+            strokeColor = softHairlineColor(theme),
             strokeWidthPx = dp(context, 1).coerceAtLeast(1),
         )
+        setOnFocusChangeListener { v, hasFocus ->
+            v.background = roundedBg(
+                fillColor = theme.bg,
+                radiusPx = dpF(context, ZeroClipDefaults.INPUT_RADIUS_DP.toFloat()),
+                strokeColor = if (hasFocus) theme.accent else softHairlineColor(theme),
+                strokeWidthPx = dp(context, if (hasFocus) 2 else 1).coerceAtLeast(1),
+            )
+        }
         applyMultiLineStyle(
             this,
             ZeroClipDefaults.INPUT_SP,
@@ -1555,11 +1880,12 @@ object ZeroClipComponents {
         gravity = Gravity.CENTER
         minimumHeight = dp(context, ZeroClipDefaults.MIN_CHIP_HEIGHT_DP)
         setPadding(dp(context, 11), dp(context, 6), dp(context, 11), dp(context, 6))
-        background = roundedBg(
+        background = pressableRoundedBg(
             fillColor = if (active) theme.accentSoft else theme.bg,
             radiusPx = dpF(context, 999f),
             strokeColor = if (active) theme.accent else theme.border,
             strokeWidthPx = dp(context, 1).coerceAtLeast(1),
+            rippleColor = defaultRippleColor(theme),
         )
         applyMultiLineStyle(
             this,
@@ -1570,6 +1896,7 @@ object ZeroClipComponents {
         )
         isClickable = true
         isFocusable = true
+        attachPressScale(this)
         setOnClickListener { onClick() }
         layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1583,16 +1910,33 @@ object ZeroClipComponents {
         options: List<Pair<String, String>>,
         selectedKey: String,
         onSelect: (String) -> Unit,
-    ): WrapChipGroup {
-        val group = createChipGroup(context)
-        options.forEach { (key, label) ->
-            group.addView(
-                createChip(context, theme, label, active = key == selectedKey) {
-                    onSelect(key)
-                },
+    ): SpringSegmentedControl {
+        val thumbBg = if (theme.isDark) {
+            Color.rgb(
+                (Color.red(theme.surface) + 22).coerceAtMost(255),
+                (Color.green(theme.surface) + 24).coerceAtMost(255),
+                (Color.blue(theme.surface) + 32).coerceAtMost(255),
             )
+        } else {
+            theme.surface
         }
-        return group
+        return SpringSegmentedControl(
+            context = context,
+            options = options,
+            initialSelectedKey = selectedKey,
+            trackBgColor = theme.mutedBg,
+            thumbBgColor = thumbBg,
+            activeTextColor = theme.text,
+            inactiveTextColor = theme.subText,
+            thumbStrokeColor = softHairlineColor(theme),
+            compact = false,
+            onSelected = onSelect,
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(context, 8) }
+        }
     }
 
     fun createBadge(context: Context, theme: ZeroClipTheme, text: String, tone: BadgeTone): TextView {
@@ -1770,6 +2114,8 @@ object ZeroClipComponents {
         minValue: Int = 0,
         maxValue: Int = 100,
         valueFormatter: (Int) -> String = { if (it == 0) "关闭" else "${it}%" },
+        subtitle: String? = null,
+        defaultValue: Int? = null,
     ): LinearLayout {
         val safeMax = maxValue.coerceAtLeast(minValue + 1)
         val clampedInitial = initialPercent.coerceIn(minValue, safeMax)
@@ -1794,7 +2140,7 @@ object ZeroClipComponents {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(context, 6) }
+            ).apply { bottomMargin = dp(context, if (subtitle.isNullOrBlank()) 4 else 2) }
         }
 
         val titleView = TextView(context).apply {
@@ -1814,6 +2160,7 @@ object ZeroClipComponents {
         val percentView = TextView(context).apply {
             text = valueFormatter(clampedInitial)
             gravity = Gravity.END
+            fontFeatureSettings = "tnum"
             applyMultiLineStyle(
                 this,
                 ZeroClipDefaults.ROW_TITLE_SP,
@@ -1831,40 +2178,49 @@ object ZeroClipComponents {
         headerRow.addView(percentView)
         container.addView(headerRow)
 
-        val accentTint = ColorStateList.valueOf(theme.accent)
-        val trackTint = ColorStateList.valueOf(theme.border)
-        val seekBar = SeekBar(context).apply {
-            max = safeMax - minValue
-            progress = clampedInitial - minValue
-            progressTintList = accentTint
-            thumbTintList = accentTint
-            progressBackgroundTintList = trackTint
-            minimumHeight = dp(context, ZeroClipDefaults.MIN_CONTROL_HEIGHT_DP)
-            setPadding(dp(context, 8), 0, dp(context, 8), 0)
+        if (!subtitle.isNullOrBlank()) {
+            val subView = TextView(context).apply {
+                text = subtitle
+                applyMultiLineStyle(
+                    this,
+                    ZeroClipDefaults.ROW_SUB_SP,
+                    ZeroClipDefaults.BODY_LINE_HEIGHT_MULT,
+                    theme.subText,
+                    bold = false,
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(context, 4) }
+            }
+            container.addView(subView)
+        }
+
+        val slider = CapsuleSliderView(
+            context = context,
+            minValue = minValue,
+            maxValue = safeMax,
+            initialValue = clampedInitial,
+            activeColor = theme.accent,
+            trackColor = theme.mutedBg,
+            thumbDotColor = Color.WHITE,
+            defaultValue = defaultValue,
+            compact = false,
+            onValueChanged = { value ->
+                percentView.text = valueFormatter(value)
+                onProgressChanged(value)
+            },
+            onStopTracking = { value ->
+                percentView.text = valueFormatter(value)
+                onStopTracking(value)
+            },
+        ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
-            setOnSeekBarChangeListener(
-                object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                        val value = (minValue + progress).coerceIn(minValue, safeMax)
-                        percentView.text = valueFormatter(value)
-                        if (fromUser) {
-                            onProgressChanged(value)
-                        }
-                    }
-
-                    override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-
-                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                        val value = (minValue + (seekBar?.progress ?: 0)).coerceIn(minValue, safeMax)
-                        onStopTracking(value)
-                    }
-                },
-            )
         }
-        container.addView(seekBar)
+        container.addView(slider)
         return container
     }
 

@@ -4,14 +4,24 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
+import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.GridLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -33,6 +43,9 @@ import com.typeneo.contracts.WriteResult
 import com.typeneo.settings.KeyboardSkinCatalog
 import com.typeneo.settings.KeyboardSkinSpec
 import com.typeneo.settings.PanelSkinPalette
+import com.typeneo.settings.SpringSegmentedControl
+import com.typeneo.settings.TactileSpring
+import kotlin.math.abs
 
 /**
  * Abstraction over Android's system clipboard so panel controllers remain 100% JVM unit-testable.
@@ -172,6 +185,18 @@ class SymbolsPanelController(
         }
     }
 
+    fun activeCategoryIndex(): Int = categoryNames().indexOf(activeCategory).coerceAtLeast(0)
+
+    fun stepCategory(delta: Int): String? {
+        if (delta == 0) return null
+        val names = categoryNames()
+        val nextIdx = activeCategoryIndex() + delta
+        if (nextIdx !in names.indices) return null
+        val target = names[nextIdx]
+        activeCategory = target
+        return target
+    }
+
     fun toggleContinuousLock(): Boolean {
         continuousLock = !continuousLock
         return continuousLock
@@ -257,16 +282,25 @@ class EmojiPanelController(
     val originatingTarget: InputTarget,
     private val dispatcher: InputActionDispatcher,
     private val subPanelHost: SubPanelHost,
+    private val recentEmojiStore: com.typeneo.settings.RecentSymbolStore = com.typeneo.settings.RecentSymbolStore(
+        maxCount = MAX_RECENT_COUNT,
+        prefKey = com.typeneo.settings.RecentSymbolStore.KEY_RECENT_EMOJIS,
+    ),
 ) {
     var activeCategory: String = CATEGORIES.keys.first()
         private set
 
-    private val recentItems: MutableList<String> = DEFAULT_RECENT.toMutableList()
-
     fun categoryNames(): List<String> = CATEGORIES.keys.toList()
 
-    fun itemsInActiveCategory(): List<String> =
-        if (activeCategory == "最近") recentItems.toList() else CATEGORIES[activeCategory].orEmpty()
+    fun itemsInActiveCategory(): List<String> {
+        if (activeCategory != "最近") return CATEGORIES[activeCategory].orEmpty()
+        val persisted = recentEmojiStore.orderedSymbols()
+        if (persisted.isEmpty()) return DEFAULT_RECENT
+        val merged = LinkedHashSet<String>(MAX_RECENT_COUNT)
+        persisted.forEach { if (merged.size < MAX_RECENT_COUNT) merged.add(it) }
+        DEFAULT_RECENT.forEach { if (merged.size < MAX_RECENT_COUNT) merged.add(it) }
+        return merged.toList()
+    }
 
     fun isKaomojiCategory(): Boolean = activeCategory == "颜文字"
 
@@ -276,13 +310,21 @@ class EmojiPanelController(
         }
     }
 
+    fun activeCategoryIndex(): Int = categoryNames().indexOf(activeCategory).coerceAtLeast(0)
+
+    fun stepCategory(delta: Int): String? {
+        if (delta == 0) return null
+        val names = categoryNames()
+        val nextIdx = activeCategoryIndex() + delta
+        if (nextIdx !in names.indices) return null
+        val target = names[nextIdx]
+        activeCategory = target
+        return target
+    }
+
     fun pressEmoji(emoji: String): WriteOutcome {
         dispatcher.onExternalOrManualEdit(originatingTarget, "emoji_commit")
-        recentItems.remove(emoji)
-        recentItems.add(0, emoji)
-        while (recentItems.size > MAX_RECENT_COUNT) {
-            recentItems.removeAt(recentItems.lastIndex)
-        }
+        recentEmojiStore.recordUse(emoji)
         return dispatcher.commitText(originatingTarget, emoji, 1)
     }
 
@@ -301,68 +343,115 @@ class EmojiPanelController(
             "😂", "🥹", "🤣", "😊", "😍", "🥰", "😘", "🤔",
             "😅", "😭", "🙏", "👍", "🔥", "❤️", "✨", "🎉",
             "👌", "🤝", "😎", "🥳", "😴", "🥺", "🙄", "😤",
+            "👀", "👂", "🫶", "🫡", "🫠", "🫣", "💯", "🌹",
         )
 
         val CATEGORIES: LinkedHashMap<String, List<String>> = linkedMapOf(
             "最近" to DEFAULT_RECENT,
             "笑脸" to listOf(
-                "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂", "🙂", "🙃", "😉", "😊",
-                "😇", "🥰", "😍", "🤩", "😘", "😗", "😚", "😋", "😛", "😜", "🤪", "😝",
-                "🤑", "🤗", "🤭", "🤫", "🤔", "🤐", "🤨", "😐", "😑", "😶", "😏", "😒",
-                "🙄", "😬", "🤥", "😌", "😔", "😪", "🤤", "😴", "😷", "🤒", "🤕", "🤢",
-                "🤮", "🤧", "🥵", "🥶", "🥴", "😵", "🤯", "🤠", "🥳", "🥸", "😎", "🤓",
-                "🧐", "😕", "😟", "🙁", "😮", "😯", "😲", "😳", "🥺", "🥹", "😦", "😧",
-                "😨", "😰", "😥", "😢", "😭", "😱", "😖", "😣", "😞", "😓", "😩", "😫",
-                "🥱", "😤", "😡", "😠", "🤬", "😈", "👿", "💀", "☠️", "💩", "🤡", "👻",
-                "👽", "🤖", "🙈", "🙉", "🙊",
+                "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂", "🙂", "🙃", "🫠", "😉", "😊", "😇",
+                "🥰", "😍", "🤩", "😘", "😗", "☺️", "😚", "😙", "🥲", "😋", "😛", "😜", "🤪", "😝",
+                "🤑", "🤗", "🤭", "🫢", "🫣", "🤫", "🤔", "🫡", "🤐", "🤨", "😐", "😑", "😶", "🫥",
+                "😶‍🌫️", "😏", "😒", "🙄", "😬", "😮‍💨", "🤥", "🫨", "😌", "😔", "😪", "🤤", "😴", "😷",
+                "🤒", "🤕", "🤢", "🤮", "🤧", "🥵", "🥶", "🥴", "😵", "😵‍💫", "🤯", "🤠", "🥳", "🥸",
+                "😎", "🤓", "🧐", "😕", "🫤", "😟", "🙁", "☹️", "😮", "😯", "😲", "😳", "🥺", "🥹",
+                "😦", "😧", "😨", "😰", "😥", "😢", "😭", "😱", "😖", "😣", "😞", "😓", "😩", "😫",
+                "🥱", "😤", "😡", "😠", "🤬", "😈", "👿", "💀", "☠️", "💩", "🤡", "👹", "👺", "👻",
+                "👽", "👾", "🤖", "😺", "😸", "😹", "😻", "😼", "😽", "🙀", "😿", "😾", "🙈", "🙉",
+                "🙊",
             ),
-            "手势" to listOf(
-                "👋", "🤚", "🖐️", "✋", "🖖", "👌", "🤌", "🤏", "✌️", "🤞", "🤟", "🤘",
-                "🤙", "👈", "👉", "👆", "🖕", "👇", "☝️", "👍", "👎", "✊", "👊", "🤛",
-                "🤜", "👏", "🙌", "👐", "🤲", "🤝", "🙏", "✍️", "💅", "💪", "🦾", "👀",
-                "👁️", "🧠", "🫀", "🫶", "❤️‍🔥", "🙇", "🙋", "🤷", "🤦", "🎉", "🫡", "🫣",
+            "手势身体" to listOf(
+                // 五官与身体部位（含眼睛、耳朵、鼻子、嘴巴、舌头、牙齿、四肢、器官）
+                "👀", "👁️", "👂", "🦻", "👃", "👄", "🫦", "👅", "🦷", "🦴", "🧠", "🫀", "🫁", "🩸",
+                "💪", "🦾", "🦵", "🦿", "🦶", "👣", "🗣️", "👤", "👥", "🫂",
+                // 手势
+                "👋", "🤚", "🖐️", "✋", "🖖", "🫱", "🫲", "🫳", "🫴", "🫷", "🫸", "👌", "🤌", "🤏",
+                "✌️", "🤞", "🫰", "🤟", "🤘", "🤙", "👈", "👉", "👆", "🖕", "👇", "☝️", "🫵", "👍",
+                "👎", "✊", "👊", "🤛", "🤜", "👏", "🙌", "🫶", "👐", "🤲", "🤝", "🙏", "✍️", "💅",
+                "🤳",
+                // 人物、动作与角色
+                "👶", "🧒", "👦", "👧", "🧑", "👨", "👩", "🧓", "👴", "👵", "🙍", "🙎", "🙅", "🙆",
+                "💁", "🙋", "🧏", "🙇", "🤦", "🤷", "👮", "🕵️", "💂", "🥷", "👷", "🤴", "👸", "👳",
+                "👲", "🧕", "🤵", "👰", "🤰", "👼", "🎅", "🤶", "🦸", "🦹", "🧙", "🧚", "🧛", "🧜",
+                "🧝", "🧞", "🧟", "💆", "💇", "🚶", "🧍", "🧎", "🏃", "💃", "🕺", "👯", "🧖", "🧗",
+                "🤸", "🧘", "🛌", "🧑‍💻", "🧑‍🎓", "🧑‍⚕️", "🧑‍🍳", "🧑‍🎨", "🧑‍🚀", "🧑‍🚒", "🧑‍🏫", "💑", "💏", "👨‍👩‍👧‍👦",
             ),
-            "爱心" to listOf(
-                "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍", "🤎", "💔", "❣️", "💕",
-                "💞", "💓", "💗", "💖", "💘", "💝", "💟", "✨", "🌟", "⭐", "💫", "🔥",
-                "💥", "💯", "💢", "💤", "💦", "💨", "🎉", "🎊", "🎈", "🎁", "🏆", "🥇",
-                "🥈", "🥉", "🏅", "👑", "💎", "🌹", "🥀", "💐",
+            "爱心庆典" to listOf(
+                "❤️", "🩷", "🧡", "💛", "💚", "💙", "🩵", "💜", "🤎", "🖤", "🩶", "🤍", "💔", "❤️‍🔥",
+                "❤️‍🩹", "❣️", "💕", "💞", "💓", "💗", "💖", "💘", "💝", "💟", "💌", "💋", "✨", "🌟",
+                "⭐", "💫", "🔥", "💥", "💯", "💢", "💤", "💦", "💨", "🕳️", "💬", "💭", "🗯️", "🎉",
+                "🎊", "🎈", "🎁", "🎀", "🎂", "🎆", "🎇", "🧨", "🧧", "🏮", "🎐", "🎄", "🎃", "🏆",
+                "🥇", "🥈", "🥉", "🏅", "🎖️", "👑", "💎", "💍", "💐", "🌹", "🥀", "🌷", "🌸", "🌺",
+                "🌻", "🌼", "🪷", "🪻",
             ),
-            "动物" to listOf(
-                "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼", "🐨", "🐯", "🦁", "🐮",
-                "🐷", "🐸", "🐵", "🐒", "🐔", "🐧", "🐦", "🐤", "🦆", "🦅", "🦉", "🦇",
-                "🐺", "🐗", "🐴", "🦄", "🐝", "🐛", "🦋", "🐌", "🐞", "🐜", "🦟", "🐢",
-                "🐍", "🦎", "🐙", "🦑", "🦐", "🦀", "🐡", "🐠", "🐟", "🐬", "🐳", "🐋",
-                "🦈", "🐊", "🐘", "🦒", "🦘", "🐪", "🌸", "🌺", "🌻", "🌹", "🌷", "🌼",
-                "🌱", "🌲", "🌳", "🍀", "🍁", "🍂", "🍃", "🌈", "☀️", "🌤️", "⛅", "🌧️",
-                "⛈️", "❄️", "🌙", "⭐",
+            "动物自然" to listOf(
+                "🐶", "🐕", "🦮", "🐩", "🐺", "🦊", "🦝", "🐱", "🐈", "🐈‍⬛", "🦁", "🐯", "🐆", "🐴",
+                "🦄", "🦓", "🦌", "🦬", "🐮", "🐂", "🐃", "🐄", "🐷", "🐖", "🐗", "🐏", "🐑", "🐐",
+                "🐪", "🐫", "🦙", "🦒", "🐘", "🦏", "🦛", "🐭", "🐁", "🐀", "🐹", "🐰", "🐇", "🐿️",
+                "🦫", "🦔", "🦇", "🐻", "🐻‍❄️", "🐨", "🐼", "🦥", "🦦", "🦨", "🦘", "🦡", "🐾", "🦃",
+                "🐔", "🐓", "🐣", "🐤", "🐥", "🐦", "🐧", "🕊️", "🦅", "🦆", "🦢", "🦉", "🦩", "🦚",
+                "🦜", "🪿", "🐸", "🐊", "🐢", "🦎", "🐍", "🐲", "🐉", "🦕", "🦖", "🐳", "🐋", "🐬",
+                "🦭", "🐟", "🐠", "🐡", "🦈", "🐙", "🦑", "🦐", "🦞", "🦀", "🐚", "🪸", "🪼", "🐌",
+                "🦋", "🐛", "🐜", "🐝", "🪲", "🐞", "🦗", "🕷️", "🕸️", "🦂", "🦟", "🪰", "🪱", "🌱",
+                "🪴", "🌲", "🌳", "🌴", "🌵", "🌾", "🌿", "☘️", "🍀", "🍁", "🍂", "🍃", "🍄", "🌰",
+                "🪨", "🪵", "🌍", "🌎", "🌏", "🌕", "🌖", "🌗", "🌘", "🌑", "🌒", "🌓", "🌔", "🌙",
+                "🌛", "🌜", "☀️", "🌞", "🪐", "🌠", "🌌", "☁️", "⛅", "⛈️", "🌤️", "🌥️", "🌦️", "🌧️",
+                "🌨️", "🌩️", "🌪️", "🌫️", "🌬️", "🌀", "🌈", "☔", "⚡", "❄️", "☃️", "⛄", "☄️", "💧",
+                "🌊",
             ),
-            "美食" to listOf(
-                "🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓", "🫐", "🍈", "🍒", "🍑",
-                "🥭", "🍍", "🥥", "🥝", "🍅", "🥑", "🥦", "🥬", "🥒", "🌶️", "🌽", "🥕",
-                "🧄", "🧅", "🥔", "🥐", "🍞", "🥖", "🥨", "🧀", "🥚", "🍳", "🥞", "🧇",
-                "🥓", "🥩", "🍗", "🍖", "🌭", "🍔", "🍟", "🍕", "🥪", "🌮", "🌯", "🥗",
-                "🍜", "🍝", "🍛", "🍣", "🍱", "🥟", "🍤", "🍙", "🍚", "🍘", "🍥", "🍡",
-                "🍧", "🍨", "🍦", "🥧", "🧁", "🍰", "🎂", "🍮", "🍭", "🍬", "🍫", "🍿",
-                "🍩", "🍪", "☕", "🍵", "🧃", "🥤", "🧋", "🍺", "🍻", "🥂", "🍷", "🥃",
-                "🍸", "🍹", "🍾",
+            "美食饮品" to listOf(
+                "🍇", "🍈", "🍉", "🍊", "🍋", "🍌", "🍍", "🥭", "🍎", "🍏", "🍐", "🍑", "🍒", "🍓",
+                "🫐", "🥝", "🍅", "🫒", "🥥", "🥑", "🍆", "🥔", "🥕", "🌽", "🌶️", "🫑", "🥒", "🥬",
+                "🥦", "🧄", "🧅", "🥜", "🫘", "🌰", "🫚", "🫛", "🍞", "🥐", "🥖", "🫓", "🥨", "🥯",
+                "🥞", "🧇", "🧀", "🍖", "🍗", "🥩", "🥓", "🍔", "🍟", "🍕", "🌭", "🥪", "🌮", "🌯",
+                "🫔", "🥙", "🧆", "🥚", "🍳", "🥘", "🍲", "🫕", "🥣", "🥗", "🍿", "🧈", "🧂", "🥫",
+                "🍱", "🍘", "🍙", "🍚", "🍛", "🍜", "🍝", "🍠", "🍢", "🍣", "🍤", "🍥", "🥮", "🍡",
+                "🥟", "🥠", "🥡", "🦪", "🍦", "🍧", "🍨", "🍩", "🍪", "🧁", "🥧", "🍰", "🍫", "🍬",
+                "🍭", "🍮", "🍯", "🍼", "🥛", "☕", "🫖", "🍵", "🍶", "🍾", "🍷", "🍸", "🍹", "🍺",
+                "🍻", "🥂", "🥃", "🥤", "🧋", "🧃", "🧉", "🧊", "🥢", "🍽️", "🍴", "🥄", "🔪", "🫙",
             ),
-            "活动" to listOf(
-                "⚽", "🏀", "🏈", "⚾", "🥎", "🎾", "🏐", "🏉", "🥏", "🎱", "🏓", "🏸",
-                "🏒", "🏑", "🏏", "🥅", "⛳", "🏹", "🎣", "🥊", "🥋", "🎽", "🛹", "🛼",
-                "🛷", "⛸️", "🥌", "🎿", "⛷️", "🏂", "🏋️", "🚴", "🏃", "🚶", "🧘", "🎮",
-                "🕹️", "🎲", "♟️", "🎯", "🎳", "🎬", "🎤", "🎧", "🎼", "🎹", "🥁", "🎸",
-                "🎺", "🎻", "🚗", "🚕", "🚌", "🚓", "🚑", "🚒", "✈️", "🚀", "🛸", "⛵",
-                "🏠", "🏢", "🏥", "🏫", "🏦", "🏨", "🏪",
+            "出行活动" to listOf(
+                "🚗", "🚕", "🚙", "🚌", "🚎", "🏎️", "🚓", "🚑", "🚒", "🚐", "🛻", "🚚", "🚛", "🚜",
+                "🏍️", "🛵", "🚲", "🛴", "🚂", "🚄", "🚅", "🚆", "🚇", "🚊", "✈️", "🛫", "🛬", "🚁",
+                "🚀", "🛸", "🛰️", "⛵", "🚤", "🛳️", "⛴️", "🚢", "⚓", "⛽", "🚦", "🚥", "🚧", "🏠",
+                "🏡", "🏢", "🏣", "🏥", "🏦", "🏨", "🏪", "🏫", "🏛️", "🏰", "🏯", "🗼", "🗽", "⛪",
+                "⛩️", "⛲", "⛺", "🏕️", "🏖️", "🏜️", "🏝️", "🏞️", "🏟️", "🎡", "🎢", "🎠", "🎪", "🌅",
+                "🌄", "🌆", "🌇", "🌃", "🌉", "⚽", "🏀", "🏈", "⚾", "🥎", "🎾", "🏐", "🏉", "🥏",
+                "🎱", "🏓", "🏸", "🏒", "🏑", "🏏", "🥅", "⛳", "🏹", "🎣", "🥊", "🥋", "🛹", "🛼",
+                "🛷", "⛸️", "🥌", "🎿", "⛷️", "🏂", "🏋️", "🚴", "🏊", "🏄", "🎮", "🕹️", "🎲", "♟️",
+                "🎯", "🎳", "🧩", "🧸", "🎨", "🎭", "🎬", "🎤", "🎧", "🎼", "🎹", "🥁", "🎸", "🎺",
+                "🎻", "🎰", "🃏", "🀄",
             ),
-            "办公" to listOf(
-                "💻", "🖥️", "🖨️", "⌨️", "🖱️", "📱", "📲", "☎️", "📞", "📟", "📠", "📺",
-                "📻", "🧭", "⏱️", "⏰", "⌚", "📡", "🔋", "🔌", "💡", "🔦", "🕯️", "💸",
-                "💵", "💴", "💶", "💷", "💳", "💎", "⚖️", "🔧", "🔨", "🛠️", "⛏️", "🔩",
-                "⚙️", "🔗", "📎", "🖇️", "📏", "📐", "✂️", "📌", "📍", "🗑️", "🔒", "🔓",
-                "🔑", "🗝️", "📝", "✏️", "✒️", "🖋️", "📚", "📖", "📒", "📕", "📗", "📘",
-                "📙", "📰", "📄", "📃", "📑", "📊", "📈", "📉", "📆", "📅", "🗓️", "📁",
-                "📂", "🗂️", "✅", "❌", "⭕", "❓", "❗", "‼️", "⁉️", "⚠️", "🚫", "🔞",
+            "物品办公" to listOf(
+                "👓", "🕶️", "🥽", "👔", "👕", "👖", "🧣", "🧤", "🧥", "🧦", "👗", "👘", "👙", "👚",
+                "👛", "👜", "👝", "🛍️", "🎒", "👟", "👞", "🥾", "👠", "👡", "👢", "👒", "🎩", "🎓",
+                "🧢", "⛑️", "💄", "💼", "🌂", "☂️", "💻", "🖥️", "🖨️", "⌨️", "🖱️", "📱", "📲", "☎️",
+                "📞", "📟", "📠", "📺", "📻", "📷", "📸", "📹", "🎥", "📽️", "🎙️", "🧭", "⏱️", "⏰",
+                "⌚", "⌛", "⏳", "📡", "🔋", "🔌", "💡", "🔦", "🕯️", "💸", "💵", "💴", "💶", "💷",
+                "🪙", "💳", "💰", "⚖️", "🔧", "🔨", "🛠️", "⛏️", "🪛", "🔩", "⚙️", "🧲", "🔗", "📎",
+                "🖇️", "📏", "📐", "✂️", "📌", "📍", "🗑️", "🔒", "🔓", "🔑", "🗝️", "📝", "✏️", "✒️",
+                "🖋️", "📚", "📖", "📒", "📕", "📗", "📘", "📙", "📰", "📄", "📃", "📑", "📊", "📈",
+                "📉", "📆", "📅", "🗓️", "📁", "📂", "🗂️", "✉️", "📧", "📨", "📩", "📤", "📥", "📦",
+                "📫", "📮", "🛏️", "🛋️", "🪑", "🚪", "🪞", "🪟", "🚿", "🛁", "🧼", "🪥", "🧹", "🧺",
+                "🧻", "🛒", "💊", "🩹", "🩺", "💉", "🧬", "🔬", "🔭", "🧪", "🧯",
+            ),
+            "符号旗帜" to listOf(
+                "✅", "☑️", "✔️", "❌", "❎", "⭕", "❓", "❔", "❗", "❕", "‼️", "⁉️", "⚠️", "🚫",
+                "⛔", "🔞", "🔕", "🔇", "🔈", "🔉", "🔊", "📢", "📣", "🔔", "🎵", "🎶", "⬆️", "↗️",
+                "➡️", "↘️", "⬇️", "↙️", "⬅️", "↖️", "↕️", "↔️", "↩️", "↪️", "⤴️", "⤵️", "🔄", "🔁",
+                "🔂", "▶️", "⏩", "⏭️", "⏯️", "◀️", "⏪", "⏮️", "⏸️", "⏹️", "⏺️", "➕", "➖", "✖️",
+                "➗", "♾️", "💲", "™️", "©️", "®️", "🔴", "🟠", "🟡", "🟢", "🔵", "🟣", "🟤", "⚫",
+                "⚪", "🟥", "🟧", "🟨", "🟩", "🟦", "🟪", "⬛", "⬜", "🔶", "🔷", "🔸", "🔹", "🔺",
+                "🔻", "🔘", "🕐", "🕒", "🕕", "🕘", "🕛", "🚩", "🏁", "🏳️", "🏴", "🇨🇳", "🇭🇰", "🇲🇴",
+                "🇺🇸", "🇯🇵", "🇰🇷", "🇬🇧", "🇫🇷", "🇩🇪", "🇪🇺",
+            ),
+            "颜文字" to listOf(
+                "(⌒▽⌒)", "(￣▽￣)", "(´▽｀)", "(*^▽^*)", "(oﾟvﾟ)ノ", "(๑•̀ㅂ•́)و✧",
+                "(ง •̀_•́)ง", "ヾ(≧▽≦*)o", "(≧∇≦)ﾉ", "(*^ω^*)", "(づ｡◕‿‿◕｡)づ", "(*/ω＼*)",
+                "(✿◡‿◡)", "(｡･ω･｡)ﾉ♡", "(・∀・)", "(￣ω￣;)", "(・_・;)", "(°ー°〃)",
+                "(⊙_⊙;)", "(ﾟДﾟ)ﾉ", "(╯°□°）╯︵ ┻━┻", "┬─┬ノ( º _ ºノ)", "(╥﹏╥)", "(T_T)",
+                "(QAQ)", "(つд⊂)", "(ಥ_ಥ)", "(-_-;)", "(¬_¬)", "(눈_눈)",
+                "(￣_,￣ )", "¯\\_(ツ)_/¯", "(´-ω-`)", "(～￣▽￣)～", "(=^･ω･^=)", "ʕ•ᴥ•ʔ",
             ),
         )
     }
@@ -615,6 +704,14 @@ class CursorPanelController(
     }
 }
 
+data class ClipboardUndoEntry(
+    val summary: String,
+    val bucket: ClipboardBucket,
+    val records: List<ClipboardRecord> = emptyList(),
+    val phrases: List<String> = emptyList(),
+    val createdAtMs: Long = 0L,
+)
+
 /**
  * 3-bucket Clipboard panel controller (`RECENT` / `PINNED` / `FREQUENT`) bound immutably to
  * its [originatingTarget] and consuming C-2 [ClipboardStorePort].
@@ -626,12 +723,39 @@ class ClipboardPanelController(
     private val subPanelHost: SubPanelHost,
     private val onLaunchBigBang: (text: String, target: InputTarget) -> Unit,
     private val phraseStore: PhraseStorePort? = null,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    companion object {
+        const val UNDO_WINDOW_MS: Long = 5_000L
+    }
+
     var activeBucket: ClipboardBucket = ClipboardBucket.RECENT
         private set
 
+    private var pendingUndo: ClipboardUndoEntry? = null
+
     val usesUnifiedPhraseStore: Boolean
         get() = phraseStore != null
+
+    fun pendingUndoEntry(): ClipboardUndoEntry? {
+        val current = pendingUndo ?: return null
+        if (clockMs() - current.createdAtMs > UNDO_WINDOW_MS) {
+            pendingUndo = null
+            return null
+        }
+        return current
+    }
+
+    fun remainingUndoMs(): Long {
+        val current = pendingUndoEntry() ?: return 0L
+        return (UNDO_WINDOW_MS - (clockMs() - current.createdAtMs)).coerceAtLeast(0L)
+    }
+
+    fun hasPendingUndo(): Boolean = pendingUndoEntry() != null
+
+    fun dismissPendingUndo() {
+        pendingUndo = null
+    }
 
     fun canPresentInternalHistory(policy: InputCapabilityPolicy = dispatcher.currentPolicy()): Boolean =
         policy.allowClipAutoPresent
@@ -662,7 +786,17 @@ class ClipboardPanelController(
     }
 
     fun deleteFrequentPhrase(text: String) {
-        phraseStore?.deletePhrase(text)
+        val ps = phraseStore ?: return
+        val existed = ps.listPhrases().contains(text)
+        ps.deletePhrase(text)
+        if (existed) {
+            pendingUndo = ClipboardUndoEntry(
+                summary = "已删除 1 条常用短语",
+                bucket = ClipboardBucket.FREQUENT,
+                phrases = listOf(text),
+                createdAtMs = clockMs(),
+            )
+        }
     }
 
     fun commitPhrase(text: String): WriteOutcome {
@@ -706,15 +840,61 @@ class ClipboardPanelController(
     }
 
     fun deleteRecord(recordId: Long) {
+        val target = clipboardStore.listByBucket(activeBucket, 200).firstOrNull { it.id == recordId }
+            ?: ClipboardBucket.entries.firstNotNullOfOrNull { bucket ->
+                if (bucket == activeBucket) null else clipboardStore.listByBucket(bucket, 200).firstOrNull { it.id == recordId }
+            }
         clipboardStore.delete(recordId)
+        if (target != null) {
+            pendingUndo = ClipboardUndoEntry(
+                summary = "已删除 1 条记录",
+                bucket = target.bucket,
+                records = listOf(target),
+                createdAtMs = clockMs(),
+            )
+        }
     }
 
     fun clearActiveBucket() {
         if (activeBucket == ClipboardBucket.FREQUENT && phraseStore != null) {
-            phraseStore.listPhrases().forEach { phraseStore.deletePhrase(it) }
+            val snapshot = phraseStore.listPhrases()
+            snapshot.forEach { phraseStore.deletePhrase(it) }
+            if (snapshot.isNotEmpty()) {
+                pendingUndo = ClipboardUndoEntry(
+                    summary = "已清空 ${snapshot.size} 条常用短语",
+                    bucket = ClipboardBucket.FREQUENT,
+                    phrases = snapshot,
+                    createdAtMs = clockMs(),
+                )
+            }
         } else {
+            val snapshot = clipboardStore.listByBucket(activeBucket, 200)
             clipboardStore.clearBucket(activeBucket)
+            if (snapshot.isNotEmpty()) {
+                pendingUndo = ClipboardUndoEntry(
+                    summary = "已清空 ${snapshot.size} 条记录",
+                    bucket = activeBucket,
+                    records = snapshot,
+                    createdAtMs = clockMs(),
+                )
+            }
         }
+    }
+
+    fun undoLastDelete(): Boolean {
+        val entry = pendingUndoEntry() ?: return false
+        pendingUndo = null
+        if (entry.phrases.isNotEmpty() && phraseStore != null) {
+            entry.phrases.asReversed().forEach { phraseStore.addPhrase(it) }
+        }
+        if (entry.records.isNotEmpty()) {
+            val restorePolicy = dispatcher.currentPolicy().copy(allowClipHistoryWrite = true)
+            for (rec in entry.records.sortedBy { it.createdAtMs }) {
+                clipboardStore.restoreRecord(rec, restorePolicy)
+            }
+        }
+        subPanelHost.showToast("已撤销删除")
+        return true
     }
 
     fun launchBigBang(record: ClipboardRecord) {
@@ -798,6 +978,29 @@ internal object PanelTheme {
             }
         }
 
+    fun rippleColorForBg(bgColor: Int): Int {
+        val alpha = (bgColor ushr 24) and 0xFF
+        if (alpha < 64) return 0x268899AA
+        val r = (bgColor ushr 16) and 0xFF
+        val g = (bgColor ushr 8) and 0xFF
+        val b = bgColor and 0xFF
+        val luma = (299 * r + 587 * g + 114 * b) / 1000
+        return if (luma < 140) 0x36FFFFFF else 0x20000000
+    }
+
+    fun pressableRoundedBg(
+        color: Int,
+        radiusDp: Float,
+        density: Float,
+        strokeColor: Int? = null,
+        strokeWidthDp: Float = 0f,
+        rippleColor: Int = rippleColorForBg(color),
+    ): Drawable {
+        val base = roundedBg(color, radiusDp, density, strokeColor, strokeWidthDp)
+        val mask = roundedBg(Color.WHITE, radiusDp, density)
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), base, mask)
+    }
+
     fun applyFlatStyle(btn: Button) {
         btn.stateListAnimator = null
         btn.elevation = 0f
@@ -828,7 +1031,7 @@ internal object PanelTheme {
         textSize = textSizeSp
         gravity = Gravity.CENTER
         setTextColor(textColor)
-        background = roundedBg(bgColor, radiusDp, density, strokeColor, strokeWidthDp)
+        background = pressableRoundedBg(bgColor, radiusDp, density, strokeColor, strokeWidthDp)
         setPadding(dp(padHDp, density), dp(padVDp, density), dp(padHDp, density), dp(padVDp, density))
         setOnClickListener { onClick() }
     }
@@ -839,26 +1042,29 @@ internal object PanelTheme {
 class Numpad123PanelView(
     context: Context,
     private val controller: Numpad123Controller,
-    private val tokens: ThemeTokens,
+    private var tokens: ThemeTokens,
 ) : LinearLayout(context) {
+
+    private data class KeyEntry(val btn: Button, val isFn: Boolean, val isAccent: Boolean)
+    private val keyEntries = ArrayList<KeyEntry>(20)
 
     init {
         val d = resources.displayMetrics.density
         orientation = HORIZONTAL
         background = PanelTheme.panelBackground(tokens)
-        val pad = PanelTheme.dp(4, d)
-        setPadding(pad, pad, pad, PanelTheme.dp(2, d))
+        val pad = PanelTheme.dp(6, d)
+        setPadding(pad, PanelTheme.dp(5, d), pad, PanelTheme.dp(4, d))
 
         val leftCol = LinearLayout(context).apply {
             orientation = VERTICAL
-            layoutParams = LayoutParams(PanelTheme.dp(46, d), LayoutParams.MATCH_PARENT).apply {
-                marginEnd = PanelTheme.dp(5, d)
+            layoutParams = LayoutParams(PanelTheme.dp(48, d), LayoutParams.MATCH_PARENT).apply {
+                marginEnd = PanelTheme.dp(6, d)
             }
         }
         Numpad123Controller.LEFT_OPS.forEach { op ->
             leftCol.addView(makeKey(op, isFn = true, d) { controller.pressKey(op) }.apply {
                 layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                    bottomMargin = PanelTheme.dp(4, d)
+                    bottomMargin = PanelTheme.dp(5, d)
                 }
             })
         }
@@ -868,7 +1074,7 @@ class Numpad123PanelView(
             columnCount = 3
             rowCount = 4
             layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-                marginEnd = PanelTheme.dp(5, d)
+                marginEnd = PanelTheme.dp(6, d)
             }
         }
         Numpad123Controller.DIGITS.forEachIndexed { idx, digit ->
@@ -879,7 +1085,7 @@ class Numpad123PanelView(
             ).apply {
                 width = 0
                 height = 0
-                setMargins(PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d))
+                setMargins(PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(3, d))
             }
             midGrid.addView(btn, lp)
         }
@@ -887,7 +1093,7 @@ class Numpad123PanelView(
 
         val rightCol = LinearLayout(context).apply {
             orientation = VERTICAL
-            layoutParams = LayoutParams(PanelTheme.dp(56, d), LayoutParams.MATCH_PARENT)
+            layoutParams = LayoutParams(PanelTheme.dp(58, d), LayoutParams.MATCH_PARENT)
         }
         val rightButtons = listOf(
             "⌫" to { controller.pressBackspace(); Unit },
@@ -899,11 +1105,32 @@ class Numpad123PanelView(
             val isEnter = label == "↵"
             rightCol.addView(makeKey(label, isFn = true, d, isAccent = isEnter, onClick = action).apply {
                 layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                    bottomMargin = PanelTheme.dp(4, d)
+                    bottomMargin = PanelTheme.dp(5, d)
                 }
             })
         }
         addView(rightCol)
+    }
+
+    fun updateTokens(newTokens: ThemeTokens) {
+        tokens = newTokens
+        val d = resources.displayMetrics.density
+        background = PanelTheme.panelBackground(tokens)
+        keyEntries.forEach { entry ->
+            entry.btn.setTextColor(if (entry.isAccent) PanelTheme.onAccent(tokens) else PanelTheme.text(tokens))
+            entry.btn.textSize = if (entry.isFn) 13.5f else 18f * tokens.keyFontScale
+            entry.btn.background = PanelTheme.pressableRoundedBg(
+                color = when {
+                    entry.isAccent -> PanelTheme.accent(tokens)
+                    entry.isFn -> PanelTheme.fnSurface(tokens)
+                    else -> PanelTheme.surface(tokens)
+                },
+                radiusDp = 10f,
+                density = d,
+                strokeColor = if (entry.isAccent) null else PanelTheme.border(tokens),
+                strokeWidthDp = 0.5f,
+            )
+        }
     }
 
     private fun makeKey(
@@ -922,21 +1149,28 @@ class Numpad123PanelView(
                 isFn -> PanelTheme.fnSurface(tokens)
                 else -> PanelTheme.surface(tokens)
             },
-            radiusDp = 7f,
+            radiusDp = 10f,
             density = d,
-            textSizeSp = if (isFn) 13f else 17f * tokens.keyFontScale,
+            textSizeSp = if (isFn) 13.5f else 18f * tokens.keyFontScale,
             strokeColor = if (isAccent) null else PanelTheme.border(tokens),
-            strokeWidthDp = 0.75f,
+            strokeWidthDp = 0.5f,
             onClick = onClick,
-        )
+        ).apply {
+            fontFeatureSettings = "tnum"
+            if (!isFn) {
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }
+            keyEntries.add(KeyEntry(this, isFn = isFn, isAccent = isAccent))
+        }
 }
 
 class SymbolsPanelView(
     context: Context,
     private val controller: SymbolsPanelController,
-    private val tokens: ThemeTokens,
+    private var tokens: ThemeTokens,
 ) : LinearLayout(context) {
 
+    private val leftRail = LinearLayout(context)
     private val railList = LinearLayout(context).apply { orientation = VERTICAL }
     private val lockBtn = Button(context)
     private val grid = GridLayout(context).apply { columnCount = 6 }
@@ -945,14 +1179,24 @@ class SymbolsPanelView(
         val d = resources.displayMetrics.density
         orientation = HORIZONTAL
         background = PanelTheme.panelBackground(tokens)
+        val outerPad = PanelTheme.dp(6, d)
+        setPadding(outerPad, PanelTheme.dp(5, d), outerPad, PanelTheme.dp(5, d))
 
-        // Left vertical category rail (56dp) matching CandidateExpandedPanelView
-        val leftRail = LinearLayout(context).apply {
+        // Left floating concentric category rail (60dp, 12dp outer -> 8dp inner pills)
+        leftRail.apply {
             orientation = VERTICAL
-            setBackgroundColor(PanelTheme.railBg(tokens))
+            background = PanelTheme.roundedBg(
+                PanelTheme.railBg(tokens),
+                12f,
+                d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.5f,
+            )
             val rp = PanelTheme.dp(4, d)
-            setPadding(rp, PanelTheme.dp(6, d), rp, PanelTheme.dp(6, d))
-            layoutParams = LayoutParams(PanelTheme.dp(56, d), LayoutParams.MATCH_PARENT)
+            setPadding(rp, rp, rp, rp)
+            layoutParams = LayoutParams(PanelTheme.dp(60, d), LayoutParams.MATCH_PARENT).apply {
+                marginEnd = PanelTheme.dp(6, d)
+            }
         }
         val railScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
@@ -961,7 +1205,7 @@ class SymbolsPanelView(
         }
         lockBtn.apply {
             PanelTheme.applyFlatStyle(this)
-            textSize = 11f
+            textSize = 11.5f
             setOnClickListener {
                 controller.toggleContinuousLock()
                 render()
@@ -974,21 +1218,27 @@ class SymbolsPanelView(
         leftRail.addView(lockBtn)
         addView(leftRail)
 
-        // Subtle 1dp vertical divider
-        addView(View(context).apply {
-            setBackgroundColor(PanelTheme.border(tokens))
-            layoutParams = LayoutParams(PanelTheme.dp(1, d).coerceAtLeast(1), LayoutParams.MATCH_PARENT)
-        })
-
         // Right 6-column symbol grid
         val gridScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
-            val pad = PanelTheme.dp(6, d)
-            setPadding(pad, pad, pad, pad)
             layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
             addView(grid)
         }
         addView(gridScroll)
+        render()
+    }
+
+    fun updateTokens(newTokens: ThemeTokens) {
+        tokens = newTokens
+        val d = resources.displayMetrics.density
+        background = PanelTheme.panelBackground(tokens)
+        leftRail.background = PanelTheme.roundedBg(
+            PanelTheme.railBg(tokens),
+            12f,
+            d,
+            strokeColor = PanelTheme.border(tokens),
+            strokeWidthDp = 0.5f,
+        )
         render()
     }
 
@@ -997,18 +1247,16 @@ class SymbolsPanelView(
         railList.removeAllViews()
         controller.categoryNames().forEach { cat ->
             val active = cat == controller.activeCategory
-            val activeBg = PanelTheme.surface(tokens)
-            val activeText = PanelTheme.accent(tokens)
             railList.addView(PanelTheme.flatButton(
                 context = context,
                 label = cat,
-                textColor = if (active) activeText else PanelTheme.sub(tokens),
-                bgColor = if (active) activeBg else 0x00000000,
+                textColor = if (active) PanelTheme.accent(tokens) else PanelTheme.sub(tokens),
+                bgColor = if (active) PanelTheme.surface(tokens) else 0x00000000,
                 radiusDp = 8f,
                 density = d,
                 textSizeSp = 12f,
                 strokeColor = if (active) PanelTheme.border(tokens) else null,
-                strokeWidthDp = 0.6f,
+                strokeWidthDp = 0.5f,
                 padHDp = 4,
                 padVDp = 2,
             ) {
@@ -1022,16 +1270,20 @@ class SymbolsPanelView(
             })
         }
 
-        lockBtn.text = if (controller.continuousLock) "🔒连续" else "连续"
+        lockBtn.text = if (controller.continuousLock) "已锁定" else "连续"
         PanelTheme.applyFlatStyle(lockBtn)
         lockBtn.setPadding(PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d))
-        lockBtn.setTextColor(if (controller.continuousLock) PanelTheme.accent(tokens) else PanelTheme.sub(tokens))
-        lockBtn.background = PanelTheme.roundedBg(
-            if (controller.continuousLock) PanelTheme.accentSoft(tokens) else PanelTheme.surface(tokens),
+        lockBtn.setTypeface(
+            null,
+            if (controller.continuousLock) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL,
+        )
+        lockBtn.setTextColor(if (controller.continuousLock) PanelTheme.onAccent(tokens) else PanelTheme.sub(tokens))
+        lockBtn.background = PanelTheme.pressableRoundedBg(
+            if (controller.continuousLock) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
             8f,
             d,
             strokeColor = if (controller.continuousLock) null else PanelTheme.border(tokens),
-            strokeWidthDp = 0.6f,
+            strokeWidthDp = 0.5f,
         )
 
         grid.removeAllViews()
@@ -1059,11 +1311,11 @@ class SymbolsPanelView(
                 label = sym,
                 textColor = PanelTheme.text(tokens),
                 bgColor = PanelTheme.surface(tokens),
-                radiusDp = 7f,
+                radiusDp = 10f,
                 density = d,
                 textSizeSp = if (sym.length >= 2) 12.5f else 16f,
                 strokeColor = PanelTheme.border(tokens),
-                strokeWidthDp = 0.6f,
+                strokeWidthDp = 0.5f,
             ) {
                 controller.pressSymbol(sym)
                 if (controller.continuousLock && controller.activeCategory == "最近") {
@@ -1076,9 +1328,45 @@ class SymbolsPanelView(
             ).apply {
                 width = 0
                 height = PanelTheme.dp(44, d)
-                setMargins(PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d))
+                setMargins(PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(3, d))
             }
             grid.addView(cell, lp)
+        }
+    }
+}
+
+/**
+ * Pure gesture math for horizontal emoji-category swiping (JVM unit-testable).
+ */
+internal object EmojiSwipeMath {
+    private const val FOLLOW_GAIN = 0.85f
+    private const val EDGE_RUBBER_GAIN = 0.22f
+    private const val MIN_DISTANCE_DP = 36f
+    private const val DISTANCE_RATIO = 0.16f
+    private const val FLING_VELOCITY_DP_PER_SEC = 520f
+    private const val FLING_MIN_DRAG_DP = 12f
+
+    fun computeDragTranslation(dxPx: Float, canMoveInDirection: Boolean): Float =
+        if (canMoveInDirection) dxPx * FOLLOW_GAIN else dxPx * EDGE_RUBBER_GAIN
+
+    fun computeDragAlpha(dxPx: Float, deckWidthPx: Float, canMoveInDirection: Boolean): Float {
+        if (!canMoveInDirection || deckWidthPx <= 0f) return 1f
+        return (1f - (abs(dxPx) / deckWidthPx) * 0.35f).coerceIn(0.65f, 1f)
+    }
+
+    fun resolveSwipeStep(
+        dxPx: Float,
+        velocityXPxPerSec: Float,
+        deckWidthPx: Float,
+        density: Float,
+    ): Int {
+        val distThreshold = (deckWidthPx * DISTANCE_RATIO).coerceAtLeast(MIN_DISTANCE_DP * density)
+        val flingThreshold = FLING_VELOCITY_DP_PER_SEC * density
+        val minFlingDrag = FLING_MIN_DRAG_DP * density
+        return when {
+            dxPx <= -distThreshold || (dxPx <= -minFlingDrag && velocityXPxPerSec <= -flingThreshold) -> +1
+            dxPx >= distThreshold || (dxPx >= minFlingDrag && velocityXPxPerSec >= flingThreshold) -> -1
+            else -> 0
         }
     }
 }
@@ -1086,59 +1374,179 @@ class SymbolsPanelView(
 class EmojiPanelView(
     context: Context,
     private val controller: EmojiPanelController,
-    private val tokens: ThemeTokens,
+    private var tokens: ThemeTokens,
 ) : LinearLayout(context) {
 
+    private val gridScroll = ScrollView(context)
     private val grid = GridLayout(context)
+    private val scrollTabs = HorizontalScrollView(context)
     private val tabsRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+    private val tabButtons = LinkedHashMap<String, Button>()
+    private val swipeDeck: SwipeableEmojiDeck
+    private val bsBtn: Button
 
     init {
         val d = resources.displayMetrics.density
         orientation = VERTICAL
         background = PanelTheme.panelBackground(tokens)
         val pad = PanelTheme.dp(6, d)
-        setPadding(pad, pad, pad, PanelTheme.dp(4, d))
+        setPadding(pad, PanelTheme.dp(4, d), pad, PanelTheme.dp(5, d))
 
-        val gridScroll = ScrollView(context).apply {
+        gridScroll.apply {
             isVerticalScrollBarEnabled = false
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
             addView(grid)
         }
-        addView(gridScroll)
+        swipeDeck = SwipeableEmojiDeck(context).apply {
+            clipChildren = true
+            clipToPadding = true
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
+            addView(gridScroll)
+        }
+        addView(swipeDeck)
 
         val footer = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = PanelTheme.dp(4, d)
+                topMargin = PanelTheme.dp(5, d)
             }
         }
-        val scrollTabs = HorizontalScrollView(context).apply {
+        scrollTabs.apply {
             isHorizontalScrollBarEnabled = false
-            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = PanelTheme.dp(6, d)
+            }
             addView(tabsRow)
         }
-        val bsBtn = PanelTheme.flatButton(
+        bsBtn = PanelTheme.flatButton(
             context = context,
             label = "⌫",
             textColor = PanelTheme.text(tokens),
             bgColor = PanelTheme.fnSurface(tokens),
-            radiusDp = 6f,
+            radiusDp = 10f,
             density = d,
-            textSizeSp = 14f,
+            textSizeSp = 15f,
             strokeColor = PanelTheme.border(tokens),
-            strokeWidthDp = 0.6f,
-            padHDp = 12,
+            strokeWidthDp = 0.5f,
+            padHDp = 14,
         ) { controller.pressBackspace() }.apply {
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d))
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(34, d))
         }
         footer.addView(scrollTabs)
         footer.addView(bsBtn)
         addView(footer)
-        render()
+
+        buildPersistentTabs(d)
+        renderGrid()
+        syncTabsVisual(scrollToActive = false)
+    }
+
+    override fun onDetachedFromWindow() {
+        gridScroll.animate().cancel()
+        swipeDeck.cleanup()
+        super.onDetachedFromWindow()
+    }
+
+    private fun buildPersistentTabs(d: Float) {
+        tabsRow.removeAllViews()
+        tabButtons.clear()
+        controller.categoryNames().forEach { cat ->
+            val btn = PanelTheme.flatButton(
+                context = context,
+                label = cat,
+                textColor = PanelTheme.sub(tokens),
+                bgColor = 0x00000000,
+                radiusDp = 10f,
+                density = d,
+                textSizeSp = 12f,
+                padHDp = 11,
+                padVDp = 4,
+            ) {
+                val oldIdx = controller.activeCategoryIndex()
+                val newIdx = controller.categoryNames().indexOf(cat)
+                if (newIdx >= 0 && newIdx != oldIdx) {
+                    val dir = if (newIdx > oldIdx) +1 else -1
+                    switchToCategory(cat, direction = dir, withHaptic = false)
+                }
+            }.apply {
+                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(34, d)).apply {
+                    marginEnd = PanelTheme.dp(4, d)
+                }
+            }
+            tabButtons[cat] = btn
+            tabsRow.addView(btn)
+        }
+    }
+
+    private fun switchToCategory(targetCategory: String, direction: Int, withHaptic: Boolean) {
+        controller.selectCategory(targetCategory)
+        if (withHaptic) {
+            runCatching { performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK) }
+        }
+        gridScroll.animate().cancel()
+        gridScroll.scrollTo(0, 0)
+        renderGrid()
+        syncTabsVisual(scrollToActive = true)
+
+        val deckW = swipeDeck.width.toFloat().takeIf { it > 0f } ?: (resources.displayMetrics.widthPixels * 0.9f)
+        gridScroll.translationX = direction * (deckW * 0.24f)
+        gridScroll.alpha = 0.25f
+        gridScroll.animate()
+            .translationX(0f)
+            .alpha(1f)
+            .setDuration(180L)
+            .setInterpolator(TactileSpring.interpolator)
+            .start()
+    }
+
+    private fun syncTabsVisual(scrollToActive: Boolean) {
+        val d = resources.displayMetrics.density
+        val activeCat = controller.activeCategory
+        tabButtons.forEach { (cat, btn) ->
+            val active = cat == activeCat
+            btn.setTextColor(if (active) PanelTheme.accent(tokens) else PanelTheme.sub(tokens))
+            btn.background = PanelTheme.pressableRoundedBg(
+                color = if (active) PanelTheme.accentSoft(tokens) else 0x00000000,
+                radiusDp = 10f,
+                density = d,
+            )
+            btn.setTypeface(null, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        }
+        if (scrollToActive) {
+            val activeBtn = tabButtons[activeCat] ?: return
+            scrollTabs.post {
+                val targetX = (activeBtn.left + activeBtn.width / 2 - scrollTabs.width / 2).coerceAtLeast(0)
+                scrollTabs.smoothScrollTo(targetX, 0)
+            }
+        }
+    }
+
+    fun updateTokens(newTokens: ThemeTokens) {
+        tokens = newTokens
+        val d = resources.displayMetrics.density
+        background = PanelTheme.panelBackground(tokens)
+        bsBtn.setTextColor(PanelTheme.text(tokens))
+        bsBtn.background = PanelTheme.pressableRoundedBg(
+            color = PanelTheme.fnSurface(tokens),
+            radiusDp = 10f,
+            density = d,
+            strokeColor = PanelTheme.border(tokens),
+            strokeWidthDp = 0.5f,
+        )
+        renderGrid()
+        syncTabsVisual(scrollToActive = false)
     }
 
     fun render() {
+        renderGrid()
+        syncTabsVisual(scrollToActive = false)
+    }
+
+    private fun renderGrid() {
         val d = resources.displayMetrics.density
         val isKaomoji = controller.isKaomojiCategory()
         val cols = if (isKaomoji) 3 else 7
@@ -1150,44 +1558,114 @@ class EmojiPanelView(
                 context = context,
                 label = item,
                 textColor = PanelTheme.text(tokens),
-                bgColor = 0x00000000,
-                radiusDp = 6f,
+                bgColor = if (isKaomoji) PanelTheme.surface(tokens) else 0x00000000,
+                radiusDp = 10f,
                 density = d,
-                textSizeSp = if (isKaomoji) 12f else 20f,
+                textSizeSp = if (isKaomoji) 12.5f else 21f,
+                strokeColor = if (isKaomoji) PanelTheme.border(tokens) else null,
+                strokeWidthDp = if (isKaomoji) 0.5f else 0f,
             ) { controller.pressEmoji(item) }
             val lp = GridLayout.LayoutParams(
                 GridLayout.spec(idx / cols),
                 GridLayout.spec(idx % cols, 1f),
             ).apply {
                 width = 0
-                height = PanelTheme.dp(36, d)
+                height = PanelTheme.dp(if (isKaomoji) 40 else 42, d)
+                if (isKaomoji) {
+                    setMargins(PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(2, d), PanelTheme.dp(3, d))
+                }
             }
             grid.addView(cell, lp)
         }
+    }
 
-        tabsRow.removeAllViews()
-        controller.categoryNames().forEach { cat ->
-            val active = cat == controller.activeCategory
-            tabsRow.addView(PanelTheme.flatButton(
-                context = context,
-                label = cat,
-                textColor = if (active) PanelTheme.onAccent(tokens) else PanelTheme.sub(tokens),
-                bgColor = if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
-                radiusDp = 999f,
-                density = d,
-                textSizeSp = 12f,
-                strokeColor = if (active) null else PanelTheme.border(tokens),
-                strokeWidthDp = 0.6f,
-                padHDp = 10,
-                padVDp = 2,
-            ) {
-                controller.selectCategory(cat)
-                render()
-            }.apply {
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
-                    marginEnd = PanelTheme.dp(5, d)
+    private inner class SwipeableEmojiDeck(ctx: Context) : FrameLayout(ctx) {
+        private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop.toFloat()
+        private var downX = 0f
+        private var downY = 0f
+        private var isDraggingHorizontally = false
+        private var velocityTracker: VelocityTracker? = null
+
+        fun cleanup() {
+            velocityTracker?.recycle()
+            velocityTracker = null
+            isDraggingHorizontally = false
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    gridScroll.animate().cancel()
+                    downX = ev.x
+                    downY = ev.y
+                    isDraggingHorizontally = false
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().also { it.addMovement(ev) }
                 }
-            })
+
+                MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(ev)
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.15f) {
+                        isDraggingHorizontally = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        return true
+                    }
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    cleanup()
+                }
+            }
+            return super.onInterceptTouchEvent(ev)
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(ev)
+                    val dx = ev.x - downX
+                    val idx = controller.activeCategoryIndex()
+                    val count = controller.categoryNames().size
+                    val canMove = (dx < 0f && idx < count - 1) || (dx > 0f && idx > 0)
+                    gridScroll.translationX = EmojiSwipeMath.computeDragTranslation(dx, canMove)
+                    gridScroll.alpha = EmojiSwipeMath.computeDragAlpha(dx, width.toFloat(), canMove)
+                    return true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val dx = ev.x - downX
+                    val vx = velocityTracker?.let { vt ->
+                        vt.addMovement(ev)
+                        vt.computeCurrentVelocity(1000)
+                        vt.xVelocity
+                    } ?: 0f
+                    cleanup()
+                    parent?.requestDisallowInterceptTouchEvent(false)
+
+                    val d = resources.displayMetrics.density
+                    val step = if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                        EmojiSwipeMath.resolveSwipeStep(dx, vx, width.toFloat(), d)
+                    } else {
+                        0
+                    }
+                    val names = controller.categoryNames()
+                    val targetIdx = controller.activeCategoryIndex() + step
+                    if (step != 0 && targetIdx in names.indices) {
+                        switchToCategory(names[targetIdx], direction = step, withHaptic = true)
+                    } else {
+                        gridScroll.animate()
+                            .translationX(0f)
+                            .alpha(1f)
+                            .setDuration(160L)
+                            .setInterpolator(TactileSpring.interpolator)
+                            .start()
+                    }
+                    return true
+                }
+            }
+            return isDraggingHorizontally || super.onTouchEvent(ev)
         }
     }
 }
@@ -1195,9 +1673,10 @@ class EmojiPanelView(
 class CursorPanelView(
     context: Context,
     private val controller: CursorPanelController,
-    private val tokens: ThemeTokens,
+    private var tokens: ThemeTokens,
 ) : LinearLayout(context) {
 
+    private val dpadFrame = FrameLayout(context)
     private val dpad = GridLayout(context).apply {
         columnCount = 3
         rowCount = 3
@@ -1212,14 +1691,40 @@ class CursorPanelView(
         orientation = HORIZONTAL
         background = PanelTheme.panelBackground(tokens)
         val pad = PanelTheme.dp(8, d)
-        setPadding(pad, pad, pad, pad)
+        setPadding(pad, PanelTheme.dp(6, d), pad, PanelTheme.dp(6, d))
 
-        dpad.layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1.15f).apply {
-            marginEnd = PanelTheme.dp(8, d)
+        dpadFrame.apply {
+            background = PanelTheme.roundedBg(
+                PanelTheme.railBg(tokens),
+                16f,
+                d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.5f,
+            )
+            val innerPad = PanelTheme.dp(5, d)
+            setPadding(innerPad, innerPad, innerPad, innerPad)
+            layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1.18f).apply {
+                marginEnd = PanelTheme.dp(8, d)
+            }
+            addView(dpad, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         }
         ops.layoutParams = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
-        addView(dpad)
+        addView(dpadFrame)
         addView(ops)
+        render()
+    }
+
+    fun updateTokens(newTokens: ThemeTokens) {
+        tokens = newTokens
+        val d = resources.displayMetrics.density
+        background = PanelTheme.panelBackground(tokens)
+        dpadFrame.background = PanelTheme.roundedBg(
+            PanelTheme.railBg(tokens),
+            16f,
+            d,
+            strokeColor = PanelTheme.border(tokens),
+            strokeWidthDp = 0.5f,
+        )
         render()
     }
 
@@ -1236,7 +1741,12 @@ class CursorPanelView(
             val view: View = if (act == null) {
                 View(context)
             } else {
-                makeBtn(byAction.getValue(act), d)
+                makeBtn(
+                    state = byAction.getValue(act),
+                    d = d,
+                    radiusDp = 10f,
+                    isCenterToggle = act == CursorEditAction.SELECT_TOGGLE,
+                )
             }
             val lp = GridLayout.LayoutParams(
                 GridLayout.spec(idx / 3, 1f),
@@ -1268,25 +1778,41 @@ class CursorPanelView(
                 height = 0
                 setMargins(PanelTheme.dp(3, d), PanelTheme.dp(3, d), PanelTheme.dp(3, d), PanelTheme.dp(3, d))
             }
-            ops.addView(makeBtn(state, d), lp)
+            ops.addView(makeBtn(state, d, radiusDp = 12f), lp)
         }
     }
 
-    private fun makeBtn(state: CursorButtonState, d: Float): Button =
+    private fun makeBtn(
+        state: CursorButtonState,
+        d: Float,
+        radiusDp: Float = 12f,
+        isCenterToggle: Boolean = false,
+    ): Button =
         PanelTheme.flatButton(
             context = context,
             label = state.label,
-            textColor = if (state.active) PanelTheme.onAccent(tokens) else PanelTheme.text(tokens),
-            bgColor = if (state.active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
-            radiusDp = 9f,
+            textColor = when {
+                state.active -> PanelTheme.onAccent(tokens)
+                isCenterToggle -> PanelTheme.accent(tokens)
+                else -> PanelTheme.text(tokens)
+            },
+            bgColor = when {
+                state.active -> PanelTheme.accent(tokens)
+                isCenterToggle -> PanelTheme.accentSoft(tokens)
+                else -> PanelTheme.surface(tokens)
+            },
+            radiusDp = radiusDp,
             density = d,
             textSizeSp = 13f,
-            strokeColor = if (state.active) null else PanelTheme.border(tokens),
-            strokeWidthDp = 0.75f,
+            strokeColor = if (state.active || isCenterToggle) null else PanelTheme.border(tokens),
+            strokeWidthDp = 0.5f,
         ) {
             controller.perform(state.action)
             render()
         }.apply {
+            if (state.active || isCenterToggle) {
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }
             visibility = if (state.visible) View.VISIBLE else View.INVISIBLE
             isEnabled = state.enabled
             alpha = if (state.enabled) 1f else 0.35f
@@ -1301,73 +1827,296 @@ class ClipboardPanelView(
     private val systemClipboardProvider: (() -> String?)? = null,
     private val currentInputTextProvider: (() -> String?)? = null,
     private val onOpenPhraseEditor: (() -> Unit)? = null,
+    private val embedHeaderInTopBar: Boolean = false,
 ) : LinearLayout(context) {
 
-    private val tabsRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+    private val headerRow = LinearLayout(context)
+    private val tabsHost = FrameLayout(context)
+    private var bucketSegmentControl: SpringSegmentedControl? = null
     private val clearBtn = Button(context)
+    private var clearBtnWrapper: FrameLayout? = null
     private var syncBtn: Button? = null
+    private val undoBar = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        visibility = View.GONE
+    }
+    private val undoLabel = TextView(context)
+    private lateinit var undoActionBtn: Button
     private val listContainer = LinearLayout(context).apply { orientation = VERTICAL }
     private var openSwipeCard: View? = null
+    private var confirmClearPending: Boolean = false
+    private val clearConfirmResetRunnable = Runnable {
+        if (confirmClearPending) {
+            confirmClearPending = false
+            applyClearButtonStyle()
+        }
+    }
+    private val undoAutoHideRunnable = Runnable {
+        controller.dismissPendingUndo()
+        updateUndoBar()
+    }
+    private val snapBackInterpolator = DecelerateInterpolator(2.2f)
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(clearConfirmResetRunnable)
+        removeCallbacks(undoAutoHideRunnable)
+        confirmClearPending = false
+        super.onDetachedFromWindow()
+    }
+
+    private fun wrapTouchTarget(
+        child: View,
+        visualHeightDp: Int,
+        minHitHeightDp: Int = 40,
+        d: Float,
+        marginEndDp: Int = 0,
+    ): FrameLayout = FrameLayout(context).apply {
+        layoutParams = LayoutParams(
+            LayoutParams.WRAP_CONTENT,
+            PanelTheme.dp(minHitHeightDp, d),
+        ).apply {
+            if (marginEndDp > 0) marginEnd = PanelTheme.dp(marginEndDp, d)
+        }
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { child.performClick() }
+        addView(
+            child,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                PanelTheme.dp(visualHeightDp, d),
+                Gravity.CENTER_VERTICAL,
+            ),
+        )
+    }
+
+    private fun buildBucketSegment(d: Float) {
+        tabsHost.removeAllViews()
+        val seg = SpringSegmentedControl(
+            context = context,
+            options = listOf(
+                ClipboardBucket.RECENT.name to "最近",
+                ClipboardBucket.PINNED.name to "置顶",
+                ClipboardBucket.FREQUENT.name to "常用",
+            ),
+            initialSelectedKey = controller.activeBucket.name,
+            trackBgColor = PanelTheme.railBg(tokens),
+            thumbBgColor = PanelTheme.surface(tokens),
+            activeTextColor = PanelTheme.accent(tokens),
+            inactiveTextColor = PanelTheme.sub(tokens),
+            thumbStrokeColor = PanelTheme.border(tokens),
+            compact = true,
+            onSelected = { key ->
+                val nextBucket = runCatching { ClipboardBucket.valueOf(key) }.getOrNull() ?: return@SpringSegmentedControl
+                resetClearConfirm()
+                controller.selectBucket(nextBucket)
+                renderListAndActions()
+            },
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                PanelTheme.dp(if (embedHeaderInTopBar) 156 else 166, d),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL or Gravity.START,
+            )
+        }
+        bucketSegmentControl = seg
+        tabsHost.addView(seg)
+    }
+
+    /**
+     * Returns the live segmented-control + sync/clear action bar so the IME TopBar
+     * (candidate strip slot) can host it directly, reclaiming ~48dp for clipboard cards.
+     */
+    fun buildTopBarHeaderStrip(): View {
+        (headerRow.parent as? ViewGroup)?.removeView(headerRow)
+        return headerRow
+    }
+
+    private fun hasClearableItems(): Boolean =
+        if (controller.activeBucket == ClipboardBucket.FREQUENT && controller.usesUnifiedPhraseStore) {
+            controller.listFrequentPhrases().isNotEmpty()
+        } else {
+            controller.listActiveRecords().isNotEmpty()
+        }
+
+    private fun applyClearButtonStyle() {
+        val d = resources.displayMetrics.density
+        val hasItems = hasClearableItems()
+        clearBtn.isEnabled = hasItems || confirmClearPending
+        clearBtn.alpha = if (hasItems || confirmClearPending) 1f else 0.38f
+        if (confirmClearPending) {
+            clearBtn.text = "确认清空?"
+            clearBtn.setTextColor(0xFFFFFFFF.toInt())
+            clearBtn.setTypeface(null, android.graphics.Typeface.BOLD)
+            clearBtn.background = PanelTheme.pressableRoundedBg(
+                color = 0xFFDC2626.toInt(),
+                radiusDp = 10f,
+                density = d,
+            )
+        } else {
+            clearBtn.text = "清空"
+            clearBtn.setTextColor(PanelTheme.sub(tokens))
+            clearBtn.setTypeface(null, android.graphics.Typeface.NORMAL)
+            clearBtn.background = PanelTheme.pressableRoundedBg(
+                color = PanelTheme.surface(tokens),
+                radiusDp = 10f,
+                density = d,
+                strokeColor = PanelTheme.border(tokens),
+                strokeWidthDp = 0.5f,
+            )
+        }
+    }
+
+    private fun resetClearConfirm() {
+        removeCallbacks(clearConfirmResetRunnable)
+        if (confirmClearPending) {
+            confirmClearPending = false
+            applyClearButtonStyle()
+        }
+    }
+
+    private fun updateUndoBar() {
+        val d = resources.displayMetrics.density
+        val entry = controller.pendingUndoEntry()
+        removeCallbacks(undoAutoHideRunnable)
+        if (entry == null) {
+            undoBar.visibility = View.GONE
+            return
+        }
+        undoBar.background = PanelTheme.roundedBg(
+            color = PanelTheme.accentSoft(tokens),
+            radiusDp = 12f,
+            density = d,
+            strokeColor = PanelTheme.accent(tokens),
+            strokeWidthDp = 0.6f,
+        )
+        undoLabel.text = "${entry.summary} · 可撤销"
+        undoLabel.setTextColor(PanelTheme.text(tokens))
+        undoActionBtn.setTextColor(PanelTheme.onAccent(tokens))
+        undoActionBtn.background = PanelTheme.pressableRoundedBg(
+            color = PanelTheme.accent(tokens),
+            radiusDp = 999f,
+            density = d,
+        )
+        undoBar.visibility = View.VISIBLE
+        val remainingMs = controller.remainingUndoMs()
+        if (remainingMs <= 0L) {
+            controller.dismissPendingUndo()
+            undoBar.visibility = View.GONE
+        } else {
+            postDelayed(undoAutoHideRunnable, remainingMs)
+        }
+    }
 
     init {
         val d = resources.displayMetrics.density
         orientation = VERTICAL
         background = PanelTheme.panelBackground(tokens)
-        val pad = PanelTheme.dp(6, d)
-        setPadding(pad, pad, pad, PanelTheme.dp(4, d))
+        val pad = PanelTheme.dp(8, d)
+        setPadding(pad, PanelTheme.dp(if (embedHeaderInTopBar) 4 else 3, d), pad, PanelTheme.dp(5, d))
 
-        val header = LinearLayout(context).apply {
+        val pillVisualH = if (embedHeaderInTopBar) 28 else 32
+        val pillPadH = if (embedHeaderInTopBar) 9 else 11
+        headerRow.apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = PanelTheme.dp(6, d)
+            if (embedHeaderInTopBar) {
+                setPadding(PanelTheme.dp(6, d), 0, 0, 0)
+            } else {
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = PanelTheme.dp(4, d)
+                }
             }
         }
-        header.addView(tabsRow.apply {
-            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        headerRow.addView(tabsHost.apply {
+            layoutParams = LayoutParams(0, PanelTheme.dp(40, d), 1f)
         })
         if (onSyncSystemClipboard != null) {
             val btn = PanelTheme.flatButton(
                 context = context,
-                label = "同步系统",
+                label = "同步",
                 textColor = PanelTheme.accent(tokens),
                 bgColor = PanelTheme.accentSoft(tokens),
-                radiusDp = 6f,
+                radiusDp = 10f,
                 density = d,
                 textSizeSp = 11.5f,
-                padHDp = 9,
+                padHDp = pillPadH,
             ) {
+                resetClearConfirm()
                 onSyncSystemClipboard.invoke()
-                render()
+                renderListAndActions()
             }.apply {
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
-                    marginEnd = PanelTheme.dp(5, d)
-                }
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
             }
             syncBtn = btn
-            header.addView(btn)
+            headerRow.addView(wrapTouchTarget(btn, visualHeightDp = pillVisualH, minHitHeightDp = 40, d = d, marginEndDp = 4))
         }
         clearBtn.apply {
             PanelTheme.applyFlatStyle(this)
-            text = "清空"
             textSize = 11.5f
-            setTextColor(PanelTheme.sub(tokens))
-            background = PanelTheme.roundedBg(
-                PanelTheme.surface(tokens),
-                6f,
-                d,
-                strokeColor = PanelTheme.border(tokens),
-                strokeWidthDp = 0.75f,
-            )
-            setPadding(PanelTheme.dp(10, d), 0, PanelTheme.dp(10, d), 0)
-            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d))
+            setPadding(PanelTheme.dp(pillPadH, d), 0, PanelTheme.dp(pillPadH, d), 0)
             setOnClickListener {
-                controller.clearActiveBucket()
-                render()
+                if (!hasClearableItems()) {
+                    resetClearConfirm()
+                    return@setOnClickListener
+                }
+                if (!confirmClearPending) {
+                    confirmClearPending = true
+                    applyClearButtonStyle()
+                    removeCallbacks(clearConfirmResetRunnable)
+                    postDelayed(clearConfirmResetRunnable, 3_000L)
+                } else {
+                    resetClearConfirm()
+                    controller.clearActiveBucket()
+                    renderListAndActions()
+                }
             }
         }
-        header.addView(clearBtn)
-        addView(header)
+        applyClearButtonStyle()
+        val wrappedClear = wrapTouchTarget(clearBtn, visualHeightDp = pillVisualH, minHitHeightDp = 40, d = d, marginEndDp = if (embedHeaderInTopBar) 2 else 0)
+        clearBtnWrapper = wrappedClear
+        headerRow.addView(wrappedClear)
+        if (!embedHeaderInTopBar) {
+            addView(headerRow)
+        }
+
+        undoBar.apply {
+            setPadding(PanelTheme.dp(12, d), PanelTheme.dp(6, d), PanelTheme.dp(8, d), PanelTheme.dp(6, d))
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = PanelTheme.dp(6, d)
+            }
+        }
+        undoLabel.apply {
+            textSize = 12f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = PanelTheme.dp(8, d)
+            }
+        }
+        undoActionBtn = PanelTheme.flatButton(
+            context = context,
+            label = "撤销",
+            textColor = PanelTheme.onAccent(tokens),
+            bgColor = PanelTheme.accent(tokens),
+            radiusDp = 999f,
+            density = d,
+            textSizeSp = 11.5f,
+            padHDp = 12,
+        ) {
+            if (controller.undoLastDelete()) {
+                renderListAndActions()
+            } else {
+                updateUndoBar()
+            }
+        }.apply {
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d))
+        }
+        undoBar.addView(undoLabel)
+        undoBar.addView(undoActionBtn)
+        addView(undoBar)
 
         val scroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
@@ -1375,7 +2124,8 @@ class ClipboardPanelView(
             addView(listContainer)
         }
         addView(scroll)
-        render()
+        buildBucketSegment(d)
+        renderListAndActions()
     }
 
     fun updateTokens(newTokens: ThemeTokens) {
@@ -1384,65 +2134,35 @@ class ClipboardPanelView(
         background = PanelTheme.panelBackground(tokens)
         syncBtn?.apply {
             setTextColor(PanelTheme.accent(tokens))
-            background = PanelTheme.roundedBg(PanelTheme.accentSoft(tokens), 6f, d)
+            background = PanelTheme.pressableRoundedBg(PanelTheme.accentSoft(tokens), 10f, d)
         }
-        clearBtn.apply {
-            setTextColor(PanelTheme.sub(tokens))
-            background = PanelTheme.roundedBg(
-                PanelTheme.surface(tokens),
-                6f,
-                d,
-                strokeColor = PanelTheme.border(tokens),
-                strokeWidthDp = 0.75f,
-            )
-        }
-        render()
+        buildBucketSegment(d)
+        applyClearButtonStyle()
+        renderListAndActions()
     }
 
     fun render() {
+        bucketSegmentControl?.selectKey(controller.activeBucket.name, animate = false)
+        renderListAndActions()
+    }
+
+    private fun renderListAndActions() {
         val d = resources.displayMetrics.density
         openSwipeCard = null
-        tabsRow.removeAllViews()
-        val bucketLabels = listOf(
-            ClipboardBucket.RECENT to "最近",
-            ClipboardBucket.PINNED to "置顶",
-            ClipboardBucket.FREQUENT to "常用",
-        )
-        bucketLabels.forEach { (bucket, label) ->
-            val active = bucket == controller.activeBucket
-            tabsRow.addView(PanelTheme.flatButton(
-                context = context,
-                label = label,
-                textColor = if (active) PanelTheme.onAccent(tokens) else PanelTheme.sub(tokens),
-                bgColor = if (active) PanelTheme.accent(tokens) else PanelTheme.surface(tokens),
-                radiusDp = 999f,
-                density = d,
-                textSizeSp = 12f,
-                strokeColor = if (active) null else PanelTheme.border(tokens),
-                strokeWidthDp = 0.6f,
-                padHDp = 10,
-                padVDp = 2,
-            ) {
-                controller.selectBucket(bucket)
-                render()
-            }.apply {
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
-                    marginEnd = PanelTheme.dp(5, d)
-                }
-            })
-        }
 
         val isUnifiedFrequent = controller.activeBucket == ClipboardBucket.FREQUENT && controller.usesUnifiedPhraseStore
-        clearBtn.visibility = if (isUnifiedFrequent) View.GONE else View.VISIBLE
+        clearBtnWrapper?.visibility = if (isUnifiedFrequent) View.GONE else View.VISIBLE
+        applyClearButtonStyle()
+        updateUndoBar()
 
         listContainer.removeAllViews()
         if (!controller.canPresentInternalHistory()) {
             listContainer.addView(TextView(context).apply {
-                text = "当前隐私/敏感框已禁用内部剪贴板历史呈现"
+                text = "当前密码或隐私框已暂停展示剪贴板历史"
                 textSize = 12.5f
                 gravity = Gravity.CENTER
                 setTextColor(PanelTheme.sub(tokens))
-                setPadding(0, PanelTheme.dp(24, d), 0, PanelTheme.dp(24, d))
+                setPadding(0, PanelTheme.dp(28, d), 0, PanelTheme.dp(28, d))
             })
             return
         }
@@ -1455,11 +2175,16 @@ class ClipboardPanelView(
         val records = controller.listActiveRecords()
         if (records.isEmpty()) {
             listContainer.addView(TextView(context).apply {
-                text = "剪贴板为空\n提示：条目左划删除 · 右划加入常用"
-                textSize = 12f
+                text = if (controller.activeBucket == ClipboardBucket.PINNED) {
+                    "暂无置顶记录\n点击条目右侧「置顶」即可常驻保留"
+                } else {
+                    "剪贴板暂无记录\n左划删除 · 右划加入常用短语"
+                }
+                textSize = 12.5f
+                setLineSpacing(0f, 1.38f)
                 gravity = Gravity.CENTER
                 setTextColor(PanelTheme.sub(tokens))
-                setPadding(0, PanelTheme.dp(24, d), 0, PanelTheme.dp(24, d))
+                setPadding(PanelTheme.dp(12, d), PanelTheme.dp(32, d), PanelTheme.dp(12, d), PanelTheme.dp(32, d))
             })
             return
         }
@@ -1468,37 +2193,60 @@ class ClipboardPanelView(
             val card = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = PanelTheme.roundedBg(
+                background = PanelTheme.pressableRoundedBg(
                     PanelTheme.surface(tokens),
-                    10f,
+                    14f,
                     d,
                     strokeColor = PanelTheme.border(tokens),
-                    strokeWidthDp = 0.6f,
+                    strokeWidthDp = 0.5f,
                 )
-                setPadding(PanelTheme.dp(10, d), PanelTheme.dp(8, d), PanelTheme.dp(10, d), PanelTheme.dp(8, d))
+                setPadding(PanelTheme.dp(12, d), PanelTheme.dp(8, d), PanelTheme.dp(10, d), PanelTheme.dp(8, d))
             }
-            val textView = TextView(context).apply {
-                text = if (record.isSensitive) "🛡 ${record.text}" else record.text
-                textSize = 12.5f
-                maxLines = 2
-                setTextColor(PanelTheme.text(tokens))
+            val textCol = LinearLayout(context).apply {
+                orientation = VERTICAL
                 layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = PanelTheme.dp(6, d)
+                    marginEnd = PanelTheme.dp(8, d)
                 }
             }
-            val actions = LinearLayout(context).apply { orientation = HORIZONTAL }
+            if (record.isSensitive) {
+                textCol.addView(TextView(context).apply {
+                    text = "隐私脱敏"
+                    textSize = 10f
+                    setTypeface(null, android.graphics.Typeface.BOLD)
+                    setTextColor(PanelTheme.accent(tokens))
+                    setPadding(PanelTheme.dp(6, d), PanelTheme.dp(1, d), PanelTheme.dp(6, d), PanelTheme.dp(1, d))
+                    background = PanelTheme.roundedBg(PanelTheme.accentSoft(tokens), 999f, d)
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = PanelTheme.dp(3, d)
+                    }
+                })
+            }
+            val textView = TextView(context).apply {
+                text = record.text
+                textSize = 13.5f
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setLineSpacing(0f, 1.32f)
+                setTextColor(PanelTheme.text(tokens))
+            }
+            textCol.addView(textView)
+
+            val actions = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             if (!record.isSensitive) {
-                actions.addView(makeMiniBtn("💥 炸", highlighted = true, d) { controller.launchBigBang(record) })
+                actions.addView(makeMiniBtn("炸词", highlighted = true, d) { controller.launchBigBang(record) })
             }
             actions.addView(makeMiniBtn(
-                if (record.bucket == ClipboardBucket.PINNED) "已顶" else "置顶",
+                if (record.bucket == ClipboardBucket.PINNED) "已置顶" else "置顶",
                 highlighted = record.bucket == ClipboardBucket.PINNED,
                 d,
             ) {
                 controller.togglePin(record)
-                render()
+                renderListAndActions()
             })
-            card.addView(textView)
+            card.addView(textCol)
             card.addView(actions)
 
             val swipeRow = buildSwipeRow(
@@ -1508,11 +2256,11 @@ class ClipboardPanelView(
                 onTap = { controller.commitRecord(record) },
                 onRightSwipeAddFrequent = {
                     controller.addRecordToFrequent(record)
-                    render()
+                    renderListAndActions()
                 },
                 onDeleteClick = {
                     controller.deleteRecord(record.id)
-                    render()
+                    renderListAndActions()
                 },
             )
             listContainer.addView(swipeRow)
@@ -1523,17 +2271,19 @@ class ClipboardPanelView(
         val addRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = PanelTheme.dp(6, d)
+                bottomMargin = PanelTheme.dp(7, d)
             }
         }
         addRow.addView(PanelTheme.flatButton(
             context = context,
             label = "+ 存剪贴板",
-            textColor = PanelTheme.accent(tokens),
-            bgColor = PanelTheme.accentSoft(tokens),
-            radiusDp = 8f,
+            textColor = PanelTheme.text(tokens),
+            bgColor = PanelTheme.surface(tokens),
+            radiusDp = 10f,
             density = d,
             textSizeSp = 11.5f,
+            strokeColor = PanelTheme.border(tokens),
+            strokeWidthDp = 0.5f,
             padHDp = 6,
         ) {
             val clip = systemClipboardProvider?.invoke()?.trim().orEmpty()
@@ -1541,11 +2291,11 @@ class ClipboardPanelView(
                 android.widget.Toast.makeText(context, "系统剪贴板为空", android.widget.Toast.LENGTH_SHORT).show()
             } else {
                 controller.addFrequentPhrase(clip)
-                render()
+                renderListAndActions()
             }
         }.apply {
-            layoutParams = LayoutParams(0, PanelTheme.dp(30, d), 1f).apply {
-                marginEnd = PanelTheme.dp(4, d)
+            layoutParams = LayoutParams(0, PanelTheme.dp(34, d), 1f).apply {
+                marginEnd = PanelTheme.dp(5, d)
             }
         })
         addRow.addView(PanelTheme.flatButton(
@@ -1553,11 +2303,11 @@ class ClipboardPanelView(
             label = "+ 存当前输入",
             textColor = PanelTheme.text(tokens),
             bgColor = PanelTheme.surface(tokens),
-            radiusDp = 8f,
+            radiusDp = 10f,
             density = d,
             textSizeSp = 11.5f,
             strokeColor = PanelTheme.border(tokens),
-            strokeWidthDp = 0.7f,
+            strokeWidthDp = 0.5f,
             padHDp = 6,
         ) {
             val draft = currentInputTextProvider?.invoke()?.trim().orEmpty()
@@ -1565,27 +2315,28 @@ class ClipboardPanelView(
                 android.widget.Toast.makeText(context, "当前输入框为空", android.widget.Toast.LENGTH_SHORT).show()
             } else {
                 controller.addFrequentPhrase(draft)
-                render()
+                renderListAndActions()
             }
         }.apply {
-            layoutParams = LayoutParams(0, PanelTheme.dp(30, d), 1f).apply {
-                marginEnd = if (onOpenPhraseEditor != null) PanelTheme.dp(4, d) else 0
+            layoutParams = LayoutParams(0, PanelTheme.dp(34, d), 1f).apply {
+                marginEnd = if (onOpenPhraseEditor != null) PanelTheme.dp(5, d) else 0
             }
         })
         if (onOpenPhraseEditor != null) {
             addRow.addView(PanelTheme.flatButton(
                 context = context,
-                label = "✎ 自定义",
-                textColor = 0xFFFFFFFF.toInt(),
+                label = "自定义",
+                textColor = PanelTheme.onAccent(tokens),
                 bgColor = PanelTheme.accent(tokens),
-                radiusDp = 8f,
+                radiusDp = 10f,
                 density = d,
                 textSizeSp = 11.5f,
-                padHDp = 8,
+                padHDp = 12,
             ) {
                 onOpenPhraseEditor.invoke()
             }.apply {
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(34, d))
             })
         }
         listContainer.addView(addRow)
@@ -1594,10 +2345,11 @@ class ClipboardPanelView(
         if (phrases.isEmpty()) {
             listContainer.addView(TextView(context).apply {
                 text = "暂无常用短语\n可从「最近」右划添加，或点击上方按钮自定义"
-                textSize = 12f
+                textSize = 12.5f
+                setLineSpacing(0f, 1.38f)
                 gravity = Gravity.CENTER
                 setTextColor(PanelTheme.sub(tokens))
-                setPadding(0, PanelTheme.dp(20, d), 0, PanelTheme.dp(20, d))
+                setPadding(PanelTheme.dp(12, d), PanelTheme.dp(24, d), PanelTheme.dp(12, d), PanelTheme.dp(24, d))
             })
             return
         }
@@ -1606,19 +2358,21 @@ class ClipboardPanelView(
             val card = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = PanelTheme.roundedBg(
+                background = PanelTheme.pressableRoundedBg(
                     PanelTheme.surface(tokens),
-                    10f,
+                    14f,
                     d,
                     strokeColor = PanelTheme.border(tokens),
-                    strokeWidthDp = 0.6f,
+                    strokeWidthDp = 0.5f,
                 )
-                setPadding(PanelTheme.dp(11, d), PanelTheme.dp(9, d), PanelTheme.dp(11, d), PanelTheme.dp(9, d))
+                setPadding(PanelTheme.dp(12, d), PanelTheme.dp(11, d), PanelTheme.dp(12, d), PanelTheme.dp(11, d))
             }
             card.addView(TextView(context).apply {
                 text = phrase
-                textSize = 12.5f
+                textSize = 13.5f
                 maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setLineSpacing(0f, 1.32f)
                 setTextColor(PanelTheme.text(tokens))
                 layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
             })
@@ -1630,7 +2384,7 @@ class ClipboardPanelView(
                 onRightSwipeAddFrequent = {},
                 onDeleteClick = {
                     controller.deleteFrequentPhrase(phrase)
-                    render()
+                    renderListAndActions()
                 },
             )
             listContainer.addView(swipeRow)
@@ -1650,9 +2404,9 @@ class ClipboardPanelView(
         val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
         val row = android.widget.FrameLayout(context).apply {
-            background = PanelTheme.roundedBg(PanelTheme.fnSurface(tokens), 10f, d)
+            background = PanelTheme.roundedBg(PanelTheme.fnSurface(tokens), 14f, d)
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = PanelTheme.dp(6, d)
+                bottomMargin = PanelTheme.dp(7, d)
             }
             clipChildren = true
             clipToOutline = true
@@ -1709,6 +2463,7 @@ class ClipboardPanelView(
             v.animate()
                 .translationX(targetTx)
                 .setDuration(durationMs)
+                .setInterpolator(snapBackInterpolator)
                 .withEndAction { syncRevealVisibility(v.translationX) }
                 .start()
         }
@@ -1725,18 +2480,24 @@ class ClipboardPanelView(
                         val prev = openSwipeCard
                         openSwipeCard = null
                         prev?.animate()?.cancel()
-                        prev?.animate()?.translationX(0f)?.setDuration(140)?.withEndAction {
-                            if (prev.translationX == 0f) {
-                                (prev.parent as? android.widget.FrameLayout)?.let { prevRow ->
-                                    for (i in 0 until prevRow.childCount) {
-                                        val child = prevRow.getChildAt(i)
-                                        if (child !== prev) child.visibility = View.INVISIBLE
+                        prev?.animate()
+                            ?.translationX(0f)
+                            ?.setDuration(190)
+                            ?.setInterpolator(snapBackInterpolator)
+                            ?.withEndAction {
+                                if (prev.translationX == 0f) {
+                                    (prev.parent as? android.widget.FrameLayout)?.let { prevRow ->
+                                        for (i in 0 until prevRow.childCount) {
+                                            val child = prevRow.getChildAt(i)
+                                            if (child !== prev) child.visibility = View.INVISIBLE
+                                        }
                                     }
                                 }
-                            }
-                        }?.start()
+                            }?.start()
                     }
                     v.animate().cancel()
+                    v.drawableHotspotChanged(ev.x, ev.y)
+                    v.isPressed = true
                     downX = ev.rawX
                     downY = ev.rawY
                     startTx = v.translationX
@@ -1749,6 +2510,7 @@ class ClipboardPanelView(
                     val dy = ev.rawY - downY
                     if (!draggingH && kotlin.math.abs(dx) > touchSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.15f) {
                         draggingH = true
+                        v.isPressed = false
                         v.parent?.requestDisallowInterceptTouchEvent(true)
                     }
                     if (draggingH) {
@@ -1762,21 +2524,22 @@ class ClipboardPanelView(
                 }
 
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    v.isPressed = false
                     v.parent?.requestDisallowInterceptTouchEvent(false)
                     if (draggingH) {
                         val tx = v.translationX
                         when {
                             enableRightAddFrequent && tx >= addTriggerPx -> {
-                                animateCardTo(v, 0f, 160)
+                                animateCardTo(v, 0f, 190)
                                 openSwipeCard = null
                                 onRightSwipeAddFrequent()
                             }
                             tx <= -deleteWidthPx * 0.45f -> {
-                                animateCardTo(v, -deleteWidthPx, 150)
+                                animateCardTo(v, -deleteWidthPx, 175)
                                 openSwipeCard = v
                             }
                             else -> {
-                                animateCardTo(v, 0f, 150)
+                                animateCardTo(v, 0f, 190)
                                 if (openSwipeCard === v) openSwipeCard = null
                             }
                         }
@@ -1785,7 +2548,7 @@ class ClipboardPanelView(
                     }
                     if (ev.actionMasked == android.view.MotionEvent.ACTION_UP) {
                         if (kotlin.math.abs(v.translationX) > 4f) {
-                            animateCardTo(v, 0f, 140)
+                            animateCardTo(v, 0f, 180)
                             if (openSwipeCard === v) openSwipeCard = null
                         } else {
                             onTap()
@@ -1814,14 +2577,15 @@ class ClipboardPanelView(
             label = label,
             textColor = if (highlighted) PanelTheme.accent(tokens) else PanelTheme.sub(tokens),
             bgColor = if (highlighted) PanelTheme.accentSoft(tokens) else PanelTheme.bg(tokens),
-            radiusDp = 6f,
+            radiusDp = 8f,
             density = d,
-            textSizeSp = 11f,
-            padHDp = 7,
+            textSizeSp = 11.5f,
+            padHDp = 9,
             onClick = onClick,
         ).apply {
-            layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, PanelTheme.dp(26, d)).apply {
-                marginStart = PanelTheme.dp(4, d)
+            if (highlighted) setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, PanelTheme.dp(28, d)).apply {
+                marginStart = PanelTheme.dp(5, d)
             }
         }
 }

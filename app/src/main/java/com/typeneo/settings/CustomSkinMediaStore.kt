@@ -3,9 +3,12 @@ package com.typeneo.settings
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -20,12 +23,14 @@ data class ImportedBgResult(
 )
 
 object CustomSkinMediaStore {
+    private const val TAG = "CustomSkinMediaStore"
     private const val DIR_NAME = "skins"
     private const val FILE_BG = "custom_bg.jpg"
     private const val FILE_FLOAT_ICON = "custom_float_icon.png"
     private const val MAX_BG_EDGE_PX = 1280
     private const val FLOAT_ICON_DECODE_MAX_PX = 512
     private const val FLOAT_ICON_OUTPUT_PX = 192
+    private const val MAX_IMPORT_BYTES = 48L * 1024L * 1024L
 
     fun skinsDir(context: Context): File = File(context.filesDir, DIR_NAME)
 
@@ -50,32 +55,17 @@ object CustomSkinMediaStore {
         uri: Uri,
     ): Result<ImportedBgResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val resolver = context.contentResolver
-            val orientation = resolver.openInputStream(uri)?.use { stream ->
-                runCatching {
-                    ExifInterface(stream).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL,
-                    )
-                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-            } ?: ExifInterface.ORIENTATION_NORMAL
-
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            resolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            } ?: error("无法读取所选图片")
-            require(bounds.outWidth > 0 && bounds.outHeight > 0) { "图片格式无效" }
-
-            val sample = computeSampleSize(bounds.outWidth, bounds.outHeight, MAX_BG_EDGE_PX)
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }
-            val raw = resolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, decodeOpts)
-            } ?: error("图片解码失败")
-
-            val oriented = applyExifRotation(raw, orientation)
+            val decoded = decodeImageFromUri(
+                context = context,
+                uri = uri,
+                maxEdgePx = MAX_BG_EDGE_PX,
+                preferredConfig = Bitmap.Config.RGB_565,
+                missingError = "无法读取所选图片",
+                invalidFormatError = "图片格式无效",
+                decodeError = "图片解码失败",
+            )
+            val raw = decoded.bitmap
+            val oriented = if (decoded.exifApplied) raw else applyExifRotation(raw, decoded.orientation)
             val scaled = scaleDownIfNeeded(oriented, MAX_BG_EDGE_PX)
             val avgLuma = sampleBitmapLuminance(scaled)
 
@@ -94,6 +84,8 @@ object CustomSkinMediaStore {
             if (!raw.isRecycled) raw.recycle()
 
             ImportedBgResult(file = outFile, avgLuma = avgLuma)
+        }.onFailure { e ->
+            runCatching { Log.w(TAG, "importKeyboardBackground failed: ${e.message}", e) }
         }
     }
 
@@ -118,31 +110,17 @@ object CustomSkinMediaStore {
         uri: Uri,
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            val resolver = context.contentResolver
-            val orientation = resolver.openInputStream(uri)?.use { stream ->
-                runCatching {
-                    ExifInterface(stream).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL,
-                    )
-                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-            } ?: ExifInterface.ORIENTATION_NORMAL
-
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            resolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            } ?: error("无法读取所选图标")
-            require(bounds.outWidth > 0 && bounds.outHeight > 0) { "图标格式无效" }
-
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, FLOAT_ICON_DECODE_MAX_PX)
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val raw = resolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, decodeOpts)
-            } ?: error("图标解码失败")
-
-            val oriented = applyExifRotation(raw, orientation)
+            val decoded = decodeImageFromUri(
+                context = context,
+                uri = uri,
+                maxEdgePx = FLOAT_ICON_DECODE_MAX_PX,
+                preferredConfig = Bitmap.Config.ARGB_8888,
+                missingError = "无法读取所选图标",
+                invalidFormatError = "图标格式无效",
+                decodeError = "图标解码失败",
+            )
+            val raw = decoded.bitmap
+            val oriented = if (decoded.exifApplied) raw else applyExifRotation(raw, decoded.orientation)
             val side = min(oriented.width, oriented.height).coerceAtLeast(1)
             val cropX = (oriented.width - side) / 2
             val cropY = (oriented.height - side) / 2
@@ -169,6 +147,99 @@ object CustomSkinMediaStore {
             if (!raw.isRecycled) raw.recycle()
 
             outFile
+        }.onFailure { e ->
+            runCatching { Log.w(TAG, "importFloatIcon failed: ${e.message}", e) }
+        }
+    }
+
+    private data class DecodedUriBitmap(
+        val bitmap: Bitmap,
+        val orientation: Int,
+        val exifApplied: Boolean,
+    )
+
+    /**
+     * Stages the picked [uri] once into app cache, then decodes safely via [BitmapFactory]
+     * (never relying on the null return value of `inJustDecodeBounds = true`) with an API 28+
+     * [ImageDecoder] fallback for modern 10-bit HEIF/HEIC/AVIF/Ultra-HDR photos.
+     */
+    private fun decodeImageFromUri(
+        context: Context,
+        uri: Uri,
+        maxEdgePx: Int,
+        preferredConfig: Bitmap.Config,
+        missingError: String,
+        invalidFormatError: String,
+        decodeError: String,
+    ): DecodedUriBitmap {
+        val resolver = context.contentResolver
+        val tempFile = File(context.cacheDir, "skin_import_${System.nanoTime()}.tmp")
+        try {
+            val input = resolver.openInputStream(uri) ?: error(missingError)
+            input.use { src ->
+                FileOutputStream(tempFile).use { dst ->
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = src.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        require(total <= MAX_IMPORT_BYTES) { "图片文件过大（上限 48MB）" }
+                        dst.write(buf, 0, read)
+                    }
+                    dst.flush()
+                }
+            }
+            require(tempFile.length() > 0L) { missingError }
+
+            val orientation = runCatching {
+                ExifInterface(tempFile.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(tempFile.absolutePath, bounds)
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                val sample = computeSampleSize(bounds.outWidth, bounds.outHeight, maxEdgePx)
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = preferredConfig
+                }
+                val bmp = BitmapFactory.decodeFile(tempFile.absolutePath, decodeOpts)
+                if (bmp != null) {
+                    return DecodedUriBitmap(bitmap = bmp, orientation = orientation, exifApplied = false)
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val fallback = runCatching {
+                    val source = ImageDecoder.createSource(tempFile)
+                    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        val w = info.size.width
+                        val h = info.size.height
+                        if (w > 0 && h > 0) {
+                            decoder.setTargetSampleSize(computeSampleSize(w, h, maxEdgePx))
+                        }
+                    }
+                }.getOrNull()
+                if (fallback != null) {
+                    return DecodedUriBitmap(
+                        bitmap = fallback,
+                        orientation = ExifInterface.ORIENTATION_NORMAL,
+                        exifApplied = true,
+                    )
+                }
+            }
+
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                error(invalidFormatError)
+            }
+            error(decodeError)
+        } finally {
+            runCatching { if (tempFile.exists()) tempFile.delete() }
         }
     }
 
@@ -191,7 +262,7 @@ object CustomSkinMediaStore {
         runCatching { floatIconFile(context).delete() }
     }
 
-    private fun computeSampleSize(width: Int, height: Int, maxEdge: Int): Int {
+    internal fun computeSampleSize(width: Int, height: Int, maxEdge: Int): Int {
         var sample = 1
         var longest = max(width, height)
         while (longest / 2 >= maxEdge) {

@@ -661,11 +661,29 @@ class TypeNeoAppGraph private constructor(appContext: Context) {
         )
     }
 
+    private val capsuleHapticDriver: com.typeneo.ime.panels.AndroidKeyFeedbackDriver by lazy {
+        com.typeneo.ime.panels.AndroidKeyFeedbackDriver(
+            context = appCtx,
+            soundVolumeProvider = { extraPrefsStore.soundVolume.value },
+            hapticStrengthProvider = { extraPrefsStore.hapticStrength.value },
+        )
+    }
+
     val meetingFloatController: com.typeneo.ime.capsule.FloatCapsuleController by lazy {
         com.typeneo.ime.capsule.FloatCapsuleController(
             prefStore = prefStore,
             permissionProxy = com.typeneo.ime.host.PermissionProxyActivity.AndroidPermissionProxy(appCtx),
-            overlayHost = com.typeneo.ime.capsule.AndroidFloatOverlayHost(appCtx),
+            overlayHost = com.typeneo.ime.capsule.AndroidFloatOverlayHost(
+                context = appCtx,
+                onTapHaptic = {
+                    if (prefStore.prefs.value.vibrateOn) {
+                        capsuleHapticDriver.performClickHaptic(com.typeneo.ime.panels.KeyFeedbackKind.MODIFIER)
+                    }
+                },
+                initialSkinProvider = {
+                    com.typeneo.settings.KeyboardSkinCatalog.byId(extraPrefsStore.skinId.value)
+                },
+            ),
             onCapsuleClick = { meetingOverlayPanel.toggle() },
         )
     }

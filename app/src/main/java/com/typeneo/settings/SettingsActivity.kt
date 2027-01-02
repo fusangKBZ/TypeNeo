@@ -40,7 +40,9 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.typeneo.ai.AiConfigCryptoPortability
@@ -219,6 +221,7 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var updateManager: AppUpdateManager
 
     private var currentRoute: SettingsViewRoute = SettingsViewRoute.OVERVIEW
+    private val routeBackStack = ArrayDeque<SettingsViewRoute>()
     private var silentUpdateCheckTriggered: Boolean = false
     private var latestUpdateReleaseInfo: UpdateReleaseInfo? = null
     private var pendingAiConfigExportPassword: CharArray? = null
@@ -231,6 +234,18 @@ class SettingsActivity : AppCompatActivity() {
     private var isDailyHotwordsBusy: Boolean = false
     private var showDiagnosticsExpanded: Boolean = false
     private var showAdvancedPacksExpanded: Boolean = false
+    private var showAdvancedInputExpanded: Boolean = false
+    private var lastSystemBarsInsets: Insets = Insets.NONE
+    private var shellInitialized: Boolean = false
+    private var baseHeaderPadL: Int = 0
+    private var baseHeaderPadT: Int = 0
+    private var baseHeaderPadR: Int = 0
+    private var baseHeaderPadB: Int = 0
+    private var baseHeaderMinH: Int = 0
+    private lateinit var headerDividerView: View
+    private lateinit var contentHost: FrameLayout
+    private var outgoingPageView: View? = null
+    private var activeScrollListener: android.view.ViewTreeObserver.OnScrollChangedListener? = null
     private data class PackProgressViews(
         val progressBar: android.widget.ProgressBar,
         val statusText: android.widget.TextView,
@@ -375,7 +390,9 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         TypeNeoAppGraph.ensureSettingsInstalled(applicationContext)
+        applySystemBarAppearance(currentTheme())
 
         overviewController = OverviewSettingsController(
             prefStore = SettingsDependencies.prefStore,
@@ -427,8 +444,7 @@ class SettingsActivity : AppCompatActivity() {
                 statusFlow.collect { status ->
                     if (status != lastStatus) {
                         lastStatus = status
-                        if ((currentRoute == SettingsViewRoute.OVERVIEW ||
-                                currentRoute == SettingsViewRoute.KEYBOARD_UX ||
+                        if ((currentRoute == SettingsViewRoute.KEYBOARD_UX ||
                                 currentRoute == SettingsViewRoute.PRIVACY_AND_DIAG) &&
                             !isFinishing && !isDestroyed
                         ) {
@@ -463,13 +479,22 @@ class SettingsActivity : AppCompatActivity() {
                 .build(),
         )
 
-        savedInstanceState?.getString(STATE_CURRENT_ROUTE)?.let { raw ->
-            currentRoute = runCatching { SettingsViewRoute.valueOf(raw) }
-                .getOrDefault(SettingsViewRoute.OVERVIEW)
-        }
-        intent?.getStringExtra(EXTRA_INITIAL_ROUTE)?.let { raw ->
-            currentRoute = runCatching { SettingsViewRoute.valueOf(raw) }
-                .getOrDefault(SettingsViewRoute.OVERVIEW)
+        if (savedInstanceState != null) {
+            savedInstanceState.getString(STATE_CURRENT_ROUTE)?.let { raw ->
+                currentRoute = runCatching { SettingsViewRoute.valueOf(raw) }
+                    .getOrDefault(SettingsViewRoute.OVERVIEW)
+            }
+            savedInstanceState.getStringArrayList(STATE_ROUTE_BACK_STACK)?.let { stackNames ->
+                routeBackStack.clear()
+                stackNames.forEach { raw ->
+                    runCatching { SettingsViewRoute.valueOf(raw) }.getOrNull()?.let { routeBackStack.addLast(it) }
+                }
+            }
+        } else {
+            intent?.getStringExtra(EXTRA_INITIAL_ROUTE)?.let { raw ->
+                currentRoute = runCatching { SettingsViewRoute.valueOf(raw) }
+                    .getOrDefault(SettingsViewRoute.OVERVIEW)
+            }
         }
         pendingScrollToSection = intent?.getStringExtra(EXTRA_SCROLL_TO_SECTION)
 
@@ -482,12 +507,16 @@ class SettingsActivity : AppCompatActivity() {
             },
         )
 
-        renderCurrentRoute()
+        renderCurrentRoute(preserveScroll = false, transitionDir = 0)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_CURRENT_ROUTE, currentRoute.name)
+        outState.putStringArrayList(
+            STATE_ROUTE_BACK_STACK,
+            ArrayList(routeBackStack.map { it.name }),
+        )
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -502,18 +531,32 @@ class SettingsActivity : AppCompatActivity() {
         if (nextRoute == null && section == null) return
         activeReauthDialog?.dismiss()
         activeReauthDialog = null
-        if (nextRoute != null) {
+        if (nextRoute != null && nextRoute != currentRoute) {
+            if (nextRoute == SettingsViewRoute.OVERVIEW) {
+                routeBackStack.clear()
+            } else {
+                routeBackStack.addLast(currentRoute)
+            }
             currentRoute = nextRoute
         }
-        renderCurrentRoute(preserveScroll = false)
+        renderCurrentRoute(preserveScroll = false, transitionDir = 0)
     }
 
     override fun onResume() {
         super.onResume()
-        if ((currentRoute == SettingsViewRoute.KEYBOARD_UX || currentThemeKey() != lastRenderedThemeKey) &&
-            !isFinishing && !isDestroyed
-        ) {
-            renderCurrentRoute(preserveScroll = true)
+        if (!isFinishing && !isDestroyed) {
+            if (currentRoute == SettingsViewRoute.KEYBOARD_UX || currentThemeKey() != lastRenderedThemeKey) {
+                renderCurrentRoute(preserveScroll = true)
+            } else {
+                applySystemBarAppearance(currentTheme())
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && !isFinishing && !isDestroyed) {
+            applySystemBarAppearance(currentTheme())
         }
     }
 
@@ -529,6 +572,9 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        outgoingPageView?.animate()?.cancel()
+        outgoingPageView = null
+        detachActiveScrollListener()
         previewFeedbackDriver?.release()
         previewFeedbackDriver = null
         activeReauthDialog?.dismiss()
@@ -564,39 +610,178 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun navigateTo(route: SettingsViewRoute) {
         activeScrollView?.let { routeScrollY[currentRoute] = it.scrollY }
-        currentRoute = route
-        renderCurrentRoute(preserveScroll = true)
+        if (route != currentRoute) {
+            routeBackStack.addLast(currentRoute)
+            currentRoute = route
+            renderCurrentRoute(preserveScroll = false, transitionDir = 1)
+        } else {
+            renderCurrentRoute(preserveScroll = true, transitionDir = 0)
+        }
     }
 
     private fun navigateBack() {
-        when (currentRoute) {
-            SettingsViewRoute.KEYBOARD_SKINS,
-            SettingsViewRoute.APP_SCENES,
-            -> {
-                navigateTo(SettingsViewRoute.KEYBOARD_UX)
+        val leavingRoute = currentRoute
+        activeScrollView?.let { routeScrollY[leavingRoute] = it.scrollY }
+        val popped = if (routeBackStack.isNotEmpty()) routeBackStack.removeLast() else null
+        val target = popped ?: resolveParentRoute(leavingRoute)
+        if (target == null) {
+            finish()
+            return
+        }
+        if (leavingRoute == SettingsViewRoute.PROVIDER_EDITOR) {
+            byokController.refresh()
+        }
+        if (target == SettingsViewRoute.OVERVIEW) {
+            overviewController.refresh()
+        }
+        currentRoute = target
+        renderCurrentRoute(preserveScroll = true, transitionDir = -1)
+    }
+
+    private fun detachActiveScrollListener() {
+        val listener = activeScrollListener ?: return
+        val scroll = activeScrollView
+        if (scroll != null && scroll.viewTreeObserver.isAlive) {
+            scroll.viewTreeObserver.removeOnScrollChangedListener(listener)
+        }
+        activeScrollListener = null
+    }
+
+    private fun ensureShellInitialized(theme: ZeroClipTheme) {
+        if (shellInitialized) return
+        rootContainer = ZeroClipComponents.createPageRoot(this, theme).apply {
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+        headerViews = ZeroClipComponents.createHeader(
+            context = this,
+            theme = theme,
+            title = "TypeNeo",
+            rightText = "v${BuildConfig.VERSION_NAME}",
+            showBack = true,
+            onBack = ::navigateBack,
+        )
+        val headerContainer = headerViews.container
+        baseHeaderPadL = headerContainer.paddingLeft
+        baseHeaderPadT = headerContainer.paddingTop
+        baseHeaderPadR = headerContainer.paddingRight
+        baseHeaderPadB = headerContainer.paddingBottom
+        baseHeaderMinH = headerContainer.minimumHeight
+        val insetsMask = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+        fun applyCachedInsets(targetRoot: View, bars: Insets) {
+            targetRoot.setPadding(bars.left, 0, bars.right, bars.bottom)
+            headerContainer.setPadding(baseHeaderPadL, baseHeaderPadT + bars.top, baseHeaderPadR, baseHeaderPadB)
+            headerContainer.minimumHeight = baseHeaderMinH + bars.top
+        }
+        if (lastSystemBarsInsets == Insets.NONE) {
+            ViewCompat.getRootWindowInsets(window.decorView)?.getInsets(insetsMask)?.let { live ->
+                if (live != Insets.NONE) {
+                    lastSystemBarsInsets = live
+                }
             }
-            SettingsViewRoute.PROVIDER_EDITOR -> {
-                byokController.refresh()
-                navigateTo(SettingsViewRoute.BYOK_GATEWAY)
+        }
+        applyCachedInsets(rootContainer, lastSystemBarsInsets)
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
+            val bars = insets.getInsets(insetsMask)
+            lastSystemBarsInsets = bars
+            applyCachedInsets(v, bars)
+            insets
+        }
+        rootContainer.addView(headerContainer)
+
+        headerDividerView = ZeroClipComponents.createFullDivider(this, theme).apply {
+            alpha = 0f
+        }
+        rootContainer.addView(headerDividerView)
+
+        contentHost = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+            clipChildren = false
+            clipToPadding = false
+        }
+        rootContainer.addView(contentHost)
+        setContentView(rootContainer)
+        if (rootContainer.isAttachedToWindow) {
+            ViewCompat.requestApplyInsets(rootContainer)
+        } else {
+            rootContainer.addOnAttachStateChangeListener(
+                object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) {
+                        v.removeOnAttachStateChangeListener(this)
+                        ViewCompat.requestApplyInsets(v)
+                    }
+
+                    override fun onViewDetachedFromWindow(v: View) = Unit
+                },
+            )
+            ViewCompat.requestApplyInsets(rootContainer)
+        }
+        shellInitialized = true
+    }
+
+    private fun updateShellThemeAndHeader(
+        theme: ZeroClipTheme,
+        title: String,
+        rightText: String?,
+        showBack: Boolean,
+    ) {
+        ZeroClipComponents.applyPageRootBackground(rootContainer, theme)
+        headerViews.container.setBackgroundColor(theme.headerBg)
+        headerViews.titleView.text = title
+        headerViews.titleView.setTextColor(theme.text)
+        headerViews.rightView.text = rightText.orEmpty()
+        headerViews.rightView.setTextColor(theme.subText)
+        headerViews.rightView.visibility = if (rightText.isNullOrBlank()) View.GONE else View.VISIBLE
+        headerViews.backButton.visibility = if (showBack) View.VISIBLE else View.GONE
+        headerViews.backIconDrawable.setTintColor(theme.text)
+        headerViews.backButton.background = ZeroClipComponents.pressableRoundedBg(
+            fillColor = Color.TRANSPARENT,
+            radiusPx = ZeroClipComponents.dpF(this, 22f),
+            rippleColor = ZeroClipComponents.defaultRippleColor(theme),
+        )
+        headerDividerView.setBackgroundColor(ZeroClipComponents.softDividerColor(theme))
+    }
+
+    private fun applySystemBarAppearance(theme: ZeroClipTheme) {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.setBackgroundDrawable(ColorDrawable(theme.bg))
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = theme.bgColors.lastOrNull() ?: theme.bg
+        val lightIcons = !theme.isDark
+        val applyController = {
+            WindowInsetsControllerCompat(window, window.decorView).apply {
+                isAppearanceLightStatusBars = lightIcons
+                isAppearanceLightNavigationBars = lightIcons
             }
-            SettingsViewRoute.KEYBOARD_UX,
-            SettingsViewRoute.VOICE_AND_MEETING,
-            SettingsViewRoute.BYOK_GATEWAY,
-            SettingsViewRoute.DICT_MANAGER,
-            SettingsViewRoute.PRIVACY_AND_DIAG,
-            -> {
-                overviewController.refresh()
-                navigateTo(SettingsViewRoute.OVERVIEW)
+        }
+        applyController()
+        window.decorView.post {
+            if (!isFinishing && !isDestroyed) {
+                applyController()
             }
-            SettingsViewRoute.OVERVIEW -> finish()
         }
     }
 
-    private fun renderCurrentRoute(preserveScroll: Boolean = true) {
+    private fun renderCurrentRoute(preserveScroll: Boolean = true, transitionDir: Int = 0) {
         val prevRoute = lastRenderedRoute
-        if (prevRoute != null) {
-            activeScrollView?.let { routeScrollY[prevRoute] = it.scrollY }
+        val prevPage = activeScrollView
+        if (prevRoute != null && prevPage != null) {
+            routeScrollY[prevRoute] = prevPage.scrollY
         }
+        detachActiveScrollListener()
+        outgoingPageView?.let { outView ->
+            outView.animate().cancel()
+            contentHost.removeView(outView)
+            outgoingPageView = null
+        }
+
         val targetScrollY = if (preserveScroll) {
             routeScrollY[currentRoute] ?: 0
         } else {
@@ -609,21 +794,8 @@ class SettingsActivity : AppCompatActivity() {
         downloadingPackViews.clear()
 
         val theme = currentTheme()
-        window.setBackgroundDrawable(ColorDrawable(theme.bg))
-        @Suppress("DEPRECATION")
-        window.statusBarColor = theme.headerBg
-        @Suppress("DEPRECATION")
-        window.navigationBarColor = theme.bgColors.lastOrNull() ?: theme.bg
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            isAppearanceLightStatusBars = !theme.isDark
-            isAppearanceLightNavigationBars = !theme.isDark
-        }
         lastRenderedThemeKey = currentThemeKey()
-        rootContainer = ZeroClipComponents.createPageRoot(this, theme).apply {
-            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
-            isFocusable = true
-            isFocusableInTouchMode = true
-        }
+        ensureShellInitialized(theme)
 
         val sectionTarget = pendingScrollToSection
         if (sectionTarget == "rewrite_styles" && currentRoute != SettingsViewRoute.BYOK_GATEWAY) {
@@ -633,7 +805,7 @@ class SettingsActivity : AppCompatActivity() {
         val (title, rightText, showBack) = when (currentRoute) {
             SettingsViewRoute.OVERVIEW -> {
                 overviewController.refresh()
-                Triple("设置", "TypeNeo", true)
+                Triple("TypeNeo", "v${BuildConfig.VERSION_NAME}", true)
             }
             SettingsViewRoute.KEYBOARD_UX -> {
                 overviewController.refresh()
@@ -656,7 +828,7 @@ class SettingsActivity : AppCompatActivity() {
                 byokController.refresh()
                 val st = byokController.state.value
                 val configured = st.providers.count { it.hasCredential }
-                Triple("AI 助手与云端网关", "$configured/${st.providers.size} 已配置", true)
+                Triple("AI 服务与模型", "$configured/${st.providers.size} 已配置", true)
             }
             SettingsViewRoute.PROVIDER_EDITOR -> {
                 val st = editorController.state.value
@@ -671,38 +843,19 @@ class SettingsActivity : AppCompatActivity() {
             }
             SettingsViewRoute.PRIVACY_AND_DIAG -> {
                 overviewController.refresh()
-                Triple("隐私脱敏与性能诊断", "安全 / 内存", true)
+                Triple("隐私保护与运行状态", "安全 / 诊断", true)
             }
         }
 
-        headerViews = ZeroClipComponents.createHeader(
-            context = this,
-            theme = theme,
-            title = title,
-            rightText = rightText,
-            showBack = showBack,
-            onBack = ::navigateBack,
-        )
-        val headerContainer = headerViews.container
-        val baseHeaderPadL = headerContainer.paddingLeft
-        val baseHeaderPadT = headerContainer.paddingTop
-        val baseHeaderPadR = headerContainer.paddingRight
-        val baseHeaderPadB = headerContainer.paddingBottom
-        val baseHeaderMinH = headerContainer.minimumHeight
-        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(bars.left, 0, bars.right, bars.bottom)
-            headerContainer.setPadding(baseHeaderPadL, baseHeaderPadT + bars.top, baseHeaderPadR, baseHeaderPadB)
-            headerContainer.minimumHeight = baseHeaderMinH + bars.top
-            insets
-        }
-        rootContainer.addView(headerContainer)
-        rootContainer.addView(ZeroClipComponents.createDivider(this, theme))
+        updateShellThemeAndHeader(theme, title, rightText, showBack)
 
         val (scroll, content) = ZeroClipComponents.createScrollBody(this, theme)
+        scroll.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
         activeScrollView = scroll
         scrollContent = content
-        rootContainer.addView(scroll)
 
         when (currentRoute) {
             SettingsViewRoute.OVERVIEW -> renderOverviewView(theme, content)
@@ -716,8 +869,49 @@ class SettingsActivity : AppCompatActivity() {
             SettingsViewRoute.PRIVACY_AND_DIAG -> renderPrivacyAndDiagView(theme, content)
         }
 
+        val dividerRangePx = ZeroClipComponents.dpF(this, 16f).coerceAtLeast(1f)
+        headerDividerView.alpha = (targetScrollY / dividerRangePx).coerceIn(0f, 1f)
+        val scrollListener = android.view.ViewTreeObserver.OnScrollChangedListener {
+            headerDividerView.alpha = (scroll.scrollY / dividerRangePx).coerceIn(0f, 1f)
+        }
+        activeScrollListener = scrollListener
+        scroll.viewTreeObserver.addOnScrollChangedListener(scrollListener)
+
+        val shouldAnimate = transitionDir != 0 && prevPage != null && prevRoute != null && prevRoute != currentRoute && prevPage.parent === contentHost
+        if (shouldAnimate && prevPage != null) {
+            val shiftPx = ZeroClipComponents.dpF(this, 24f)
+            val enterOffset = if (transitionDir > 0) shiftPx else -shiftPx
+            val exitOffset = if (transitionDir > 0) -shiftPx * 0.45f else shiftPx * 0.45f
+            outgoingPageView = prevPage
+            scroll.alpha = 0f
+            scroll.translationX = enterOffset
+            contentHost.addView(scroll)
+            val interp = android.view.animation.DecelerateInterpolator(2.2f)
+            prevPage.animate()
+                .alpha(0f)
+                .translationX(exitOffset)
+                .setDuration(150L)
+                .setInterpolator(interp)
+                .withEndAction {
+                    if (outgoingPageView === prevPage) {
+                        outgoingPageView = null
+                    }
+                    contentHost.removeView(prevPage)
+                }
+                .start()
+            scroll.animate()
+                .alpha(1f)
+                .translationX(0f)
+                .setDuration(180L)
+                .setInterpolator(interp)
+                .start()
+        } else {
+            contentHost.removeAllViews()
+            contentHost.addView(scroll)
+        }
+
         lastRenderedRoute = currentRoute
-        setContentView(rootContainer)
+        applySystemBarAppearance(theme)
         rootContainer.requestFocus()
 
         val activeScrollTarget = pendingScrollToSection
@@ -734,6 +928,7 @@ class SettingsActivity : AppCompatActivity() {
                         val y = anchorView.top.coerceAtLeast(0)
                         scroll.scrollTo(0, y)
                         routeScrollY[currentRoute] = y
+                        headerDividerView.alpha = (y / dividerRangePx).coerceIn(0f, 1f)
                     }
                 },
             )
@@ -754,122 +949,188 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun renderOverviewView(theme: ZeroClipTheme, container: LinearLayout) {
         val st = overviewController.state.value
-        val prefs = st.prefs
         val activePreset = st.activeVoiceSolution
-        val rerankLoaded = SettingsDependencies.neuralRerankLoadedReader()
+        val skinState = SettingsDependencies.extraPrefsStore.currentSkinState()
         val dictWan = String.format(Locale.ROOT, "%.2f 万词", st.totalDictWords / 10000.0)
+        val readyPackCount = st.offlinePacks.count { it.downloaded }
 
-        // Compact live status hero card
-        val statusCard = ZeroClipComponents.createCard(this, theme)
-        statusCard.addView(
-            ZeroClipComponents.createStatGrid(
-                this,
-                theme,
-                listOf(
-                    StatItem(activePreset.badge, "语音方案", if (activePreset == VoiceSolutionPreset.HYBRID_FLAGSHIP || activePreset == VoiceSolutionPreset.LOCAL_ALL_IN_ONE) BadgeTone.OK else BadgeTone.BLUE),
-                    StatItem(if (rerankLoaded) "6×384" else if (prefs.neuralRerankOn) "待加载" else "纯 L1", "神经精排", if (rerankLoaded) BadgeTone.OK else BadgeTone.MUTED),
-                    StatItem(dictWan, "活跃词库", BadgeTone.BLUE),
-                ),
-            ),
-        )
-        statusCard.addView(ZeroClipComponents.createDivider(this, theme))
-        statusCard.addView(
+        // 1. Minimalist Zero-Bitmap Brand Hero Card (no mini keyboard, no try-out EditText)
+        val heroCard = ZeroClipComponents.createCard(this, theme)
+        heroCard.addView(
             ZeroClipComponents.createVerticalBlock(this).apply {
+                val topRow = LinearLayout(this@SettingsActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    )
+                }
+                val titleCol = LinearLayout(this@SettingsActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                titleCol.addView(
+                    TextView(this@SettingsActivity).apply {
+                        text = "TypeNeo 输入法"
+                        textSize = 18f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(theme.text)
+                    },
+                )
+                titleCol.addView(
+                    TextView(this@SettingsActivity).apply {
+                        text = "14 键小鹤双拼 · 本地隐私优先"
+                        textSize = 12.5f
+                        setTextColor(theme.subText)
+                        setPadding(0, ZeroClipComponents.dp(this@SettingsActivity, 3), 0, 0)
+                    },
+                )
+                topRow.addView(titleCol)
+                topRow.addView(
+                    ZeroClipComponents.createBadge(
+                        this@SettingsActivity,
+                        theme,
+                        activePreset.badge,
+                        if (activePreset == VoiceSolutionPreset.HYBRID_FLAGSHIP || activePreset == VoiceSolutionPreset.LOCAL_ALL_IN_ONE) {
+                            BadgeTone.OK
+                        } else {
+                            BadgeTone.BLUE
+                        },
+                    ),
+                )
+                addView(topRow)
+                addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 10))
                 addView(
                     ZeroClipComponents.createBodyText(
                         this@SettingsActivity,
                         theme,
-                        "当前语音方案：${activePreset.title}\nAI 推理：${st.thinkRouteLabel} ｜ 语音识别：${st.asrActualLabel}",
-                        color = theme.text,
+                        "语音：${st.asrActualLabel}  ·  AI：${st.thinkRouteLabel}",
+                        color = theme.subText,
                     ),
                 )
             },
         )
-        container.addView(statusCard)
+        container.addView(heroCard)
 
         st.offlineRouteConflictNotice?.let { notice ->
-            container.addView(ZeroClipComponents.createSpacer(this, 8))
+            container.addView(ZeroClipComponents.createSpacer(this, 10))
             container.addView(ZeroClipComponents.createInfoBox(this, theme, notice, BadgeTone.WARN))
         }
 
-        // 5 Focused Navigation Cards
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "功能设置"))
-        val navCard = ZeroClipComponents.createCard(this, theme)
-        navCard.addView(
+        // 2. Two-Column Quick Bento Cards (Skins & Voice/Meeting)
+        container.addView(ZeroClipComponents.createSpacer(this, 12))
+        val skinSubtitle = if (skinState.customBgEnabled) "自定义背景" else skinState.activeSkin.name
+        val bentoRow = ZeroClipComponents.createBentoRow(
+            this,
+            ZeroClipComponents.createBentoCard(
+                context = this,
+                theme = theme,
+                icon = SettingsIconKind.PALETTE,
+                iconColor = theme.accent,
+                iconBg = theme.accentSoft,
+                title = "皮肤与外观",
+                subtitle = skinSubtitle,
+                onClick = { navigateTo(SettingsViewRoute.KEYBOARD_SKINS) },
+            ),
+            ZeroClipComponents.createBentoCard(
+                context = this,
+                theme = theme,
+                icon = SettingsIconKind.VOICE,
+                iconColor = theme.success,
+                iconBg = theme.successSoft,
+                title = "语音与会议",
+                subtitle = "${activePreset.badge} · $readyPackCount 个离线包",
+                onClick = { navigateTo(SettingsViewRoute.VOICE_AND_MEETING) },
+            ),
+        )
+        container.addView(bentoRow)
+
+        // 3. Group 1: Core Input & AI
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "输入与智能"))
+        val coreGroup = ZeroClipComponents.createCard(this, theme)
+        coreGroup.addView(
             ZeroClipComponents.createRow(
                 this,
                 theme,
                 title = "键盘与输入体验",
-                subtitle = "外观布局、音效震动、14 键辅助、模糊音与神经精排",
-                trailing = ZeroClipComponents.createBadge(this, theme, "进入 ›", BadgeTone.BLUE),
+                subtitle = "高度、手感、音效震动、模糊音与分应用场景",
+                leadingIcon = SettingsIconKind.KEYBOARD,
+                leadingTint = theme.accent,
+                leadingBg = theme.accentSoft,
+                showChevron = true,
                 onClick = { navigateTo(SettingsViewRoute.KEYBOARD_UX) },
             ),
         )
-        navCard.addView(ZeroClipComponents.createDivider(this, theme))
-        val readyPackCount = st.offlinePacks.count { it.downloaded }
-        navCard.addView(
+        coreGroup.addView(ZeroClipComponents.createInsetDivider(this, theme))
+        coreGroup.addView(
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "语音与会议方案",
-                subtitle = "4 套整体方案一键切换 · 已就绪 $readyPackCount 个本地包 · 会议与拾音",
-                trailing = ZeroClipComponents.createBadge(this, theme, "${activePreset.badge} ›", BadgeTone.OK),
-                onClick = { navigateTo(SettingsViewRoute.VOICE_AND_MEETING) },
-            ),
-        )
-        navCard.addView(ZeroClipComponents.createDivider(this, theme))
-        navCard.addView(
-            ZeroClipComponents.createRow(
-                this,
-                theme,
-                title = "AI 助手与云端网关",
-                subtitle = "推理：${st.thinkRouteLabel} ｜ 润色：${st.postProcessRouteLabel} · 自定义改写风格",
-                trailing = ZeroClipComponents.createBadge(this, theme, "配置 ›", BadgeTone.BLUE),
+                title = "AI 服务与模型",
+                subtitle = "帮写：${st.thinkRouteLabel} · 润色：${st.postProcessRouteLabel}",
+                leadingIcon = SettingsIconKind.AI_SPARKLE,
+                leadingTint = theme.accent,
+                leadingBg = theme.accentSoft,
+                showChevron = true,
                 onClick = { navigateTo(SettingsViewRoute.BYOK_GATEWAY) },
             ),
         )
-        navCard.addView(ZeroClipComponents.createDivider(this, theme))
-        navCard.addView(
+        coreGroup.addView(ZeroClipComponents.createInsetDivider(this, theme))
+        coreGroup.addView(
             ZeroClipComponents.createRow(
                 this,
                 theme,
                 title = "词库、习惯与备份",
-                subtitle = "$dictWan · 领域词库、每日热词、个人词典与 .tnbak 加密备份",
-                trailing = ZeroClipComponents.createBadge(this, theme, "管理 ›", BadgeTone.BLUE),
+                subtitle = "$dictWan · 精选词包、每日热词与加密备份",
+                leadingIcon = SettingsIconKind.DICT,
+                leadingTint = theme.success,
+                leadingBg = theme.successSoft,
+                showChevron = true,
                 onClick = { navigateTo(SettingsViewRoute.DICT_MANAGER) },
             ),
         )
-        navCard.addView(ZeroClipComponents.createDivider(this, theme))
-        navCard.addView(
+        container.addView(coreGroup)
+
+        // 4. Group 2: Privacy & About
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "隐私与关于"))
+        val sysGroup = ZeroClipComponents.createCard(this, theme)
+        sysGroup.addView(
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "隐私脱敏与性能诊断",
-                subtitle = "强制/可选脱敏策略、离线进程回收与实时内存指标",
-                trailing = ZeroClipComponents.createBadge(this, theme, "查看 ›", BadgeTone.MUTED),
+                title = "隐私保护与运行状态",
+                subtitle = "敏感信息脱敏、离线引擎回收、配置迁移与内存诊断",
+                leadingIcon = SettingsIconKind.SHIELD,
+                leadingTint = theme.subText,
+                leadingBg = theme.mutedBg,
+                showChevron = true,
                 onClick = { navigateTo(SettingsViewRoute.PRIVACY_AND_DIAG) },
             ),
         )
-        navCard.addView(ZeroClipComponents.createDivider(this, theme))
+        sysGroup.addView(ZeroClipComponents.createInsetDivider(this, theme))
         val versionLabel = "v${BuildConfig.VERSION_NAME}"
         val hasCachedUpdate = updateManager.shouldShowUpdateBadge(BuildConfig.VERSION_NAME)
         val cachedTag = updateManager.getCachedLatestTag()
         val updateBadgeText = if (hasCachedUpdate && cachedTag.isNotBlank()) {
-            "有新版本 v${AppUpdateManager.stripVersionPrefix(cachedTag)}"
+            "新版本 v${AppUpdateManager.stripVersionPrefix(cachedTag)}"
         } else {
             versionLabel
         }
         val updateSubtitle = if (hasCachedUpdate && cachedTag.isNotBlank()) {
-            "当前 $versionLabel · 发现新版本，点击查看更新日志并下载安装"
+            "当前 $versionLabel · 发现新版本，点击查看更新日志并下载"
         } else {
-            "当前 $versionLabel · 点击检查 GitHub Releases 更新或配置镜像加速"
+            "当前 $versionLabel · 点击检查更新或配置镜像加速"
         }
-        navCard.addView(
+        sysGroup.addView(
             ZeroClipComponents.createRow(
                 this,
                 theme,
                 title = "版本与更新",
                 subtitle = updateSubtitle,
+                leadingIcon = SettingsIconKind.UPDATE,
+                leadingTint = if (hasCachedUpdate) theme.success else theme.subText,
+                leadingBg = if (hasCachedUpdate) theme.successSoft else theme.mutedBg,
                 trailing = ZeroClipComponents.createBadge(
                     this,
                     theme,
@@ -879,11 +1140,12 @@ class SettingsActivity : AppCompatActivity() {
                 onClick = { triggerManualUpdateCheck() },
             ),
         )
-        container.addView(navCard)
+        container.addView(sysGroup)
 
         maybeRunDailySilentUpdateCheck()
 
         st.statusMessage?.let { msg ->
+            container.addView(ZeroClipComponents.createSpacer(this, 10))
             container.addView(ZeroClipComponents.createInfoBox(this, theme, msg, BadgeTone.BLUE))
         }
     }
@@ -910,7 +1172,7 @@ class SettingsActivity : AppCompatActivity() {
                 theme,
                 title = "皮肤与自定义背景",
                 subtitle = "$skinSummary（含悬浮窗与会议卡片联动）",
-                trailing = ZeroClipComponents.createBadge(this, theme, "进入 ›", BadgeTone.BLUE),
+                showChevron = true,
                 onClick = { navigateTo(SettingsViewRoute.KEYBOARD_SKINS) },
             ),
         )
@@ -926,7 +1188,7 @@ class SettingsActivity : AppCompatActivity() {
                     if (!SettingsDependencies.extraPrefsStore.customBgEnabled.value) {
                         SettingsDependencies.extraPrefsStore.syncSkinForDarkMode(enabled)
                     }
-                    renderCurrentRoute()
+                    renderCurrentRoute(preserveScroll = true)
                 },
             ),
         )
@@ -953,7 +1215,6 @@ class SettingsActivity : AppCompatActivity() {
                         prefs.heightTier.name,
                     ) { key ->
                         overviewController.setHeightTier(KeyboardHeightTier.valueOf(key))
-                        renderCurrentRoute()
                     },
                 )
             },
@@ -974,7 +1235,6 @@ class SettingsActivity : AppCompatActivity() {
                         selectedOpacityKey,
                     ) { key ->
                         overviewController.setOpacity(key.toFloat())
-                        renderCurrentRoute()
                     },
                 )
             },
@@ -995,7 +1255,6 @@ class SettingsActivity : AppCompatActivity() {
                         prefs.handMode.name,
                     ) { key ->
                         overviewController.setHandMode(HandModePref.valueOf(key))
-                        renderCurrentRoute()
                     },
                 )
             },
@@ -1009,6 +1268,7 @@ class SettingsActivity : AppCompatActivity() {
                 initialPercent = ((if (prefs.keyFontScale.isFinite()) prefs.keyFontScale else 1.0f).coerceIn(0.80f, 1.30f) * 100f).roundToInt(),
                 minValue = 80,
                 maxValue = 130,
+                defaultValue = 100,
                 valueFormatter = { pct -> if (pct == 100) "100% · 标准" else "${pct}%" },
                 onProgressChanged = { pct ->
                     overviewController.setKeyFontScale(pct / 100f)
@@ -1020,34 +1280,6 @@ class SettingsActivity : AppCompatActivity() {
         )
         uiCard.addView(ZeroClipComponents.createDivider(this, theme))
         val extraStore = SettingsDependencies.extraPrefsStore
-        uiCard.addView(
-            ZeroClipComponents.createVerticalBlock(this).apply {
-                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "拼音栏显示方式（防抖动）"))
-                addView(
-                    ZeroClipComponents.createBodyText(
-                        this@SettingsActivity,
-                        theme,
-                        "固定留白可彻底消除输入框跳动；内嵌进顶栏可节省 28dp 空间",
-                    ),
-                )
-                addView(
-                    ZeroClipComponents.createSegmentedControl(
-                        this@SettingsActivity,
-                        theme,
-                        listOf(
-                            PinyinBarStyle.FIXED_SLOT.name to "固定留白",
-                            PinyinBarStyle.INLINE_TOPBAR.name to "内嵌进顶栏",
-                        ),
-                        extraStore.pinyinBarStyle.value.name,
-                    ) { key ->
-                        extraStore.setPinyinBarStyle(PinyinBarStyle.valueOf(key))
-                        showToast("已切换拼音栏显示方式")
-                        renderCurrentRoute(preserveScroll = true)
-                    },
-                )
-            },
-        )
-        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
         uiCard.addView(
             ZeroClipComponents.createRow(
                 this,
@@ -1064,15 +1296,47 @@ class SettingsActivity : AppCompatActivity() {
         if (prefs.soundOn || prefs.vibrateOn) {
             ensurePreviewFeedbackDriver()
         }
-        var syncingSoundSwitch = false
-        var soundSwitchView: androidx.appcompat.widget.SwitchCompat? = null
+        var soundSwitchView: JellySwitchView? = null
+        val soundSliderDivider = ZeroClipComponents.createDivider(this, theme).apply {
+            visibility = if (prefs.soundOn) View.VISIBLE else View.GONE
+        }
+        val soundSliderRow = ZeroClipComponents.createSliderRow(
+            context = this,
+            theme = theme,
+            title = "按键声音大小",
+            initialPercent = (extraStore.soundVolume.value * 100f).roundToInt().coerceIn(0, 100),
+            defaultValue = (ExtraImePrefsStore.DEFAULT_SOUND_VOLUME * 100f).roundToInt(),
+            onProgressChanged = { pct ->
+                extraStore.setSoundVolume(pct / 100f)
+                val curOn = overviewController.state.value.prefs.soundOn
+                if (pct == 0 && curOn) {
+                    overviewController.setSoundOn(false)
+                    soundSwitchView?.setChecked(false, animate = true, notifyListener = false)
+                } else if (pct > 0 && !curOn) {
+                    overviewController.setSoundOn(true)
+                    soundSwitchView?.setChecked(true, animate = true, notifyListener = false)
+                }
+            },
+            onStopTracking = { pct ->
+                if (pct == 0) {
+                    soundSliderDivider.visibility = View.GONE
+                    // Keep slider visible? Collapse gently when volume hits 0
+                    renderCurrentRoute(preserveScroll = true)
+                } else {
+                    ensurePreviewFeedbackDriver().playClickSound(KeyFeedbackKind.LETTER)
+                }
+            },
+        ).apply {
+            visibility = if (prefs.soundOn) View.VISIBLE else View.GONE
+        }
         soundSwitchView = ZeroClipComponents.createSwitch(this, prefs.soundOn, theme = theme) { checked ->
-            if (syncingSoundSwitch) return@createSwitch
             if (checked && extraStore.soundVolume.value <= 0.005f) {
                 extraStore.setSoundVolume(ExtraImePrefsStore.DEFAULT_SOUND_VOLUME)
             }
             overviewController.setSoundOn(checked)
-            renderCurrentRoute(preserveScroll = true)
+            val vis = if (checked) View.VISIBLE else View.GONE
+            soundSliderDivider.visibility = vis
+            soundSliderRow.visibility = vis
         }
         uiCard.addView(
             ZeroClipComponents.createRow(
@@ -1083,45 +1347,51 @@ class SettingsActivity : AppCompatActivity() {
                 trailing = soundSwitchView,
             ),
         )
+        uiCard.addView(soundSliderDivider)
+        uiCard.addView(soundSliderRow)
+
         uiCard.addView(ZeroClipComponents.createDivider(this, theme))
-        uiCard.addView(
-            ZeroClipComponents.createSliderRow(
-                context = this,
-                theme = theme,
-                title = "按键声音大小",
-                initialPercent = if (prefs.soundOn) (extraStore.soundVolume.value * 100f).roundToInt().coerceIn(0, 100) else 0,
-                onProgressChanged = { pct ->
-                    extraStore.setSoundVolume(pct / 100f)
-                    val curOn = overviewController.state.value.prefs.soundOn
-                    if (pct == 0 && curOn) {
-                        overviewController.setSoundOn(false)
-                        syncingSoundSwitch = true
-                        soundSwitchView?.isChecked = false
-                        syncingSoundSwitch = false
-                    } else if (pct > 0 && !curOn) {
-                        overviewController.setSoundOn(true)
-                        syncingSoundSwitch = true
-                        soundSwitchView?.isChecked = true
-                        syncingSoundSwitch = false
-                    }
-                },
-                onStopTracking = { pct ->
-                    if (pct > 0) {
-                        ensurePreviewFeedbackDriver().playClickSound(KeyFeedbackKind.LETTER)
-                    }
-                },
-            ),
-        )
-        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
-        var syncingVibrateSwitch = false
-        var vibrateSwitchView: androidx.appcompat.widget.SwitchCompat? = null
+        var vibrateSwitchView: JellySwitchView? = null
+        val vibrateSliderDivider = ZeroClipComponents.createDivider(this, theme).apply {
+            visibility = if (prefs.vibrateOn) View.VISIBLE else View.GONE
+        }
+        val vibrateSliderRow = ZeroClipComponents.createSliderRow(
+            context = this,
+            theme = theme,
+            title = "震动强度",
+            initialPercent = (extraStore.hapticStrength.value * 100f).roundToInt().coerceIn(0, 100),
+            defaultValue = (ExtraImePrefsStore.DEFAULT_HAPTIC_STRENGTH * 100f).roundToInt(),
+            onProgressChanged = { pct ->
+                extraStore.setHapticStrength(pct / 100f)
+                val curOn = overviewController.state.value.prefs.vibrateOn
+                if (pct == 0 && curOn) {
+                    overviewController.setVibrateOn(false)
+                    vibrateSwitchView?.setChecked(false, animate = true, notifyListener = false)
+                } else if (pct > 0 && !curOn) {
+                    overviewController.setVibrateOn(true)
+                    vibrateSwitchView?.setChecked(true, animate = true, notifyListener = false)
+                }
+            },
+            onStopTracking = { pct ->
+                extraStore.setHapticStrength(pct / 100f)
+                if (pct == 0) {
+                    vibrateSliderDivider.visibility = View.GONE
+                    renderCurrentRoute(preserveScroll = true)
+                } else {
+                    ensurePreviewFeedbackDriver().performClickHaptic(KeyFeedbackKind.LETTER)
+                }
+            },
+        ).apply {
+            visibility = if (prefs.vibrateOn) View.VISIBLE else View.GONE
+        }
         vibrateSwitchView = ZeroClipComponents.createSwitch(this, prefs.vibrateOn, theme = theme) { checked ->
-            if (syncingVibrateSwitch) return@createSwitch
             if (checked && extraStore.hapticStrength.value <= 0.005f) {
                 extraStore.setHapticStrength(ExtraImePrefsStore.DEFAULT_HAPTIC_STRENGTH)
             }
             overviewController.setVibrateOn(checked)
-            renderCurrentRoute(preserveScroll = true)
+            val vis = if (checked) View.VISIBLE else View.GONE
+            vibrateSliderDivider.visibility = vis
+            vibrateSliderRow.visibility = vis
         }
         uiCard.addView(
             ZeroClipComponents.createRow(
@@ -1132,89 +1402,13 @@ class SettingsActivity : AppCompatActivity() {
                 trailing = vibrateSwitchView,
             ),
         )
-        uiCard.addView(ZeroClipComponents.createDivider(this, theme))
-        uiCard.addView(
-            ZeroClipComponents.createSliderRow(
-                context = this,
-                theme = theme,
-                title = "震动强度",
-                initialPercent = if (prefs.vibrateOn) (extraStore.hapticStrength.value * 100f).roundToInt().coerceIn(0, 100) else 0,
-                onProgressChanged = { pct ->
-                    extraStore.setHapticStrength(pct / 100f)
-                    val curOn = overviewController.state.value.prefs.vibrateOn
-                    if (pct == 0 && curOn) {
-                        overviewController.setVibrateOn(false)
-                        syncingVibrateSwitch = true
-                        vibrateSwitchView?.isChecked = false
-                        syncingVibrateSwitch = false
-                    } else if (pct > 0 && !curOn) {
-                        overviewController.setVibrateOn(true)
-                        syncingVibrateSwitch = true
-                        vibrateSwitchView?.isChecked = true
-                        syncingVibrateSwitch = false
-                    }
-                },
-                onStopTracking = { pct ->
-                    extraStore.setHapticStrength(pct / 100f)
-                    if (pct > 0) {
-                        ensurePreviewFeedbackDriver().performClickHaptic(KeyFeedbackKind.LETTER)
-                    }
-                },
-            ),
-        )
+        uiCard.addView(vibrateSliderDivider)
+        uiCard.addView(vibrateSliderRow)
         container.addView(uiCard)
 
-        // 2. 14 键双拼与智能输入
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "14 键双拼与智能输入"))
+        // 2. 智能输入
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "智能输入"))
         val coreCard = ZeroClipComponents.createCard(this, theme)
-        coreCard.addView(
-            ZeroClipComponents.createVerticalBlock(this).apply {
-                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "中文 14 键布局"))
-                addView(
-                    ZeroClipComponents.createBodyText(
-                        this@SettingsActivity,
-                        theme,
-                        "可切换标准 QWERTY 14 键或低冲突实验布局",
-                    ),
-                )
-                addView(
-                    ZeroClipComponents.createSegmentedControl(
-                        this@SettingsActivity,
-                        theme,
-                        listOf(
-                            LayoutPref.STANDARD_14.name to "标准 14 键",
-                            LayoutPref.LOW_CONFLICT_14.name to "低冲突 14 键",
-                        ),
-                        prefs.layout.name,
-                    ) { key ->
-                        overviewController.setLayout(LayoutPref.valueOf(key))
-                        renderCurrentRoute()
-                    },
-                )
-            },
-        )
-        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
-        coreCard.addView(
-            ZeroClipComponents.createVerticalBlock(this).apply {
-                addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "音节筛选栏"))
-                addView(
-                    ZeroClipComponents.createSegmentedControl(
-                        this@SettingsActivity,
-                        theme,
-                        listOf(
-                            SylRailPolicy.EXPAND_ONLY.name to "展开态",
-                            SylRailPolicy.ALWAYS_RESERVED.name to "常驻",
-                            SylRailPolicy.HIDDEN.name to "隐藏",
-                        ),
-                        prefs.sylRailPolicy.name,
-                    ) { key ->
-                        overviewController.setSylRailPolicy(SylRailPolicy.valueOf(key))
-                        renderCurrentRoute()
-                    },
-                )
-            },
-        )
-        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
         coreCard.addView(
             ZeroClipComponents.createRow(
                 this,
@@ -1243,51 +1437,8 @@ class SettingsActivity : AppCompatActivity() {
             ZeroClipComponents.createRow(
                 this,
                 theme,
-                title = "分场景触控热区校准",
-                subtitle = "按布局与握持姿势自动微调按键热区",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.touchCalibOn, theme = theme) {
-                    overviewController.setTouchCalibOn(it)
-                },
-            ),
-        )
-        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
-        coreCard.addView(
-            ZeroClipComponents.createRow(
-                this,
-                theme,
-                title = "中文态高频英文白名单",
-                subtitle = "中文输入时保留常见英文词作为次选候选（如 OK / AI / PDF）",
-                trailing = ZeroClipComponents.createSwitch(this, prefs.enWhitelistOn, theme = theme) {
-                    overviewController.setEnWhitelistOn(it)
-                },
-            ),
-        )
-        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
-        val rerankStatus = SettingsDependencies.neuralRerankStatusReader().trim()
-        val rerankSubtitle = if (rerankStatus.isNotEmpty()) {
-            "6×384 · 24字 FP16 + P3.5 · 当前：$rerankStatus"
-        } else {
-            "6×384 · 24字 FP16 + P3.5，后台异步优化排序"
-        }
-        coreCard.addView(
-            ZeroClipComponents.createRow(
-                this,
-                theme,
-                title = "端侧异步神经精排",
-                subtitle = rerankSubtitle,
-                trailing = ZeroClipComponents.createSwitch(this, prefs.neuralRerankOn, theme = theme) {
-                    overviewController.setNeuralRerankOn(it)
-                    renderCurrentRoute(preserveScroll = true)
-                },
-            ),
-        )
-        coreCard.addView(ZeroClipComponents.createDivider(this, theme))
-        coreCard.addView(
-            ZeroClipComponents.createRow(
-                this,
-                theme,
                 title = "智能联想候选",
-                subtitle = "打完词后结合上下文与端侧神经模型自动推荐后续词（仅点击上屏，不抢空格）",
+                subtitle = "打完词后结合上下文自动推荐后续词（仅点击上屏，不抢空格）",
                 trailing = ZeroClipComponents.createSwitch(
                     this,
                     extraStore.nextWordPredictionOn.value,
@@ -1307,6 +1458,151 @@ class SettingsActivity : AppCompatActivity() {
 
         // 5. 验证码快捷填入（通知监听为主 + 可选短信直读兜底，纯本地零上传）
         renderOtpAutoFillCard(theme, container)
+
+        // 6. 渐进式披露：高级输入选项（默认折叠，保留全部安全默认值）
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "高级输入选项"))
+        val advCard = ZeroClipComponents.createCard(this, theme)
+        advCard.addView(
+            ZeroClipComponents.createRow(
+                this,
+                theme,
+                title = "高级输入选项",
+                subtitle = if (showAdvancedInputExpanded) {
+                    "点击收起专家布局、拼音栏、热区校准与智能精排选项"
+                } else {
+                    "14 键布局、音节筛选栏、拼音栏防抖、热区校准、英文白名单与智能精排"
+                },
+                trailing = ZeroClipComponents.createBadge(
+                    this,
+                    theme,
+                    if (showAdvancedInputExpanded) "收起 ▲" else "展开 ▼",
+                    BadgeTone.MUTED,
+                ),
+                onClick = {
+                    showAdvancedInputExpanded = !showAdvancedInputExpanded
+                    renderCurrentRoute(preserveScroll = true)
+                },
+            ),
+        )
+        if (showAdvancedInputExpanded) {
+            advCard.addView(ZeroClipComponents.createDivider(this, theme))
+            advCard.addView(
+                ZeroClipComponents.createVerticalBlock(this).apply {
+                    addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "中文 14 键布局"))
+                    addView(
+                        ZeroClipComponents.createBodyText(
+                            this@SettingsActivity,
+                            theme,
+                            "可切换标准 QWERTY 14 键或低冲突实验布局",
+                        ),
+                    )
+                    addView(
+                        ZeroClipComponents.createSegmentedControl(
+                            this@SettingsActivity,
+                            theme,
+                            listOf(
+                                LayoutPref.STANDARD_14.name to "标准 14 键",
+                                LayoutPref.LOW_CONFLICT_14.name to "低冲突 14 键",
+                            ),
+                            prefs.layout.name,
+                        ) { key ->
+                            overviewController.setLayout(LayoutPref.valueOf(key))
+                        },
+                    )
+                },
+            )
+            advCard.addView(ZeroClipComponents.createDivider(this, theme))
+            advCard.addView(
+                ZeroClipComponents.createVerticalBlock(this).apply {
+                    addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "音节筛选栏"))
+                    addView(
+                        ZeroClipComponents.createSegmentedControl(
+                            this@SettingsActivity,
+                            theme,
+                            listOf(
+                                SylRailPolicy.EXPAND_ONLY.name to "展开态",
+                                SylRailPolicy.ALWAYS_RESERVED.name to "常驻",
+                                SylRailPolicy.HIDDEN.name to "隐藏",
+                            ),
+                            prefs.sylRailPolicy.name,
+                        ) { key ->
+                            overviewController.setSylRailPolicy(SylRailPolicy.valueOf(key))
+                        },
+                    )
+                },
+            )
+            advCard.addView(ZeroClipComponents.createDivider(this, theme))
+            advCard.addView(
+                ZeroClipComponents.createVerticalBlock(this).apply {
+                    addView(ZeroClipComponents.createLabel(this@SettingsActivity, theme, "拼音栏显示方式（防抖动）"))
+                    addView(
+                        ZeroClipComponents.createBodyText(
+                            this@SettingsActivity,
+                            theme,
+                            "悬浮透明可与输入框无缝贴合且不跳动；内嵌进顶栏不重叠输入框",
+                        ),
+                    )
+                    addView(
+                        ZeroClipComponents.createSegmentedControl(
+                            this@SettingsActivity,
+                            theme,
+                            listOf(
+                                PinyinBarStyle.FIXED_SLOT.name to "悬浮透明",
+                                PinyinBarStyle.INLINE_TOPBAR.name to "内嵌进顶栏",
+                            ),
+                            extraStore.pinyinBarStyle.value.name,
+                        ) { key ->
+                            extraStore.setPinyinBarStyle(PinyinBarStyle.valueOf(key))
+                            showToast("已切换拼音栏显示方式")
+                        },
+                    )
+                },
+            )
+            advCard.addView(ZeroClipComponents.createDivider(this, theme))
+            advCard.addView(
+                ZeroClipComponents.createRow(
+                    this,
+                    theme,
+                    title = "分场景触控热区校准",
+                    subtitle = "按布局与握持姿势自动微调按键热区",
+                    trailing = ZeroClipComponents.createSwitch(this, prefs.touchCalibOn, theme = theme) {
+                        overviewController.setTouchCalibOn(it)
+                    },
+                ),
+            )
+            advCard.addView(ZeroClipComponents.createDivider(this, theme))
+            advCard.addView(
+                ZeroClipComponents.createRow(
+                    this,
+                    theme,
+                    title = "中文态高频英文白名单",
+                    subtitle = "中文输入时保留常见英文词作为次选候选（如 OK / AI / PDF）",
+                    trailing = ZeroClipComponents.createSwitch(this, prefs.enWhitelistOn, theme = theme) {
+                        overviewController.setEnWhitelistOn(it)
+                    },
+                ),
+            )
+            advCard.addView(ZeroClipComponents.createDivider(this, theme))
+            val rerankLoaded = SettingsDependencies.neuralRerankLoadedReader()
+            val rerankSubtitle = when {
+                !prefs.neuralRerankOn -> "已关闭，当前仅使用本地基础排序"
+                rerankLoaded -> "结合上下文后台静默优化候选排序 · 已开启"
+                else -> "结合上下文后台静默优化候选排序 · 待加载"
+            }
+            advCard.addView(
+                ZeroClipComponents.createRow(
+                    this,
+                    theme,
+                    title = "端侧智能精排",
+                    subtitle = rerankSubtitle,
+                    trailing = ZeroClipComponents.createSwitch(this, prefs.neuralRerankOn, theme = theme) {
+                        overviewController.setNeuralRerankOn(it)
+                        renderCurrentRoute(preserveScroll = true)
+                    },
+                ),
+            )
+        }
+        container.addView(advCard)
     }
 
     private fun renderPerAppSceneCard(theme: ZeroClipTheme, container: LinearLayout) {
@@ -1346,7 +1642,7 @@ class SettingsActivity : AppCompatActivity() {
                 theme,
                 title = "管理各场景应用（图标勾选）",
                 subtitle = summarySub,
-                trailing = ZeroClipComponents.createBadge(this, theme, "管理 ›", BadgeTone.BLUE),
+                showChevron = true,
                 onClick = { navigateTo(SettingsViewRoute.APP_SCENES) },
             ),
         )
@@ -1378,8 +1674,18 @@ class SettingsActivity : AppCompatActivity() {
         // 1. Live interactive preview card
         container.addView(ZeroClipComponents.createSectionTitle(this, theme, "实时效果预览"))
         val previewCard = ZeroClipComponents.createCard(this, theme)
-        val previewWrap = ZeroClipComponents.createVerticalBlock(this)
+        val previewWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val p8 = ZeroClipComponents.dp(this@SettingsActivity, 8)
+            setPadding(p8, p8, p8, ZeroClipComponents.dp(this@SettingsActivity, 12))
+        }
         val previewView = MiniKeyboardPreviewView(this).apply {
+            this.cornerRadiusDp = KeyboardSkinCatalog.computeConcentricRadiusDp(
+                outerRadiusDp = ZeroClipDefaults.MODERN_CARD_RADIUS_DP.toFloat(),
+                borderWidthDp = 0.5f,
+                paddingDp = 8f,
+                minRadiusDp = 8f,
+            )
             this.skin = activeSkin
             this.customBgEnabled = skinState.customBgEnabled
             this.customBgBitmap = if (skinState.customBgEnabled && cachedPreviewCustomBgRev == skinState.customBgRevision) {
@@ -1457,8 +1763,8 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
-        // 2. Preset Skins 2-Column Visual Gallery (5 Approved Presets)
-        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "预置皮肤（5 套）"))
+        // 2. Preset Skins + Custom Photo 2×3 Balanced Gallery
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "预置皮肤与自定义背景"))
         val presets = KeyboardSkinCatalog.PRESETS
         var idx = 0
         while (idx < presets.size) {
@@ -1482,16 +1788,18 @@ class SettingsActivity : AppCompatActivity() {
                         showToast("已切换皮肤：${spec.name}")
                         renderCurrentRoute(preserveScroll = true)
                     }
-                    card.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    card.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
                         if (col == 0) marginEnd = (6 * density).toInt() else marginStart = (6 * density).toInt()
                     }
                     rowLayout.addView(card)
                 } else {
-                    rowLayout.addView(Space(this).apply {
-                        layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply {
-                            marginStart = (6 * density).toInt()
-                        }
-                    })
+                    val customCard = createCustomBgGalleryCard(theme, skinState.customBgEnabled, density) {
+                        pickKeyboardBgLauncher.launch("image/*")
+                    }
+                    customCard.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                        marginStart = (6 * density).toInt()
+                    }
+                    rowLayout.addView(customCard)
                 }
             }
             container.addView(rowLayout)
@@ -1560,8 +1868,12 @@ class SettingsActivity : AppCompatActivity() {
             ZeroClipComponents.createSliderRow(
                 context = this,
                 theme = theme,
-                title = "按键不透明度（15%–100%，文字保持清晰）",
+                title = "按键不透明度",
+                subtitle = "15%–100%，仅调整键帽底色，文字保持清晰",
                 initialPercent = (skinState.keyOpacity * 100f).roundToInt().coerceIn(15, 100),
+                minValue = 15,
+                maxValue = 100,
+                valueFormatter = { "${it}%" },
                 onProgressChanged = { pct ->
                     val safePct = pct.coerceIn(15, 100)
                     val op = safePct / 100f
@@ -1581,8 +1893,12 @@ class SettingsActivity : AppCompatActivity() {
             ZeroClipComponents.createSliderRow(
                 context = this,
                 theme = theme,
-                title = "背景遮罩浓度（0%–80%，提升照片可读性）",
+                title = "背景遮罩浓度",
+                subtitle = "0%–80%，适度加深遮罩提升照片可读性",
                 initialPercent = (skinState.bgVeilOpacity * 100f).roundToInt().coerceIn(0, 80),
+                minValue = 0,
+                maxValue = 80,
+                valueFormatter = { if (it == 0) "关闭" else "${it}%" },
                 onProgressChanged = { pct ->
                     val safePct = pct.coerceIn(0, 80)
                     val veil = safePct / 100f
@@ -1615,8 +1931,8 @@ class SettingsActivity : AppCompatActivity() {
                         activeSkinPreviewView?.effectiveIsDark = latest.effectiveIsDark
                         if (latest.customBgEnabled) {
                             overviewController.setDarkMode(latest.effectiveIsDark)
+                            renderCurrentRoute(preserveScroll = true)
                         }
-                        renderCurrentRoute(preserveScroll = true)
                     },
                 )
             },
@@ -1650,7 +1966,7 @@ class SettingsActivity : AppCompatActivity() {
                     this@SettingsActivity,
                     theme,
                     text = if (skinState.customFloatIconEnabled) "更换悬浮图标" else "上传自定义悬浮图标",
-                    style = ButtonStyle.PRIMARY,
+                    style = ButtonStyle.SECONDARY,
                 ) {
                     pickFloatIconLauncher.launch("image/*")
                 }.apply {
@@ -1693,16 +2009,27 @@ class SettingsActivity : AppCompatActivity() {
         density: Float,
         onClick: () -> Unit,
     ): LinearLayout = LinearLayout(this).apply {
+        val outerRadiusDp = 16f
+        val padDp = 10f
+        val borderDp = if (isSelected) 2f else 1f
+        val swatchRadiusPx = KeyboardSkinCatalog.computeConcentricRadiusDp(
+            outerRadiusDp = outerRadiusDp,
+            borderWidthDp = borderDp,
+            paddingDp = padDp,
+            minRadiusDp = 6f,
+        ) * density
         orientation = LinearLayout.VERTICAL
-        setPadding((10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt())
-        background = GradientDrawable().apply {
-            setColor(theme.surface)
-            cornerRadius = 12f * density
-            setStroke(
-                ((if (isSelected) 2f else 1f) * density).toInt().coerceAtLeast(1),
-                if (isSelected) theme.accent else theme.border,
-            )
-        }
+        setPadding((padDp * density).toInt(), (padDp * density).toInt(), (padDp * density).toInt(), (padDp * density).toInt())
+        background = ZeroClipComponents.pressableRoundedBg(
+            fillColor = theme.surface,
+            radiusPx = outerRadiusDp * density,
+            strokeColor = if (isSelected) theme.accent else theme.border,
+            strokeWidthPx = (borderDp * density).toInt().coerceAtLeast(1),
+            rippleColor = ZeroClipComponents.defaultRippleColor(theme),
+        )
+        isClickable = true
+        isFocusable = true
+        ZeroClipComponents.attachPressScale(this)
         setOnClickListener { onClick() }
 
         val swatch = FrameLayout(this@SettingsActivity).apply {
@@ -1717,7 +2044,7 @@ class SettingsActivity : AppCompatActivity() {
                 } else {
                     setColor(spec.bgColors.firstOrNull() ?: Color.WHITE)
                 }
-                cornerRadius = 8f * density
+                cornerRadius = swatchRadiusPx
                 setStroke(density.toInt().coerceAtLeast(1), spec.topBarBorder)
             }
         }
@@ -1801,6 +2128,103 @@ class SettingsActivity : AppCompatActivity() {
         })
     }
 
+    private fun createCustomBgGalleryCard(
+        theme: ZeroClipTheme,
+        isActive: Boolean,
+        density: Float,
+        onClick: () -> Unit,
+    ): LinearLayout = LinearLayout(this).apply {
+        val outerRadiusDp = 16f
+        val padDp = 10f
+        val borderDp = if (isActive) 2f else 1.25f
+        val swatchRadiusPx = KeyboardSkinCatalog.computeConcentricRadiusDp(
+            outerRadiusDp = outerRadiusDp,
+            borderWidthDp = borderDp,
+            paddingDp = padDp,
+            minRadiusDp = 6f,
+        ) * density
+        orientation = LinearLayout.VERTICAL
+        setPadding((padDp * density).toInt(), (padDp * density).toInt(), (padDp * density).toInt(), (padDp * density).toInt())
+        val baseCard = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = outerRadiusDp * density
+            setColor(if (isActive) theme.accentSoft else theme.surface)
+            setStroke(
+                (borderDp * density).toInt().coerceAtLeast(1),
+                if (isActive) theme.accent else theme.border,
+                if (isActive) 0f else 6f * density,
+                if (isActive) 0f else 4f * density,
+            )
+        }
+        val maskCard = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = outerRadiusDp * density
+            setColor(Color.WHITE)
+        }
+        background = android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(ZeroClipComponents.defaultRippleColor(theme)),
+            baseCard,
+            maskCard,
+        )
+        isClickable = true
+        isFocusable = true
+        ZeroClipComponents.attachPressScale(this)
+        setOnClickListener { onClick() }
+
+        val swatch = FrameLayout(this@SettingsActivity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (52 * density).toInt(),
+            ).apply { bottomMargin = (8 * density).toInt() }
+            background = GradientDrawable().apply {
+                setColor(theme.accentSoft)
+                cornerRadius = swatchRadiusPx
+                setStroke(
+                    density.toInt().coerceAtLeast(1),
+                    theme.accent,
+                    5f * density,
+                    3.5f * density,
+                )
+            }
+        }
+        swatch.addView(
+            TextView(this@SettingsActivity).apply {
+                text = "＋"
+                textSize = 22f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(theme.accent)
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                )
+            },
+        )
+        addView(swatch)
+
+        val titleRow = LinearLayout(this@SettingsActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(TextView(this@SettingsActivity).apply {
+            text = "自定义相册背景"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(theme.accent)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        if (isActive) {
+            titleRow.addView(ZeroClipComponents.createBadge(this@SettingsActivity, theme, "使用中", BadgeTone.OK))
+        }
+        addView(titleRow)
+        addView(TextView(this@SettingsActivity).apply {
+            text = "从本地相册挑选"
+            textSize = 11.5f
+            setTextColor(theme.subText)
+            setPadding(0, (3 * density).toInt(), 0, 0)
+        })
+    }
+
     private fun handlePickedKeyboardBgUri(uri: Uri) {
         showToast("正在处理背景图片…")
         activityScope.launch {
@@ -1860,8 +2284,8 @@ class SettingsActivity : AppCompatActivity() {
 
         // Top control card: global switch + 3 segmented scene tabs + active tab hint & clear button
         val topCard = ZeroClipComponents.createCard(this, theme)
-        val switchSubtitleViewRef = arrayOfNulls<TextView>(1)
-        val switchRow = ZeroClipComponents.createRow(
+        lateinit var switchRow: LinearLayout
+        switchRow = ZeroClipComponents.createRow(
             this,
             theme,
             title = "启用按应用自动切换场景",
@@ -1876,16 +2300,16 @@ class SettingsActivity : AppCompatActivity() {
                 theme = theme,
             ) { checked ->
                 extraStore.setPerAppSceneAutoOn(checked)
-                switchSubtitleViewRef[0]?.text = if (checked) {
-                    "按前台应用自动切换标点与语音风格（仅本地匹配，不上传）"
-                } else {
-                    "已暂停自动切换，当前预设仍会保留"
-                }
+                ZeroClipComponents.updateRowSubtitle(
+                    switchRow,
+                    if (checked) {
+                        "按前台应用自动切换标点与语音风格（仅本地匹配，不上传）"
+                    } else {
+                        "已暂停自动切换，当前预设仍会保留"
+                    },
+                )
             },
         )
-        // Find subtitle TextView safely inside switchRow for light in-place text update.
-        val textCol = (switchRow.getChildAt(0) as? ViewGroup)
-        switchSubtitleViewRef[0] = textCol?.getChildAt(1) as? TextView
         topCard.addView(switchRow)
         topCard.addView(ZeroClipComponents.createDivider(this, theme))
 
@@ -1925,10 +2349,15 @@ class SettingsActivity : AppCompatActivity() {
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(theme.danger)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            background = pillBg(theme.dangerSoft, 8f)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = ZeroClipComponents.pressableRoundedBg(
+                fillColor = theme.dangerSoft,
+                radiusPx = dp(8).toFloat(),
+                rippleColor = ZeroClipComponents.defaultRippleColor(theme),
+            )
             isClickable = true
             isFocusable = true
+            ZeroClipComponents.attachPressScale(this)
         }
         hintRow.addView(hintTv)
         hintRow.addView(clearBtn)
@@ -2021,14 +2450,27 @@ class SettingsActivity : AppCompatActivity() {
                 AppSceneProfileResolver.detectKind(tile.pkg, 0, emptyMap()) == selectedSceneTab
 
             val bgDrawable = when {
-                isCheckedHere -> pillBg(theme.accentSoft, 12f, theme.accent, 1.5f)
-                else -> pillBg(theme.surface, 12f, theme.border, 1f)
+                isCheckedHere -> ZeroClipComponents.pressableRoundedBg(
+                    fillColor = theme.accentSoft,
+                    radiusPx = dpF(12f),
+                    strokeColor = theme.accent,
+                    strokeWidthPx = dpF(1.5f).roundToInt().coerceAtLeast(1),
+                    rippleColor = ZeroClipComponents.defaultRippleColor(theme),
+                )
+                else -> ZeroClipComponents.pressableRoundedBg(
+                    fillColor = theme.surface,
+                    radiusPx = dpF(12f),
+                    strokeColor = ZeroClipComponents.softHairlineColor(theme),
+                    strokeWidthPx = ZeroClipComponents.hairlineStrokePx(this),
+                    rippleColor = ZeroClipComponents.defaultRippleColor(theme),
+                )
             }
             val tileView = FrameLayout(this).apply {
                 background = bgDrawable
                 alpha = if (isOtherScene) 0.72f else 1f
                 isClickable = true
                 isFocusable = true
+                ZeroClipComponents.attachPressScale(this, 0.96f)
                 setOnClickListener {
                     val curAssigned = extraStore.perAppSceneOverrides.value[tile.pkg]
                     when {
@@ -2253,11 +2695,24 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         clearBtn.setOnClickListener {
-            val removed = extraStore.clearSceneOverridesForKind(selectedSceneTab)
-            if (removed > 0) {
-                showToast("已清空「${selectedSceneTab.label}」的 $removed 个应用")
+            val targetKind = selectedSceneTab
+            val assignedCount = extraStore.perAppSceneOverrides.value.values.count { it == targetKind }
+            if (assignedCount == 0) {
+                showToast("「${targetKind.label}」暂无已指定应用")
+                return@setOnClickListener
             }
-            refreshGrid()
+            AlertDialog.Builder(this)
+                .setTitle("清空「${targetKind.label}」场景")
+                .setMessage("确定清空该场景下的 $assignedCount 个应用归类吗？清空后这些应用将恢复默认场景。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认清空") { _, _ ->
+                    val removed = extraStore.clearSceneOverridesForKind(targetKind)
+                    if (removed > 0) {
+                        showToast("已清空「${targetKind.label}」的 $removed 个应用")
+                    }
+                    refreshGrid()
+                }
+                .show()
         }
 
         filterPill.setOnClickListener {
@@ -2548,7 +3003,7 @@ class SettingsActivity : AppCompatActivity() {
                 this,
                 theme,
                 title = "悬浮会议实录按钮",
-                subtitle = "浅色极简悬浮图标，点击随时开启多人语音转写与导出 Markdown",
+                subtitle = "浅色极简悬浮图标，点击随时开启多人语音转写与导出文本记录",
                 trailing = ZeroClipComponents.createSwitch(this, prefs.floatCapsuleOn, theme = theme) { desired ->
                     if (desired && !Settings.canDrawOverlays(this)) {
                         overviewController.setFloatCapsuleOn(false)
@@ -2651,7 +3106,7 @@ class SettingsActivity : AppCompatActivity() {
                             ZeroClipComponents.createButton(
                                 this@SettingsActivity,
                                 theme,
-                                text = "前往 AI 助手与云端网关调整 ›",
+                                text = "前往 AI 服务与模型调整 ›",
                                 style = ButtonStyle.SECONDARY,
                             ) {
                                 navigateTo(SettingsViewRoute.BYOK_GATEWAY)
@@ -2698,20 +3153,20 @@ class SettingsActivity : AppCompatActivity() {
                     enabled = !pack.downloading,
                 ) {
                     if (pack.downloaded) {
-                        if (pack.bypassedByActiveCloud) {
-                            android.app.AlertDialog.Builder(this@SettingsActivity)
-                                .setTitle("移除未启用模型包")
-                                .setMessage("「${pack.name}」当前已被云端模型能力接管且未参与运行，移除可释放约 ${OverviewSettingsController.approxPackSizeMb(pack.id)} MB 空间。是否确认移除？")
-                                .setNegativeButton("取消", null)
-                                .setPositiveButton("确认移除") { _, _ ->
-                                    overviewController.removeOfflinePack(pack.id)
-                                    renderCurrentRoute(preserveScroll = true)
-                                }
-                                .show()
+                        val removeMsg = if (pack.bypassedByActiveCloud) {
+                            "「${pack.name}」当前已被云端模型能力接管且未参与运行，移除可释放约 ${OverviewSettingsController.approxPackSizeMb(pack.id)} MB 空间。是否确认移除？"
                         } else {
-                            overviewController.removeOfflinePack(pack.id)
-                            renderCurrentRoute()
+                            "移除「${pack.name}」（约 ${OverviewSettingsController.approxPackSizeMb(pack.id)} MB）后，依赖该离线包的本地识别功能需重新下载才能使用。是否确认移除？"
                         }
+                        AlertDialog.Builder(this@SettingsActivity)
+                            .setTitle(if (pack.bypassedByActiveCloud) "移除未启用模型包" else "移除本地模型包")
+                            .setMessage(removeMsg)
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("确认移除") { _, _ ->
+                                overviewController.removeOfflinePack(pack.id)
+                                renderCurrentRoute(preserveScroll = true)
+                            }
+                            .show()
                     } else {
                         triggerSequentialPackDownloads(listOf(pack.id))
                     }
@@ -2995,7 +3450,9 @@ class SettingsActivity : AppCompatActivity() {
                         if (mem.workerRunning) "运行中" else "未启动",
                         mem.workerIdleAutoReclaimSec,
                     )
-                    addView(ZeroClipComponents.createBodyText(this@SettingsActivity, theme, memLine))
+                    addView(ZeroClipComponents.createBodyText(this@SettingsActivity, theme, memLine).apply {
+                        fontFeatureSettings = "tnum"
+                    })
                     addView(ZeroClipComponents.createSpacer(this@SettingsActivity, 4))
                     addView(ZeroClipComponents.createBodyText(this@SettingsActivity, theme, "所有离线模型包仅在用户主动点击后才会开始下载。"))
                 },
@@ -3228,70 +3685,308 @@ class SettingsActivity : AppCompatActivity() {
         container.addView(sectionTitle)
         val styleStore = SettingsDependencies.rewriteStyleStore
         val styles = styleStore.listAll()
+        val firstEnabledId = styles.firstOrNull { it.enabled }?.id
         val card = ZeroClipComponents.createCard(this, theme)
+
+        fun createCompactStyleAction(
+            label: String,
+            enabled: Boolean = true,
+            isDanger: Boolean = false,
+            contentDesc: String = label,
+            onClick: () -> Unit,
+        ): TextView {
+            val fill = when {
+                isDanger -> theme.dangerSoft
+                else -> theme.mutedBg
+            }
+            val fg = when {
+                isDanger -> theme.danger
+                else -> theme.text
+            }
+            val stroke = when {
+                isDanger -> theme.danger
+                theme.useObsidianHairline -> 0x26FFFFFF
+                else -> theme.border
+            }
+            return TextView(this).apply {
+                text = label
+                contentDescription = contentDesc
+                gravity = Gravity.CENTER
+                isSingleLine = true
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(fg)
+                isEnabled = enabled
+                isClickable = enabled
+                isFocusable = enabled
+                alpha = if (enabled) 1f else 0.36f
+                minHeight = ZeroClipComponents.dp(this@SettingsActivity, 32)
+                minWidth = ZeroClipComponents.dp(this@SettingsActivity, 34)
+                setPadding(
+                    ZeroClipComponents.dp(this@SettingsActivity, 10),
+                    ZeroClipComponents.dp(this@SettingsActivity, 5),
+                    ZeroClipComponents.dp(this@SettingsActivity, 10),
+                    ZeroClipComponents.dp(this@SettingsActivity, 5),
+                )
+                background = ZeroClipComponents.pressableRoundedBg(
+                    fillColor = fill,
+                    radiusPx = ZeroClipComponents.dpF(this@SettingsActivity, 9f),
+                    strokeColor = stroke,
+                    strokeWidthPx = ZeroClipComponents.dp(this@SettingsActivity, 1).coerceAtLeast(1),
+                    rippleColor = ZeroClipComponents.defaultRippleColor(theme, isPrimaryFilled = false),
+                )
+                if (enabled) {
+                    ZeroClipComponents.attachPressScale(this)
+                    setOnClickListener { onClick() }
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
+            }
+        }
+
+        fun createCompactPill(text: String, bg: Int, fg: Int): TextView = TextView(this).apply {
+            this.text = text
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            isSingleLine = true
+            setTextColor(fg)
+            gravity = Gravity.CENTER
+            setPadding(
+                ZeroClipComponents.dp(this@SettingsActivity, 7),
+                ZeroClipComponents.dp(this@SettingsActivity, 2),
+                ZeroClipComponents.dp(this@SettingsActivity, 7),
+                ZeroClipComponents.dp(this@SettingsActivity, 2),
+            )
+            background = GradientDrawable().apply {
+                setColor(bg)
+                cornerRadius = ZeroClipComponents.dpF(this@SettingsActivity, 999f)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        // Top subtle guidance row so users know #1 enabled style becomes the default in Rewrite panel
+        card.addView(
+            TextView(this).apply {
+                text = "第 1 个已启用风格将在打开「帮写改写」时默认选中，可通过置顶或上下箭头调整顺序。"
+                textSize = 12f
+                setTextColor(theme.subText)
+                setLineSpacing(0f, 1.3f)
+                setPadding(
+                    ZeroClipComponents.dp(this@SettingsActivity, 16),
+                    ZeroClipComponents.dp(this@SettingsActivity, 10),
+                    ZeroClipComponents.dp(this@SettingsActivity, 16),
+                    ZeroClipComponents.dp(this@SettingsActivity, 10),
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
+            },
+        )
+        card.addView(ZeroClipComponents.createDivider(this, theme))
+
         styles.forEachIndexed { idx, item ->
             if (idx > 0) card.addView(ZeroClipComponents.createDivider(this, theme))
-            val tag = if (item.isBuiltin) "内置" else "自定义"
-            val subtitle = "$tag · ${item.promptInstruction}"
-            val trailing: View = LinearLayout(this).apply {
+            val isDefaultFirst = item.id == firstEnabledId
+            val itemAlpha = if (item.enabled) 1f else 0.56f
+            val rowBlock = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(
+                    ZeroClipComponents.dp(this@SettingsActivity, 16),
+                    ZeroClipComponents.dp(this@SettingsActivity, 12),
+                    ZeroClipComponents.dp(this@SettingsActivity, 16),
+                    ZeroClipComponents.dp(this@SettingsActivity, 12),
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
+            }
+
+            // Row 1: Order index + Style name (flex, single-line) + Compact badges + Switch
+            val headerRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                addView(
-                    ZeroClipComponents.createButton(this@SettingsActivity, theme, "编辑", ButtonStyle.SECONDARY) {
-                        showRewriteStyleDialog(existing = item)
-                    },
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
                 )
-                if (!item.isBuiltin) {
-                    addView(View(this@SettingsActivity).apply {
-                        layoutParams = LinearLayout.LayoutParams(ZeroClipComponents.dp(this@SettingsActivity, 4), 1)
-                    })
-                    addView(
-                        ZeroClipComponents.createButton(this@SettingsActivity, theme, "删", ButtonStyle.DANGER) {
-                            AlertDialog.Builder(this@SettingsActivity)
-                                .setTitle("删除自定义风格")
-                                .setMessage("确认删除「${item.label}」吗？")
-                                .setNegativeButton("取消", null)
-                                .setPositiveButton("删除") { _, _ ->
-                                    styleStore.deleteCustom(item.id)
-                                    showToast("已删除「${item.label}」")
-                                    renderCurrentRoute(preserveScroll = true)
-                                }
-                                .show()
-                        },
-                    )
+            }
+            val indexPill = createCompactPill(
+                text = "#${idx + 1}",
+                bg = if (isDefaultFirst) theme.accentSoft else theme.mutedBg,
+                fg = if (isDefaultFirst) theme.accent else theme.subText,
+            )
+            headerRow.addView(indexPill)
+
+            val titleTv = TextView(this).apply {
+                text = item.label
+                textSize = 15f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(theme.text)
+                alpha = itemAlpha
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = ZeroClipComponents.dp(this@SettingsActivity, 8)
+                    marginEnd = ZeroClipComponents.dp(this@SettingsActivity, 6)
                 }
-                addView(
-                    ZeroClipComponents.createSwitch(this@SettingsActivity, item.enabled, theme = theme) { desired ->
-                        val ok = styleStore.setEnabled(item.id, desired)
-                        if (!ok) {
-                            showToast("至少需保留 1 个启用风格")
-                        }
-                        renderCurrentRoute(preserveScroll = true)
+            }
+            headerRow.addView(titleTv)
+
+            if (isDefaultFirst) {
+                headerRow.addView(
+                    createCompactPill("默认", theme.accentSoft, theme.accent).apply {
+                        (layoutParams as LinearLayout.LayoutParams).marginEnd =
+                            ZeroClipComponents.dp(this@SettingsActivity, 5)
                     },
                 )
             }
-            card.addView(
-                ZeroClipComponents.createRow(
-                    this,
-                    theme,
-                    title = item.label,
-                    subtitle = subtitle,
-                    trailing = trailing,
-                ),
+            headerRow.addView(
+                createCompactPill(
+                    text = if (item.isBuiltin) "内置" else "自定义",
+                    bg = if (item.isBuiltin) theme.mutedBg else theme.successSoft,
+                    fg = if (item.isBuiltin) theme.subText else theme.success,
+                ).apply {
+                    (layoutParams as LinearLayout.LayoutParams).marginEnd =
+                        ZeroClipComponents.dp(this@SettingsActivity, 10)
+                },
             )
+            headerRow.addView(
+                ZeroClipComponents.createSwitch(this@SettingsActivity, item.enabled, theme = theme) { desired ->
+                    val ok = styleStore.setEnabled(item.id, desired)
+                    if (!ok) {
+                        showToast("至少需保留 1 个启用风格")
+                    }
+                    renderCurrentRoute(preserveScroll = true)
+                },
+            )
+            rowBlock.addView(headerRow)
+
+            // Row 2: Full-width prompt summary (2 lines max, clean ellipsis)
+            rowBlock.addView(
+                TextView(this).apply {
+                    text = item.promptInstruction
+                    textSize = 12.5f
+                    setTextColor(theme.subText)
+                    alpha = itemAlpha
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setLineSpacing(0f, 1.32f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        topMargin = ZeroClipComponents.dp(this@SettingsActivity, 6)
+                    }
+                },
+            )
+
+            // Row 3: Dedicated action bar — Sort controls (left) + Edit / Delete (right)
+            val actionBar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    topMargin = ZeroClipComponents.dp(this@SettingsActivity, 10)
+                }
+            }
+            val btnGap = ZeroClipComponents.dp(this@SettingsActivity, 6)
+            actionBar.addView(
+                createCompactStyleAction(
+                    label = "置顶",
+                    enabled = idx > 0,
+                    contentDesc = "置顶${item.label}",
+                ) {
+                    if (styleStore.moveToTop(item.id)) {
+                        showToast("已将「${item.label}」移到第 1 位")
+                        renderCurrentRoute(preserveScroll = true)
+                    }
+                }.apply {
+                    (layoutParams as LinearLayout.LayoutParams).marginEnd = btnGap
+                },
+            )
+            actionBar.addView(
+                createCompactStyleAction(
+                    label = "↑",
+                    enabled = idx > 0,
+                    contentDesc = "上移${item.label}",
+                ) {
+                    if (styleStore.moveBy(item.id, -1)) {
+                        renderCurrentRoute(preserveScroll = true)
+                    }
+                }.apply {
+                    (layoutParams as LinearLayout.LayoutParams).marginEnd = btnGap
+                },
+            )
+            actionBar.addView(
+                createCompactStyleAction(
+                    label = "↓",
+                    enabled = idx < styles.lastIndex,
+                    contentDesc = "下移${item.label}",
+                ) {
+                    if (styleStore.moveBy(item.id, +1)) {
+                        renderCurrentRoute(preserveScroll = true)
+                    }
+                },
+            )
+            actionBar.addView(
+                View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+                },
+            )
+            actionBar.addView(
+                createCompactStyleAction(
+                    label = "编辑",
+                    contentDesc = "编辑${item.label}",
+                ) {
+                    showRewriteStyleDialog(existing = item)
+                },
+            )
+            if (!item.isBuiltin) {
+                actionBar.addView(
+                    createCompactStyleAction(
+                        label = "删除",
+                        isDanger = true,
+                        contentDesc = "删除${item.label}",
+                    ) {
+                        AlertDialog.Builder(this@SettingsActivity)
+                            .setTitle("删除自定义风格")
+                            .setMessage("确认删除「${item.label}」吗？")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("删除") { _, _ ->
+                                styleStore.deleteCustom(item.id)
+                                showToast("已删除「${item.label}」")
+                                renderCurrentRoute(preserveScroll = true)
+                            }
+                            .show()
+                    }.apply {
+                        (layoutParams as LinearLayout.LayoutParams).marginStart = btnGap
+                    },
+                )
+            }
+            rowBlock.addView(actionBar)
+            card.addView(rowBlock)
         }
         card.addView(ZeroClipComponents.createDivider(this, theme))
         card.addView(
             ZeroClipComponents.createButtonRow(
                 this,
                 listOf(
-                    ZeroClipComponents.createButton(this, theme, "+ 新增自定义风格", ButtonStyle.PRIMARY) {
+                    ZeroClipComponents.createButton(this, theme, "+ 新增风格", ButtonStyle.PRIMARY) {
                         showRewriteStyleDialog(existing = null)
                     },
                     ZeroClipComponents.createButton(this, theme, "恢复默认", ButtonStyle.SECONDARY) {
                         AlertDialog.Builder(this)
                             .setTitle("恢复默认改写风格")
-                            .setMessage("将恢复 6 个内置风格并清除自定义风格，确认继续？")
+                            .setMessage("将恢复 6 个内置风格与默认排序并清除自定义风格，确认继续？")
                             .setNegativeButton("取消", null)
                             .setPositiveButton("确认恢复") { _, _ ->
                                 styleStore.resetDefaults()
@@ -3301,7 +3996,15 @@ class SettingsActivity : AppCompatActivity() {
                             .show()
                     },
                 ),
-            ),
+            ).apply {
+                (layoutParams as? LinearLayout.LayoutParams)?.topMargin = 0
+                setPadding(
+                    ZeroClipComponents.dp(this@SettingsActivity, 16),
+                    ZeroClipComponents.dp(this@SettingsActivity, 12),
+                    ZeroClipComponents.dp(this@SettingsActivity, 16),
+                    ZeroClipComponents.dp(this@SettingsActivity, 14),
+                )
+            },
         )
         container.addView(card)
     }
@@ -3705,6 +4408,7 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun renderProviderEditorView(theme: ZeroClipTheme, container: LinearLayout) {
         val st = editorController.state.value
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "服务凭据与接口"))
         val card = ZeroClipComponents.createCard(this, theme)
 
         if (!st.isBuiltinPreset) {
@@ -3872,11 +4576,13 @@ class SettingsActivity : AppCompatActivity() {
                 },
             )
         }
-        card.addView(ZeroClipComponents.createDivider(this, theme))
+        container.addView(card)
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "模型与场景绑定"))
+        val modelCard = ZeroClipComponents.createCard(this, theme)
 
         // Chat model ID (hidden for pure-ASR providers such as doubao_asr)
         if (!st.isPureAsrProvider) {
-            card.addView(
+            modelCard.addView(
                 ZeroClipComponents.createVerticalBlock(this).apply {
                     addView(
                         ZeroClipComponents.createFormLabelRow(
@@ -3952,11 +4658,11 @@ class SettingsActivity : AppCompatActivity() {
                     }
                 },
             )
-            card.addView(ZeroClipComponents.createDivider(this, theme))
+            modelCard.addView(ZeroClipComponents.createDivider(this, theme))
         }
 
         // ASR model ID (required for pure-ASR providers, optional otherwise)
-        card.addView(
+        modelCard.addView(
             ZeroClipComponents.createVerticalBlock(this).apply {
                 val asrLabel = if (st.isPureAsrProvider) "ASR 语音识别模型 ID" else "可选 ASR 语音识别模型 ID"
                 addView(ZeroClipComponents.createFormLabelRow(this@SettingsActivity, theme, asrLabel))
@@ -4050,10 +4756,12 @@ class SettingsActivity : AppCompatActivity() {
                 }
             },
         )
-        card.addView(ZeroClipComponents.createDivider(this, theme))
+        container.addView(modelCard)
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "接口地址与安全策略"))
+        val endpointCard = ZeroClipComponents.createCard(this, theme)
 
         // Base URL with mandatory re-auth note
-        card.addView(
+        endpointCard.addView(
             ZeroClipComponents.createVerticalBlock(this).apply {
                 addView(
                     ZeroClipComponents.createFormLabelRow(
@@ -4087,19 +4795,19 @@ class SettingsActivity : AppCompatActivity() {
                         this@SettingsActivity,
                         theme,
                         if (st.requiresEndpointReauth) {
-                            "⚠ 检测到 Base URL 已变更：测速与保存均已锁定，需弹窗确认重新授权。"
+                            "检测到接口地址已变更：测速与保存均已锁定，需弹窗确认重新授权。"
                         } else {
-                            "安全策略：修改已绑定凭据的 Base URL 后，测速与保存均须重新授权确认。"
+                            "安全策略：修改已绑定凭据的接口地址后，测速与保存均须重新授权确认。"
                         },
                         color = hintColor,
                     ),
                 )
             },
         )
-        card.addView(ZeroClipComponents.createDivider(this, theme))
+        endpointCard.addView(ZeroClipComponents.createDivider(this, theme))
 
         // Scene bindings
-        card.addView(
+        endpointCard.addView(
             ZeroClipComponents.createVerticalBlock(this).apply {
                 addView(ZeroClipComponents.createFormLabelRow(this@SettingsActivity, theme, "场景独立绑定 / 解绑"))
                 val chips = ZeroClipComponents.createChipGroup(this@SettingsActivity)
@@ -4124,10 +4832,12 @@ class SettingsActivity : AppCompatActivity() {
                 addView(chips)
             },
         )
-        card.addView(ZeroClipComponents.createDivider(this, theme))
+        container.addView(endpointCard)
+        container.addView(ZeroClipComponents.createSectionTitle(this, theme, "连通性与测速报告"))
+        val probeCard = ZeroClipComponents.createCard(this, theme)
 
         // Itemized Probe Report Card
-        card.addView(
+        probeCard.addView(
             ZeroClipComponents.createVerticalBlock(this).apply {
                 addView(ZeroClipComponents.createFormLabelRow(this@SettingsActivity, theme, "分项能力探测报告"))
                 val report = st.probeReport
@@ -4157,7 +4867,7 @@ class SettingsActivity : AppCompatActivity() {
                 }
             },
         )
-        container.addView(card)
+        container.addView(probeCard)
 
         // Actions
         val probeBtn = ZeroClipComponents.createButton(
@@ -4403,7 +5113,7 @@ class SettingsActivity : AppCompatActivity() {
                 val pickBtn = ZeroClipComponents.createButton(
                     this@SettingsActivity,
                     theme,
-                    "📂 选择本地词库文件导入",
+                    "选择本地词库文件导入",
                     ButtonStyle.PRIMARY,
                 ) {
                     pickDictLauncher.launch(DictImportFilter.SAF_MIME_TYPES)
@@ -4593,8 +5303,15 @@ class SettingsActivity : AppCompatActivity() {
                         })
                         addView(
                             ZeroClipComponents.createButton(this@SettingsActivity, theme, "卸载", ButtonStyle.DANGER) {
-                                dictController.uninstallLocalShard(shard.kind)
-                                renderCurrentRoute()
+                                AlertDialog.Builder(this@SettingsActivity)
+                                    .setTitle("卸载本机生态分片")
+                                    .setMessage("确认卸载「${shard.name}」？卸载后不会影响通讯录或已安装应用，随时可重新导入。")
+                                    .setNegativeButton("取消", null)
+                                    .setPositiveButton("确认卸载") { _, _ ->
+                                        dictController.uninstallLocalShard(shard.kind)
+                                        renderCurrentRoute(preserveScroll = true)
+                                    }
+                                    .show()
                             },
                         )
                     }
@@ -4629,8 +5346,15 @@ class SettingsActivity : AppCompatActivity() {
                 if (shard.kind == DictShardKind.IMPORTED_EXT) {
                     addView(
                         ZeroClipComponents.createButton(this@SettingsActivity, theme, "移除", ButtonStyle.DANGER) {
-                            dictController.removeImportedShard(shard.id)
-                            renderCurrentRoute()
+                            AlertDialog.Builder(this@SettingsActivity)
+                                .setTitle("移除外部词库分片")
+                                .setMessage("确认移除已导入的「${shard.name}」（${shard.wordCount} 词）？")
+                                .setNegativeButton("取消", null)
+                                .setPositiveButton("确认移除") { _, _ ->
+                                    dictController.removeImportedShard(shard.id)
+                                    renderCurrentRoute(preserveScroll = true)
+                                }
+                                .show()
                         },
                     )
                     addView(ZeroClipComponents.createSwitch(this@SettingsActivity, shard.enabled, theme = theme) {
@@ -4736,8 +5460,15 @@ class SettingsActivity : AppCompatActivity() {
                 }
 
                 val clearBtn = ZeroClipComponents.createButton(this@SettingsActivity, theme, "清空观察池", ButtonStyle.SECONDARY) {
-                    dictController.clearStaging()
-                    renderCurrentRoute()
+                    AlertDialog.Builder(this@SettingsActivity)
+                        .setTitle("清空观察池")
+                        .setMessage("确认清空尚未转正的候选新词观察池？不影响已保存的个人词与二元搭配。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("确认清空") { _, _ ->
+                            dictController.clearStaging()
+                            renderCurrentRoute(preserveScroll = true)
+                        }
+                        .show()
                 }
                 val resetBtn = ZeroClipComponents.createButton(this@SettingsActivity, theme, "重置学习数据", ButtonStyle.DANGER) {
                     AlertDialog.Builder(this@SettingsActivity)
@@ -6041,6 +6772,21 @@ class SettingsActivity : AppCompatActivity() {
         const val EXTRA_INITIAL_ROUTE = "typeneo_settings_initial_route"
         const val EXTRA_SCROLL_TO_SECTION = "typeneo_settings_scroll_to_section"
         private const val STATE_CURRENT_ROUTE = "state_current_route"
+        private const val STATE_ROUTE_BACK_STACK = "state_route_back_stack"
+
+        internal fun resolveParentRoute(route: SettingsViewRoute): SettingsViewRoute? = when (route) {
+            SettingsViewRoute.KEYBOARD_SKINS,
+            SettingsViewRoute.APP_SCENES,
+            -> SettingsViewRoute.KEYBOARD_UX
+            SettingsViewRoute.PROVIDER_EDITOR -> SettingsViewRoute.BYOK_GATEWAY
+            SettingsViewRoute.KEYBOARD_UX,
+            SettingsViewRoute.VOICE_AND_MEETING,
+            SettingsViewRoute.BYOK_GATEWAY,
+            SettingsViewRoute.DICT_MANAGER,
+            SettingsViewRoute.PRIVACY_AND_DIAG,
+            -> SettingsViewRoute.OVERVIEW
+            SettingsViewRoute.OVERVIEW -> null
+        }
 
         fun createIntent(context: android.content.Context, initialRoute: SettingsViewRoute = SettingsViewRoute.OVERVIEW): Intent =
             Intent(context, SettingsActivity::class.java).putExtra(EXTRA_INITIAL_ROUTE, initialRoute.name)

@@ -519,7 +519,7 @@ class AskAiPanelController(
         val optionalRules = optionalRulesProvider()
         val sanitized = sanitizer.sanitize(question, optionalRules)
         val label = (sourceLabel ?: "第 ${mutableTurns.size + 1} 轮追问") +
-            if (sanitized.redactions.isNotEmpty()) " · 🛡已脱敏 ${sanitized.redactions.size} 项" else ""
+            if (sanitized.redactions.isNotEmpty()) " · 已脱敏 ${sanitized.redactions.size} 项" else ""
 
         val turnIndex = mutableTurns.size
         val turn = AskTurn(
@@ -928,10 +928,10 @@ class AskAiPanelView(
             isVerticalScrollBarEnabled = false
             background = PanelTheme.roundedBg(
                 PanelTheme.surface(tokens),
-                12f,
+                14f,
                 d,
                 strokeColor = PanelTheme.border(tokens),
-                strokeWidthDp = 0.6f,
+                strokeWidthDp = 0.5f,
             )
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
                 bottomMargin = PanelTheme.dp(6, d)
@@ -1049,10 +1049,10 @@ class AskAiPanelView(
         grabView.background = PanelTheme.roundedBg(PanelTheme.sub(tokens), 999f, d)
         streamScroll.background = PanelTheme.roundedBg(
             PanelTheme.surface(tokens),
-            12f,
+            14f,
             d,
             strokeColor = PanelTheme.border(tokens),
-            strokeWidthDp = 0.6f,
+            strokeWidthDp = 0.5f,
         )
         dockBar.background = PanelTheme.roundedBg(
             PanelTheme.surface(tokens),
@@ -1092,7 +1092,7 @@ class AskAiPanelView(
         val docked = state.isKeyboardDocked
         promptCanvas.isActiveInput = docked
         promptCanvas.hint = if (docked) {
-            "直接打字或按住空格/点右侧麦克风提问..."
+            "直接输入或按住空格/语音提问..."
         } else {
             "输入想问 AI 的内容..."
         }
@@ -1110,7 +1110,13 @@ class AskAiPanelView(
             val card = LinearLayout(context).apply {
                 orientation = VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                background = PanelTheme.roundedBg(PanelTheme.accentSoft(tokens), 10f, d)
+                background = PanelTheme.roundedBg(
+                    PanelTheme.accentSoft(tokens),
+                    12f,
+                    d,
+                    strokeColor = PanelTheme.border(tokens),
+                    strokeWidthDp = 0.5f,
+                )
                 setPadding(
                     PanelTheme.dp(12, d),
                     PanelTheme.dp(if (docked) 7 else 10, d),
@@ -1129,7 +1135,7 @@ class AskAiPanelView(
             })
             card.addView(PanelTheme.flatButton(
                 context = context,
-                label = "前往配置 BYOK 网关 ›",
+                label = "前往 AI 模型配置 ›",
                 textColor = PanelTheme.onAccent(tokens),
                 bgColor = PanelTheme.accent(tokens),
                 radiusDp = 999f,
@@ -1153,7 +1159,7 @@ class AskAiPanelView(
                     docked ->
                         "已停靠键盘，直接输入即可连续追问"
                     else ->
-                        "点击输入框或左下角 ⌨ 可停靠键盘连续追问"
+                        "点击输入框或左下角键盘图标即可停靠打字追问"
                 }
                 textSize = if (docked) 12f else 12.5f
                 gravity = Gravity.CENTER
@@ -1187,65 +1193,99 @@ class AskAiPanelView(
             val turnView = LinearLayout(context).apply {
                 orientation = VERTICAL
                 layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = PanelTheme.dp(10, d)
+                    bottomMargin = PanelTheme.dp(12, d)
                 }
             }
-            turnView.addView(TextView(context).apply {
-                text = turn.sourceLabel
-                textSize = 10.5f
-                setTextColor(PanelTheme.sub(tokens))
-            })
-            turnView.addView(TextView(context).apply {
+            if (turn.sourceLabel.isNotBlank()) {
+                turnView.addView(TextView(context).apply {
+                    text = turn.sourceLabel
+                    textSize = 10.5f
+                    setTextColor(PanelTheme.sub(tokens))
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = PanelTheme.dp(4, d)
+                    }
+                })
+            }
+            val questionBubble = LinearLayout(context).apply {
+                orientation = VERTICAL
+                background = PanelTheme.roundedBg(PanelTheme.accentSoft(tokens), 12f, d)
+                setPadding(PanelTheme.dp(10, d), PanelTheme.dp(7, d), PanelTheme.dp(10, d), PanelTheme.dp(7, d))
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = PanelTheme.dp(6, d)
+                }
+            }
+            questionBubble.addView(TextView(context).apply {
                 text = turn.question
                 textSize = 13f
+                setLineSpacing(0f, 1.32f)
                 setTextColor(PanelTheme.text(tokens))
             })
+            turnView.addView(questionBubble)
+
             val err = turn.errorMessage
             val displayAnswer = when {
-                err != null && err.contains("UNCONFIGURED", ignoreCase = true) -> "未配置 AI 推理模型，请先配置 BYOK 网关"
+                err != null && err.contains("UNCONFIGURED", ignoreCase = true) -> "未配置 AI 推理模型，请先前往 AI 模型配置"
                 err != null -> err
                 else -> turn.answerRestored.ifEmpty { if (turn.isStreaming) "思考中..." else "" }
             }
-            turnView.addView(TextView(context).apply {
+            val answerCard = LinearLayout(context).apply {
+                orientation = VERTICAL
+                background = PanelTheme.roundedBg(
+                    PanelTheme.bg(tokens),
+                    12f,
+                    d,
+                    strokeColor = PanelTheme.border(tokens),
+                    strokeWidthDp = 0.5f,
+                )
+                setPadding(PanelTheme.dp(10, d), PanelTheme.dp(8, d), PanelTheme.dp(10, d), PanelTheme.dp(8, d))
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            }
+            answerCard.addView(TextView(context).apply {
                 text = displayAnswer
-                textSize = 13f
-                setTextColor(if (err != null) 0xFFDC2626.toInt() else PanelTheme.text(tokens))
+                textSize = 13.5f
+                setLineSpacing(0f, 1.38f)
+                val errColor = if (tokens.isDark) 0xFFF87171.toInt() else 0xFFDC2626.toInt()
+                setTextColor(if (err != null) errColor else PanelTheme.text(tokens))
             })
             if (turn.answerRestored.isNotEmpty()) {
                 val links = LinearLayout(context).apply {
                     orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
                     layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = PanelTheme.dp(4, d)
+                        topMargin = PanelTheme.dp(8, d)
                     }
                 }
                 links.addView(PanelTheme.flatButton(
                     context = context,
                     label = "上屏到宿主",
                     textColor = PanelTheme.accent(tokens),
-                    bgColor = 0x00000000,
-                    radiusDp = 6f,
+                    bgColor = PanelTheme.accentSoft(tokens),
+                    radiusDp = 999f,
                     density = d,
                     textSizeSp = 11.5f,
-                    padHDp = 4,
+                    padHDp = 11,
                 ) { controller.commitTurnToHost(idx) }.apply {
-                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(24, d)).apply {
-                        marginEnd = PanelTheme.dp(10, d)
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d)).apply {
+                        marginEnd = PanelTheme.dp(8, d)
                     }
                 })
                 links.addView(PanelTheme.flatButton(
                     context = context,
                     label = "复制",
-                    textColor = PanelTheme.accent(tokens),
-                    bgColor = 0x00000000,
-                    radiusDp = 6f,
+                    textColor = PanelTheme.text(tokens),
+                    bgColor = PanelTheme.surface(tokens),
+                    radiusDp = 999f,
                     density = d,
                     textSizeSp = 11.5f,
-                    padHDp = 4,
+                    strokeColor = PanelTheme.border(tokens),
+                    strokeWidthDp = 0.5f,
+                    padHDp = 11,
                 ) { controller.copyTurn(idx) }.apply {
-                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(24, d))
+                    layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, PanelTheme.dp(30, d))
                 })
-                turnView.addView(links)
+                answerCard.addView(links)
             }
+            turnView.addView(answerCard)
             streamContainer.addView(turnView)
         }
         promptCanvas.invalidate()

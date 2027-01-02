@@ -2,8 +2,8 @@
 
 use crate::association::{
     blend_neural_association_score, extract_hanzi_context_tail, finalize_association_items,
-    is_cjk_ideograph, recall_association_pool, richer_neural_context, select_neural_pool,
-    AssociationIndex, MAX_CONTEXT_TAIL_CHARS, MAX_NEURAL_POOL,
+    is_cjk_ideograph, recall_association_pool_with_topic, richer_neural_context,
+    select_neural_pool, AssociationIndex, MAX_CONTEXT_TAIL_CHARS, MAX_NEURAL_POOL,
 };
 use crate::backup_crypto::{
     atomic_write_file, open_tnbak, restore_mode_label, seal_tnbak, staging_file_path, KdfParams,
@@ -1576,6 +1576,10 @@ impl TypeNeoCore {
         self.state.lock().unwrap().rerank_scheduler.unload();
     }
 
+    pub fn set_active_scene(&self, scene_id: u8) {
+        self.state.lock().unwrap().overlay.set_active_scene(scene_id);
+    }
+
     pub fn on_memory_pressure(&self, level: u8) {
         let mut st = self.state.lock().unwrap();
         st.rerank_scheduler.on_memory_pressure(level);
@@ -2462,6 +2466,7 @@ struct SessionInner {
     active_partial_chain: Vec<ChainPiece>,
     recent_single_char_burst: Vec<ChainPiece>,
     last_even_decode_keys_len: usize,
+    last_even_decode_scene_version: u64,
     last_even_decode_batch: Option<CandidateBatch>,
     last_even_decode_breakdowns: Option<HashMap<u64, ScoreBreakdown>>,
     topic_cache: SessionTopicCache,
@@ -2490,6 +2495,7 @@ impl SessionInner {
             active_partial_chain: Vec::new(),
             recent_single_char_burst: Vec::new(),
             last_even_decode_keys_len: 0,
+            last_even_decode_scene_version: 0,
             last_even_decode_batch: None,
             last_even_decode_breakdowns: None,
             topic_cache: SessionTopicCache::default(),
@@ -2498,6 +2504,7 @@ impl SessionInner {
 
     fn invalidate_even_decode_cache(&mut self) {
         self.last_even_decode_keys_len = 0;
+        self.last_even_decode_scene_version = 0;
         self.last_even_decode_batch = None;
         self.last_even_decode_breakdowns = None;
     }
@@ -2546,6 +2553,7 @@ impl SessionInner {
         if self.keys.len() >= 3
             && self.keys.len() % 2 == 1
             && self.last_even_decode_keys_len == self.keys.len() - 1
+            && self.last_even_decode_scene_version == st.overlay.scene_version()
             && crate::decoder::detect_repeated_h_keys(self.config.layout_id, &self.keys).is_none()
         {
             if let (Some(prev_batch), Some(prev_breakdowns)) = (
@@ -2679,6 +2687,7 @@ impl SessionInner {
 
         if self.keys.len() >= 2 && self.keys.len() % 2 == 0 {
             self.last_even_decode_keys_len = self.keys.len();
+            self.last_even_decode_scene_version = st.overlay.scene_version();
             self.last_even_decode_batch = Some(batch.clone());
             self.last_even_decode_breakdowns = Some(out.breakdowns.clone());
         } else {
@@ -2959,7 +2968,13 @@ impl EngineSession {
                                 st.association_index = Some(built);
                             }
                             let idx = st.association_index.as_ref().unwrap();
-                            recall_association_pool(
+                            let allow_topic = s.config.allow_personal_rank
+                                && s.config.allow_learn
+                                && (s.config.readable_source_mask & SOURCE_USER) != 0;
+                            let topic_lookup = |word: &str, base_user_freq: f64| -> f64 {
+                                s.topic_cache.bonus_ln(word, base_user_freq)
+                            };
+                            recall_association_pool_with_topic(
                                 ctx_str,
                                 s.prev_word.as_deref(),
                                 &s.config,
@@ -2968,6 +2983,11 @@ impl EngineSession {
                                 &st.lm,
                                 &st.learning,
                                 &st.scoring_weights,
+                                if allow_topic {
+                                    Some(&topic_lookup)
+                                } else {
+                                    None
+                                },
                             )
                         } else {
                             None

@@ -299,7 +299,7 @@ class OverviewSettingsController(
                 val reasons = affectedScenes.mapNotNull { (_, _, eff) -> eff.reason.takeIf { it.isNotBlank() } }.distinct()
                 if (reasons.isNotEmpty()) reasons.joinToString("；") else "对应离线包未下载或不可用"
             }
-            "注意：$names 当前绑定为“仅离线”，但$reason；请开启独立离线进程并下载对应离线包，或前往「AI 与语音网关」切回在线模型。"
+            "注意：$names 当前绑定为“仅离线”，但$reason；请开启独立离线进程并下载对应离线包，或前往「AI 服务与模型」切回在线模型。"
         } else {
             null
         }
@@ -382,7 +382,7 @@ class OverviewSettingsController(
                     byokGateway.bindScene(AiScene.ONLINE_ASR, RouteBinding.Provider(cloudProviderId))
                     "已切换为「${preset.title}」（不依赖本地流式/离线包，最省空间）"
                 } else {
-                    "请前往「AI 助手与云端网关」配置至少一个云端 ASR 供应商。"
+                    "请前往「AI 服务与模型」配置至少一个云端语音服务商。"
                 }
             }
             VoiceSolutionPreset.SYSTEM_BUILTIN -> {
@@ -493,10 +493,10 @@ class OverviewSettingsController(
     fun setWorkerEnabled(enabled: Boolean) {
         val affected = if (!enabled) matchingOfflineOnlySceneNames(null) else emptyList()
         val msg = when {
-            enabled -> "已启用 :ai_worker 独立进程"
+            enabled -> "已启用独立离线进程"
             affected.isNotEmpty() ->
-                "已关闭 :ai_worker；注意：${affected.joinToString("、")} 当前绑定为“仅离线”，现已不可用，请重新开启或前往「AI 与语音网关」切回在线模型。"
-            else -> "已关闭 :ai_worker（打字主路径不受影响）"
+                "已关闭独立离线进程；注意：${affected.joinToString("、")} 当前绑定为“仅离线”，现已不可用，请重新开启或前往「AI 服务与模型」切回在线模型。"
+            else -> "已关闭独立离线进程（打字主路径不受影响）"
         }
         updatePrefs(msg) { it.copy(workerEnabled = enabled) }
     }
@@ -505,9 +505,9 @@ class OverviewSettingsController(
         onWorkerReclaim()
         val affected = matchingOfflineOnlySceneNames(null)
         val msg = if (affected.isNotEmpty()) {
-            ":ai_worker 已释放回收（打字零中断）；注意：${affected.joinToString("、")} 当前绑定为“仅离线”，现已不可用，请重新开启或前往「AI 与语音网关」切回在线模型。"
+            "离线引擎内存已释放回收（打字零中断）；注意：${affected.joinToString("、")} 当前绑定为“仅离线”，现已不可用，请重新开启或前往「AI 服务与模型」切回在线模型。"
         } else {
-            ":ai_worker 已释放回收（打字零中断）"
+            "离线引擎内存已释放回收（打字零中断）"
         }
         prefStore.update { it.copy(workerEnabled = false) }
         _state.value = buildState(_state.value.offlinePacks, msg)
@@ -542,7 +542,7 @@ class OverviewSettingsController(
             if (spec == null || modelDownloader == null) {
                 _state.value = buildState(
                     syncPacksFromRegistry(_state.value.offlinePacks),
-                    "离线包远端镜像暂未配置，可先使用 BYOK 在线或系统语音；配置镜像后支持主动下载",
+                    "离线包远端镜像暂未配置，可先使用云端在线模型或系统语音；配置镜像后支持主动下载",
                 )
                 return false
             }

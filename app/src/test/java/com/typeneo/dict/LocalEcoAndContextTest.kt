@@ -53,6 +53,51 @@ class LocalEcoAndContextTest {
     }
 
     @Test
+    fun contactNameNormalizerCleansRolesOrgsDelimitersAndKeepsShortHonorifics() {
+        // Space/delimiter + role -> keeps person name only, drops generic role
+        assertEquals(listOf("张三"), ContactNameNormalizer.extractTerms("张三 经理"))
+        assertEquals(listOf("李四", "财务部"), ContactNameNormalizer.extractTerms("李四（财务部）"))
+        assertEquals(listOf("华为", "王五"), ContactNameNormalizer.extractTerms("A-华为-王五"))
+        assertEquals(listOf("字节跳动", "王建国"), ContactNameNormalizer.extractTerms("1 字节跳动 - 王建国（技术总监）"))
+
+        // Glued name + role (4+ chars) -> extracts clean person name only (no 4+ char glued title)
+        assertEquals(listOf("张三"), ContactNameNormalizer.extractTerms("张三经理"))
+        assertEquals(listOf("王建国"), ContactNameNormalizer.extractTerms("王建国主任"))
+        assertEquals(listOf("欧阳明"), ContactNameNormalizer.extractTerms("欧阳明经理"))
+        assertEquals(listOf("李明"), ContactNameNormalizer.extractTerms("李明副总经理"))
+        assertEquals(listOf("张三"), ContactNameNormalizer.extractTerms("张三总"))
+
+        // Short 2-3 char honorifics preserved verbatim
+        assertEquals(listOf("张总"), ContactNameNormalizer.extractTerms("张总"))
+        assertEquals(listOf("林医生"), ContactNameNormalizer.extractTerms("林医生"))
+        assertEquals(listOf("张秘书"), ContactNameNormalizer.extractTerms("张秘书"))
+        assertEquals(listOf("王老板"), ContactNameNormalizer.extractTerms("王老板"))
+
+        // Glued org + name & name + org -> extracts both person name and 2-6 char org short name
+        assertEquals(listOf("李明", "财务部"), ContactNameNormalizer.extractTerms("财务部李明"))
+        assertEquals(listOf("张三", "华为科技"), ContactNameNormalizer.extractTerms("华为科技张三"))
+        assertEquals(listOf("张三", "华为科技"), ContactNameNormalizer.extractTerms("华为科技张三经理"))
+        assertEquals(listOf("王建国", "市教育局"), ContactNameNormalizer.extractTerms("市教育局王建国"))
+        assertEquals(listOf("李明", "财务部"), ContactNameNormalizer.extractTerms("李明财务部"))
+        assertEquals(listOf("张三", "华为科技"), ContactNameNormalizer.extractTerms("张三华为科技"))
+
+        // Generic noise & unparseable long notes / pure digits are filtered cleanly
+        assertEquals(emptyList<String>(), ContactNameNormalizer.extractTerms("13800138000"))
+        assertEquals(emptyList<String>(), ContactNameNormalizer.extractTerms("快递 经理"))
+        assertEquals(listOf("陈静"), ContactNameNormalizer.extractTerms("陈静（13800138000）"))
+        assertEquals(listOf("字节跳动"), ContactNameNormalizer.extractTerms("字节跳动有限公司"))
+
+        // End-to-end through LocalEcoScanner preserves LOCAL_ONLY and deduplicates across contacts
+        val scanner = LocalEcoScanner(
+            contactsSource = { listOf("张三 经理", "张三经理", "华为科技张三", "林医生") },
+            appsSource = { emptyList() },
+        )
+        val result = scanner.scan(includeContacts = true, includeApps = false)
+        assertEquals(listOf("张三", "华为科技", "林医生"), result.contacts.map { it.text })
+        assertTrue(result.contacts.all { it.allowedFlows == LocalEcoConstants.FLOW_LOCAL_DECODE })
+    }
+
+    @Test
     fun contactsProjectionContainsOnlyDisplayNameAndNoPhoneColumns() {
         assertEquals(1, LocalEcoScanner.CONTACTS_PROJECTION.size)
         assertEquals(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY, LocalEcoScanner.CONTACTS_PROJECTION[0])
